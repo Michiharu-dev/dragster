@@ -2209,7 +2209,8 @@ done.actual:
 ; tid >= active のワーカはそのジョブを飛ばして待機に戻る。
 ; 次ジョブがすぐ来る前提で短時間スピン（pause付き）してから
 ; cond 待機に落ちる。ジョブ公開はロックフリー（generation の
-; release store）で、寝ているワーカがいる時だけ broadcast する。
+; release store + fence seq_cst）で、寝ているワーカがいる時だけ
+; broadcast する。fence は起こし忘れ（Dekker型）防止に必須。
 define internal ptr @dragster.pool.worker(ptr %arg) {
 entry:
   %tid64 = ptrtoint ptr %arg to i64
@@ -2234,6 +2235,10 @@ sleep.lock:
   %sleeping = load atomic i32, ptr @dragster.pool.sleeping acquire, align 4
   %sleeping.inc = add i32 %sleeping, 1
   store atomic i32 %sleeping.inc, ptr @dragster.pool.sleeping release, align 4
+  ; Dekker型の起こし忘れ防止: sleeping の store と直後の generation の
+  ; load の順序を保証する（本体側の generation store -> sleeping load と
+  ; 対。x86でも store->load は入れ替わるため fence が要る）。
+  fence seq_cst
   br label %sleep.check
 sleep.check:
   %sleep.gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
@@ -2296,6 +2301,10 @@ publish:
   %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %gen.next = add i64 %gen, 1
   store atomic i64 %gen.next, ptr @dragster.pool.generation release, align 8
+  ; Dekker型の起こし忘れ防止（ワーカ側 sleeping store -> generation load
+  ; と対）。これがないと両者が古い値を見て broadcast を省き、
+  ; ワーカが cond_wait で眠ったまま固まる。
+  fence seq_cst
   %sleeping = load atomic i32, ptr @dragster.pool.sleeping acquire, align 4
   %any.sleeping = icmp sgt i32 %sleeping, 0
   br i1 %any.sleeping, label %wake, label %done

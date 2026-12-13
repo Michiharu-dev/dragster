@@ -14,9 +14,22 @@
 選択結果は ~/.cache/dragster/tune-<対象>.json にCPUキー付きで保存され、
 同じPCでは再ビルドしない。選択されたIRと実行ファイルは
 ~/.cache/dragster/build-<対象>/ に置く。
+
+候補選択は統計判定で行う（「実測で選ぶ」が芯なので、ばらつきに
+負けない形にする）:
+- 既定候補（各つまみの先頭値）と候補を交互に（順序も入れ替えて）
+  繰り返し実行し、対になった差（候補-既定）を集める。
+- 差の平均の信頼区間（t区間、多候補時はBonferroni補正）が0を
+  またがず、かつ平均改善率が最小効果（既定1%）以上のときだけ採用。
+- 有意に速い候補が無ければ既定のまま（速いふりをしない）。
+- 判定が付いた候補から順に打ち切る（逐次判定。SPRTと同じ考え方で、
+  無駄な計測をしない）。
+- 意味のない候補（対象配列より大きいprefetch距離等）は対象登録簿の
+  knob_limits で最初から除外する。
 """
 import argparse
 import hashlib
+import math
 import itertools
 import json
 import os
@@ -40,6 +53,13 @@ TARGETS = {
         "harness": "bench_simd.cpp",
         "score_label": "dot dragster simd4+pf",
         "verify": r"verify: 152 cases OK",
+        # 意味のない候補の除外: 対象配列は8192要素。prefetch距離が
+        # 大きすぎると実質「prefetchなし」を選ぶだけになるため、
+        # 配列の1/8（1024）までに絞る。
+        "knob_limits": {
+            "prefetch": {"max": 1024,
+                         "reason": "対象配列8192要素の1/8まで"},
+        },
     },
 }
 
@@ -247,6 +267,131 @@ def target_options(info):
     }
 
 
+# ---- 統計判定（候補選択） ----
+
+def _betacf(a, b, x):
+    """不完全ベータ関数の連分数（Numerical Recipes）。"""
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < 1e-300:
+        d = 1e-300
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-300:
+            d = 1e-300
+        c = 1.0 + aa / c
+        if abs(c) < 1e-300:
+            c = 1e-300
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-300:
+            d = 1e-300
+        c = 1.0 + aa / c
+        if abs(c) < 1e-300:
+            c = 1e-300
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3e-12:
+            break
+    return h
+
+
+def _betainc(a, b, x):
+    """正則化不完全ベータ関数 I_x(a,b)。"""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                  + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_cdf(t, df):
+    x = df / (df + t * t)
+    ib = _betainc(df / 2.0, 0.5, x)
+    return 1.0 - 0.5 * ib if t >= 0 else 0.5 * ib
+
+
+def t_quantile(p, df):
+    """Student t分布の分位点（二分探索）。"""
+    if not 0.0 < p < 1.0 or df < 1:
+        raise ValueError(f"bad t_quantile({p}, {df})")
+    lo, hi = -100.0, 100.0
+    for _ in range(200):
+        mid = (lo + hi) / 2.0
+        if t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def paired_decision(diffs, default_mean, alpha=0.05, min_effect=0.01):
+    """対差（候補-既定、負が速い）から採用可否を判定する。
+
+    戻り値 dict: decision は "adopt"（有意に速い）/ "reject"
+    （意味のある改善は見込めない）/ "continue"（判定保留）。
+    採用条件: 差の平均の信頼区間（水準 1-alpha）が0をまたがず
+    （上限<0）、平均改善率 >= min_effect。
+    棄却条件: 信頼区間の下限が -min_effect*default_mean より大きく、
+    楽観的に見ても最小効果に届かない。
+    """
+    n = len(diffs)
+    if n < 2 or default_mean <= 0:
+        return {"decision": "continue", "n": n, "mean_diff": None,
+                "ci": None, "improvement": None}
+    mean = sum(diffs) / n
+    var = sum((d - mean) ** 2 for d in diffs) / (n - 1)
+    se = math.sqrt(var / n)
+    crit = t_quantile(1.0 - alpha / 2.0, n - 1)
+    lo, hi = mean - crit * se, mean + crit * se
+    improvement = -mean / default_mean
+    if hi < 0 and improvement >= min_effect:
+        decision = "adopt"
+    elif lo > -min_effect * default_mean:
+        decision = "reject"
+    else:
+        decision = "continue"
+    return {"decision": decision, "n": n, "mean_diff": mean,
+            "ci": [lo, hi], "improvement": improvement}
+
+
+def filter_knobs(knobs, spec):
+    """knob_limits で意味のない候補を除外する。(絞ったknobs, 除外記録)"""
+    limits = spec.get("knob_limits", {})
+    filtered, excluded = {}, []
+    for name, vals in knobs.items():
+        lim = limits.get(name)
+        if lim and "max" in lim:
+            kept = [v for v in vals if v <= lim["max"]]
+            for v in vals:
+                if v not in kept:
+                    excluded.append({"knob": name, "value": v,
+                                     "reason": lim.get("reason", "")})
+            if not kept:
+                raise SystemExit(f"all candidates for {name} excluded "
+                                 f"by knob_limits {lim}")
+            if vals[0] not in kept:
+                raise SystemExit(f"default {name}={vals[0]} excluded by "
+                                 f"knob_limits {lim}; fix the source")
+            filtered[name] = kept
+        else:
+            filtered[name] = list(vals)
+    return filtered, excluded
+
+
+
 def find_clang():
     for cand in (os.environ.get("DRAGSTER_CLANGXX"), shutil.which("clang++"),
                  "/usr/lib/llvm-23/bin/clang++"):
@@ -265,12 +410,9 @@ def gen_ir(src_path, tune_values, target, check=False):
                    **target).generate()
 
 
-def build_and_run(target_name, spec, tune_values, target, clang,
-                  workdir, check=False):
-    """候補1つをビルドして1回実行し、(照合OKか, スコアms, 出力) を返す。
-
-    候補ごとに別プロセスで実行する（スピン待ち等の干渉回避）。
-    """
+def build_candidate(spec, tune_values, target, clang, workdir,
+                    check=False):
+    """候補1つをビルドする。(exe, ir_paths, エラー文字列 or None)"""
     ir_paths = []
     srcs = [spec["src"]] + spec.get("extra_srcs", [])
     for src in srcs:
@@ -289,7 +431,12 @@ def build_and_run(target_name, spec, tune_values, target, clang,
            os.path.join(HERE, spec["harness"])] + ir_paths + ["-o", exe]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
-        return False, None, f"build failed:\n{r.stderr[-2000:]}", exe, ir_paths
+        return exe, ir_paths, f"build failed:\n{r.stderr[-2000:]}"
+    return exe, ir_paths, None
+
+
+def run_exe(spec, exe):
+    """ビルド済み候補を別プロセスで1回実行し (照合OK, スコアms, 出力)。"""
     r = subprocess.run([exe], capture_output=True, text=True, timeout=600)
     out = r.stdout + r.stderr
     verified = (r.returncode == 0
@@ -301,8 +448,17 @@ def build_and_run(target_name, spec, tune_values, target, clang,
             m = re.search(r"best\s+([0-9.]+)\s*ms", line)
             if m:
                 ms = float(m.group(1))
-    return verified, ms, out, exe, ir_paths
+    return verified, ms, out
 
+
+def build_and_run(target_name, spec, tune_values, target, clang,
+                  workdir, check=False):
+    exe, ir_paths, err = build_candidate(spec, tune_values, target,
+                                         clang, workdir, check=check)
+    if err:
+        return False, None, err, exe, ir_paths
+    verified, ms, out = run_exe(spec, exe)
+    return verified, ms, out, exe, ir_paths
 
 def run_target(args):
     if args.target not in TARGETS:
@@ -315,7 +471,11 @@ def run_target(args):
     cache_path = os.path.join(cache_dir, f"tune-{args.target}.json")
 
     with open(os.path.join(HERE, spec["src"])) as f:
-        knobs = collect_tunes(Parser(tokenize(f.read())).parse_program())
+        raw_knobs = collect_tunes(Parser(tokenize(f.read())).parse_program())
+    knobs, excluded = filter_knobs(raw_knobs, spec)
+    for e in excluded:
+        print(f"excluded candidate {e['knob']}={e['value']}: "
+              f"{e['reason']}", file=sys.stderr)
 
     if not args.force and os.path.exists(cache_path):
         with open(cache_path) as f:
@@ -335,40 +495,117 @@ def run_target(args):
             f"{len(combos)} candidates exceeds --max-candidates="
             f"{args.max_candidates} (coordinate descent is stage 2; "
             f"trim @tune candidates or raise the limit)")
+    # 既定候補 = 各つまみの先頭値。候補は既定より有意に速いときだけ採用。
+    default_combo = {n: knobs[n][0] for n in names}
     target = {} if args.no_target_attrs else target_options(info)
     clang = find_clang()
     print(f"cpu: {info['model_name']} key={info['cpu_key']} "
           f"target={target}", file=sys.stderr)
-    print(f"knobs: {knobs} -> {len(combos)} candidates, "
-          f"{args.repeats} repeats each", file=sys.stderr)
+    print(f"knobs: {knobs} -> {len(combos)} candidates "
+          f"(default {default_combo}), paired rounds "
+          f"{args.min_rounds}..{args.max_rounds}, alpha={args.alpha}, "
+          f"min_effect={args.min_effect}", file=sys.stderr)
 
     results = []
     best = None
     with tempfile.TemporaryDirectory(prefix="dragster-tune-") as tmp:
+        # 全候補を1回ずつビルドし、照合を通ったものだけ残す
+        built = []  # dict: combo, exe, ir_paths, scores, diffs, decision
         for i, combo in enumerate(combos):
             workdir = os.path.join(tmp, f"cand{i}")
             os.makedirs(workdir)
-            verified_all, scores, last_out = True, [], ""
-            exe = ir_paths = None
-            for _ in range(args.repeats):
-                verified, ms, out, exe, ir_paths = build_and_run(
-                    args.target, spec, combo, target, clang, workdir)
-                last_out = out
-                verified_all = verified_all and verified and ms is not None
-                if ms is not None:
-                    scores.append(ms)
-            entry = {"tune": combo, "verified": verified_all,
-                     "ms": min(scores) if scores else None,
-                     "scores": scores}
+            exe, ir_paths, err = build_candidate(
+                spec, combo, target, clang, workdir)
+            if err:
+                print(f"  {combo}: {err}", file=sys.stderr)
+                built.append({"tune": combo, "verified": False,
+                              "exe": exe, "ir_paths": ir_paths})
+                continue
+            verified, ms, out = run_exe(spec, exe)
+            print(f"  {combo}: verified={verified} first_ms={ms}",
+                  file=sys.stderr)
+            built.append({"tune": combo, "verified": verified and ms,
+                          "exe": exe, "ir_paths": ir_paths,
+                          "scores": [], "diffs": [],
+                          "decision": None})
+        default_entry = next((b for b in built
+                              if b["tune"] == default_combo), None)
+        if default_entry is None or not default_entry["verified"]:
+            raise SystemExit("default candidate failed verification")
+        challengers = [b for b in built
+                       if b["tune"] != default_combo and b["verified"]]
+        # 多候補の同時判定は Bonferroni 補正で水準を分ける
+        alpha_each = args.alpha / max(1, len(challengers))
+
+        # 交互計測: ラウンドごとに既定と候補を対で測り、順序も入れ替える。
+        # 判定が付いた候補は打ち切る（逐次判定）。
+        pending = list(challengers)
+        default_scores = []
+        for rnd in range(args.max_rounds):
+            if not pending and rnd >= args.min_rounds:
+                break
+            for cand in list(pending):
+                if rnd % 2 == 0:
+                    _, d_ms, _ = run_exe(spec, default_entry["exe"])
+                    _, c_ms, _ = run_exe(spec, cand["exe"])
+                else:
+                    _, c_ms, _ = run_exe(spec, cand["exe"])
+                    _, d_ms, _ = run_exe(spec, default_entry["exe"])
+                if d_ms is None or c_ms is None:
+                    cand["verified"] = False
+                    pending.remove(cand)
+                    continue
+                default_scores.append(d_ms)
+                cand["scores"].append(c_ms)
+                cand["diffs"].append(c_ms - d_ms)
+                if len(cand["diffs"]) >= args.min_rounds:
+                    d = paired_decision(
+                        cand["diffs"],
+                        sum(default_scores) / len(default_scores),
+                        alpha=alpha_each, min_effect=args.min_effect)
+                    cand["decision"] = d
+                    if d["decision"] != "continue":
+                        pending.remove(cand)
+            print(f"  round {rnd + 1}: pending="
+                  f"{[c['tune'] for c in pending]}", file=sys.stderr)
+        for cand in challengers:
+            if cand["decision"] is None:
+                cand["decision"] = paired_decision(
+                    cand["diffs"],
+                    sum(default_scores) / max(1, len(default_scores)),
+                    alpha=alpha_each, min_effect=args.min_effect)
+            d = cand["decision"]
+            print(f"  {cand['tune']}: {d['decision']} "
+                  f"n={d['n']} mean_diff={d['mean_diff']} ci={d['ci']} "
+                  f"improvement={d['improvement']}", file=sys.stderr)
+
+        default_mean = (sum(default_scores) / len(default_scores)
+                        if default_scores else None)
+        adopted = [c for c in challengers
+                   if c["decision"]["decision"] == "adopt"]
+        if adopted:
+            chosen = min(adopted,
+                         key=lambda c: sum(c["scores"]) / len(c["scores"]))
+            chosen_ms = sum(chosen["scores"]) / len(chosen["scores"])
+            selection = "adopted: significantly faster than default"
+        else:
+            chosen = default_entry
+            chosen_ms = default_mean
+            selection = "default: no candidate significantly faster"
+        print(f"selected {chosen['tune']}: {selection}",
+              file=sys.stderr)
+        default_entry["scores"] = default_scores
+        for b in built:
+            entry = {"tune": b["tune"], "verified": bool(b["verified"]),
+                     "scores": b.get("scores", []),
+                     "ms": (sum(b["scores"]) / len(b["scores"])
+                            if b.get("scores") else None)}
+            if b["tune"] != default_combo and b.get("decision"):
+                entry["diffs"] = b["diffs"]
+                entry["decision"] = b["decision"]
             results.append(entry)
-            print(f"  {combo}: verified={verified_all} "
-                  f"ms={entry['ms']}", file=sys.stderr)
-            if verified_all and (best is None or entry["ms"] < best["ms"]):
-                best = entry
-                best_files = (exe, list(ir_paths))
-        if best is None:
-            raise SystemExit("no candidate passed verification\n"
-                             + last_out[-2000:])
+        best = {"tune": chosen["tune"], "ms": chosen_ms}
+        best_files = (chosen["exe"], list(chosen["ir_paths"]))
 
         # 選択候補を前提検査モード版でも照合する（本番出力には足さない）
         check_verified = None
@@ -401,6 +638,12 @@ def run_target(args):
             "p_cores", "e_cores", "llvm_host_cpu")},
         "target_options": target,
         "knobs": knobs,
+        "excluded_candidates": excluded,
+        "default": default_combo,
+        "selection": selection,
+        "alpha": args.alpha,
+        "min_effect": args.min_effect,
+        "rounds": {"min": args.min_rounds, "max": args.max_rounds},
         "selected": best["tune"],
         "selected_ms": best["ms"],
         "check_verified": check_verified,
@@ -421,8 +664,14 @@ def main():
     rp.add_argument("target", help=f"対象（{', '.join(sorted(TARGETS))}）")
     rp.add_argument("--force", action="store_true",
                     help="キャッシュを無視して再実測")
-    rp.add_argument("--repeats", type=int, default=3,
-                    help="候補ごとの実行回数（別プロセス、best採用）")
+    rp.add_argument("--min-rounds", type=int, default=6,
+                    help="判定に必要な最小の対計測ラウンド数")
+    rp.add_argument("--max-rounds", type=int, default=15,
+                    help="対計測ラウンド数の上限（逐次判定で打ち切り）")
+    rp.add_argument("--alpha", type=float, default=0.05,
+                    help="有意水準（多候補時はBonferroni補正）")
+    rp.add_argument("--min-effect", type=float, default=0.01,
+                    help="採用に必要な最小の平均改善率（既定1%%）")
     rp.add_argument("--max-candidates", type=int, default=64,
                     help="候補組み合わせ数の上限")
     rp.add_argument("--cache-dir", default=None,

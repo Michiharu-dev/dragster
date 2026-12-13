@@ -7,7 +7,10 @@
 - @parallel から呼ばれる関数の static が thread_local になること
 - --check 前提検査モードが違反で abort し、正常系を通すこと
 - fork 後も @parallel が動くこと（プール初期化リセット）
+- 小さい @parallel ループを間を空けながら100万回呼んでも固まらないこと
+  （ロックフリー起床の Dekker型起こし忘れ回帰。fence seq_cst 必須）
 - @tune つまみ（定数焼き込み・候補外/未宣言/書き込み/候補衝突のエラー）
+- tune.py の統計判定（t分位点・対差の採用/棄却/保留・候補除外）
 - target-cpu 等の関数属性（指定時のみ付く）
 
 実行: python3 test_dragster.py
@@ -21,6 +24,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
+from tune import filter_knobs, paired_decision, t_quantile  # noqa: E402
 
 
 def compile_src(src, check=False, **kw):
@@ -196,6 +200,47 @@ fn other(x: f32<fast>) -> f32<fast> { return x }
 expect_error("bad target-cpu", TUNE_SRC, target_cpu='x" evil')
 expect_error("bad prefer-vector-width", TUNE_SRC, prefer_vector_width=100)
 
+# --- tune.py 統計判定 ---
+for p, df, want in [(0.975, 4, 2.776), (0.975, 9, 2.262),
+                    (0.995, 10, 3.169), (0.975, 30, 2.042)]:
+    got = t_quantile(p, df)
+    if abs(got - want) < 0.002:
+        print(f"ok: t_quantile({p},{df})={got:.3f}")
+    else:
+        FAILED.append(f"t_quantile {p} {df}")
+        print(f"FAIL t_quantile({p},{df})={got} want {want}")
+# 明らかに速い（平均5%改善・ばらつき小）-> 採用
+d = paired_decision([-0.52, -0.48, -0.51, -0.49, -0.50, -0.53], 10.0)
+print(f"paired adopt case: {d}")
+if d["decision"] != "adopt":
+    FAILED.append("paired adopt")
+# ばらつきが大きく差が0をまたぐ -> 保留（採用しない）
+d = paired_decision([0.4, -0.4, 0.3, -0.3, 0.2, -0.2], 10.0)
+print(f"paired noisy case: {d}")
+if d["decision"] == "adopt":
+    FAILED.append("paired noisy must not adopt")
+# 有意だが改善率が最小効果未満 -> 棄却
+d = paired_decision([-0.05] * 6, 10.0)
+print(f"paired tiny effect case: {d}")
+if d["decision"] != "reject":
+    FAILED.append("paired tiny effect")
+# 遅い候補 -> 棄却
+d = paired_decision([0.5, 0.4, 0.6, 0.5, 0.45, 0.55], 10.0)
+if d["decision"] != "reject":
+    FAILED.append("paired slower")
+else:
+    print("ok: paired slower rejected")
+# 意味のない候補の除外
+knobs, excluded = filter_knobs(
+    {"prefetch": [1024, 256, 4096]},
+    {"knob_limits": {"prefetch": {"max": 1024, "reason": "test"}}})
+if knobs == {"prefetch": [1024, 256]} and len(excluded) == 1 \
+        and excluded[0]["value"] == 4096:
+    print("ok: filter_knobs excludes meaningless candidate")
+else:
+    FAILED.append("filter_knobs")
+    print(f"FAIL filter_knobs: {knobs} {excluded}")
+
 # --- 実行時テスト（clang++ があれば） ---
 CLANG = shutil.which("clang++") or "/usr/lib/llvm-23/bin/clang++"
 if not os.path.exists(CLANG):
@@ -207,6 +252,7 @@ else:
 #include <cmath>
 #include <cstring>
 #include <unistd.h>
+#include <sched.h>
 #include <sys/wait.h>
 extern "C" {
 void apply_par(float* a, int n);
@@ -218,6 +264,26 @@ int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "all";
     if (std::strcmp(mode, "bad") == 0) {           // bad range: --check で abort するはず
         printf("%f\n", checked(buf, 2000));
+        return 0;
+    }
+    if (std::strcmp(mode, "stress") == 0) {
+        // 小さい並列ループを間を空けながら繰り返す。ワーカが
+        // cond_wait に落ちた直後に次のジョブが来る状況を量産し、
+        // 起こし忘れ（Dekker型）で固まらないことを確かめる。
+        // 回数は環境変数 DRAGSTER_STRESS_ITERS で調整可（既定100万）。
+        const char* e = std::getenv("DRAGSTER_STRESS_ITERS");
+        long iters = e ? std::atol(e) : 1000000L;
+        for (long it = 0; it < iters; it++) {
+            int n = 1 + (int)(it % 64);
+            fill_par(buf, n);
+            if (buf[n - 1] != 2.0f) {
+                printf("FAIL stress it=%ld n=%d got=%f\n", it, n, buf[n - 1]);
+                return 1;
+            }
+            if (it % 997 == 996) usleep(300);       // ワーカを寝かせる
+            else if (it % 7 == 6) sched_yield();    // 順序を乱す
+        }
+        printf("ok: parallel stress x%ld\n", iters);
         return 0;
     }
     if (std::strcmp(mode, "align") == 0) {           // misaligned: --check で abort するはず
@@ -295,6 +361,19 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
             if r.returncode != 0:
                 FAILED.append(f"runtime check={check}")
                 print(f"FAIL runtime check={check} rc={r.returncode} {r.stderr}")
+            if not check and r.returncode == 0:
+                try:
+                    r2 = subprocess.run([exe, "stress"],
+                                        capture_output=True, text=True,
+                                        env=env, timeout=180)
+                    print(r2.stdout, end="")
+                    if r2.returncode != 0:
+                        FAILED.append("parallel stress")
+                        print(f"FAIL parallel stress rc={r2.returncode} "
+                              f"{r2.stderr}")
+                except subprocess.TimeoutExpired:
+                    FAILED.append("parallel stress timeout")
+                    print("FAIL parallel stress: timeout (hang?)")
             if check:
                 for mode in ("bad", "align"):
                     r = subprocess.run([exe, mode], capture_output=True,

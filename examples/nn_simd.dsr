@@ -53,8 +53,10 @@ fn dot_simd(a: ptr<f32, noalias, nonnull, align=64>,
 }
 
 // dot積 SIMD 4アキュムレータ + prefetch（先読み距離は @tune 候補。
-// 既定は先頭の1024。実測選択は tune.py、設計は DESIGN_TUNING.md）
-@tune(prefetch=[1024, 256, 512, 2048, 4096])
+// 既定は先頭の1024。候補は対象配列（8192要素）より十分小さい範囲に
+// 絞る。配列より大きい距離は実質「prefetchなし」の選択になるため
+// 候補に入れない。実測選択は tune.py、設計は DESIGN_TUNING.md）
+@tune(prefetch=[1024, 128, 256, 512])
 @hot
 fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
                b: ptr<f32, noalias, nonnull, align=64>,
