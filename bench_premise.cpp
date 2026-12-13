@@ -4,42 +4,39 @@
 // Dragster の前提宣言（align=64 / noalias / 範囲 / fast-math /
 // ループ注釈）と同等の前提をC++側にも書いた版を用意し、
 // それと比べて勝てるかで言語としての価値を確かめる。
-//
-// 前提C++版が使うもの:
-//   __builtin_assume_aligned(p, 64)   … align=64
-//   __restrict__                      … noalias
-//   ASSUME(n % 64 == 0 等)  … 範囲・倍数の前提
-//   ループpragma                      … @simd / @unroll / ivdep 相当
-//     clang: #pragma clang loop vectorize(enable) interleave_count(4)
-//     gcc:   #pragma GCC ivdep + #pragma omp simd aligned(...:64)
-//   -ffast-math                       … f32<fast>
-//   __attribute__((hot))              … @hot
-// 並列版は OpenMP にも同じ前提を書く（assume_aligned + omp simd）。
-//
-// 単スレッドC++関数は noinline にする。staticのままだと計測ループに
-// インライン展開され、外部関数呼び出しのDragster側と条件が揃わず
-// C++側が約1割遅く見える（2026-12-13検証: clang前提dotは
-// インライン時約3.73ms、別TU/noinlineで約3.34ms、Dragsterと同等）。
+// C++カーネルは bench_premise_kernels.cpp（別TU）に置き、Dragster側と
+// 同じ外部関数呼び出しの条件に完全に揃える。同一TU内だと static +
+// noinline でもコード配置の影響でC++側が約1割遅く見えることが
+// あった（2026-12-13検証）。LTOは使わないこと。
 //
 // 計測はプロセスを分ける（DragsterプールとOpenMPプールのスピン待ちが
 // CPUを取り合うため）:
-//   ./bench_premise dragster   # Dragster + 前提なしC++
-//   ./bench_premise premise    # 前提C++（単スレッド + OpenMP並列）
-//   ./bench_premise premise-single  # 前提C++単スレッドのみ
+//   ./bench_premise_clang dragster       # Dragster + 前提なしC++
+//   ./bench_premise_clang premise-single # 前提C++単スレッドのみ
 //     （clang++でビルドしてDragster IRと同じバックエンドで比べる用。
 //       g++版とclang++版では前提なしC++自体の速度が違うため、
 //       単スレッド比較はコンパイラを揃えること）
-//   ./bench_premise verify     # 照合のみ
-// 各ベンチは7試行の best と median を出す。複数回実行して
-// ばらつきを見ること（VMでは単発の外れ値が出る）。
+//   ./bench_premise_clang cache          # キャッシュサイズ別dot
+//     （256bit自動ベクトル化 vs 明示512bit SIMD。clang++版で測ること。
+//       256bit列の幅指定pragmaはclangのみ有効）
+//   ./bench_premise_gcc premise          # 前提C++（単スレッド + OpenMP並列）
+//   ./bench_premise_gcc premise-single   # 前提C++単スレッド（g++参考値）
+//   ./bench_premise_clang verify         # 照合のみ
+// 各ベンチはウォームアップ1回 + 7試行の best / median / max を出す。
+// 複数回実行してばらつきを見ること（VMでは単発の外れ値が出る）。
+// 単スレッド計測は taskset -c <cpu> で固定すると移行ノイズが減る。
 //
 // ビルド例（libompがない環境）:
 //   for f in nn nn_simd parallel; do
 //     python3 dragster.py examples/$f.dsr $f.ll
 //     clang++ -O3 -march=native -ffast-math -c $f.ll -o $f.o
 //   done
+//   clang++ -O3 -march=native -ffast-math bench_premise.cpp \
+//       bench_premise_kernels.cpp nn.o nn_simd.o parallel.o \
+//       -o bench_premise_clang
 //   g++ -O3 -march=native -ffast-math -fopenmp bench_premise.cpp \
-//       nn.o nn_simd.o parallel.o -o bench_premise
+//       bench_premise_kernels.cpp nn.o nn_simd.o parallel.o \
+//       -o bench_premise_gcc
 // libompがある環境では clang++ -fopenmp でも同じソースが使える
 // （その場合ループpragmaは clang 側の分岐になる）。
 #include <cstdio>
@@ -50,6 +47,9 @@
 #include <random>
 #include <vector>
 #include <cstring>
+#include <tuple>
+
+#include "bench_premise_kernels.h"
 
 extern "C" {
 // examples/nn.dsr
@@ -59,6 +59,7 @@ void matvec_relu(const float* w, const float* x, const float* bias,
 void saxpy_relu(float alpha, const float* x, float* y, int n);
 // examples/nn_simd.dsr
 float dot_simd(const float* a, const float* b, int n);
+float dot_simd8(const float* a, const float* b, int n);
 void matvec_relu_simd(const float* w, const float* x, const float* bias,
                       float* y, int rows, int cols);
 void saxpy_relu_simd(float alpha, const float* x, float* y, int n);
@@ -85,138 +86,6 @@ struct Aligned {
     const T& operator[](size_t i) const { return p[i]; }
 };
 
-// ループ前提pragma（コンパイラ別）。Dragster の @simd/@unroll 相当。
-#if defined(__clang__)
-#define PREMISE_LOOP _Pragma("clang loop vectorize(enable) interleave_count(4)")
-#define ASSUME(x) __builtin_assume(x)
-#elif defined(__GNUC__)
-#define PREMISE_LOOP _Pragma("GCC ivdep")
-// GCC 13 には __builtin_assume がないため C++23 [[assume]] を使う
-#define ASSUME(x) [[assume(x)]]
-#else
-#define PREMISE_LOOP
-#define ASSUME(x)
-#endif
-
-// ---- 前提なしC++（既存ベンチ相当: __restrict__ のみ） ----
-__attribute__((hot,noinline))
-static float dot_cpp(const float* __restrict__ a,
-                     const float* __restrict__ b, int n) {
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) sum += a[i] * b[i];
-    return sum;
-}
-__attribute__((hot,noinline))
-static void matvec_cpp(const float* __restrict__ w,
-                       const float* __restrict__ x,
-                       const float* __restrict__ bias,
-                       float* __restrict__ y, int rows, int cols) {
-    for (int r = 0; r < rows; r++) {
-        float sum = bias[r];
-        const float* __restrict__ wr = w + (size_t)r * cols;
-        for (int c = 0; c < cols; c++) sum += wr[c] * x[c];
-        y[r] = sum > 0.0f ? sum : 0.0f;
-    }
-}
-__attribute__((hot,noinline))
-static void saxpy_cpp(float alpha, const float* __restrict__ x,
-                      float* __restrict__ y, int n) {
-    for (int i = 0; i < n; i++) {
-        float v = alpha * x[i] + y[i];
-        y[i] = v > 0.0f ? v : 0.0f;
-    }
-}
-
-// ---- 前提C++（Dragsterと同じ前提を全部書く） ----
-__attribute__((hot,noinline))
-static float dot_premise(const float* __restrict__ a0,
-                         const float* __restrict__ b0, int n) {
-    const float* __restrict__ a =
-        (const float*)__builtin_assume_aligned(a0, 64);
-    const float* __restrict__ b =
-        (const float*)__builtin_assume_aligned(b0, 64);
-    ASSUME(n >= 0 && n <= 65536 && n % 64 == 0);
-    float sum = 0.0f;
-    PREMISE_LOOP
-    for (int i = 0; i < n; i++) sum += a[i] * b[i];
-    return sum;
-}
-__attribute__((hot,noinline))
-static void matvec_premise(const float* __restrict__ w0,
-                           const float* __restrict__ x0,
-                           const float* __restrict__ bias0,
-                           float* __restrict__ y0, int rows, int cols) {
-    const float* __restrict__ w =
-        (const float*)__builtin_assume_aligned(w0, 64);
-    const float* __restrict__ x =
-        (const float*)__builtin_assume_aligned(x0, 64);
-    const float* __restrict__ bias =
-        (const float*)__builtin_assume_aligned(bias0, 64);
-    float* __restrict__ y = (float*)__builtin_assume_aligned(y0, 64);
-    ASSUME(rows >= 0 && rows <= 4096);
-    ASSUME(cols >= 0 && cols <= 4096 && cols % 16 == 0);
-    for (int r = 0; r < rows; r++) {
-        float sum = bias[r];
-        const float* __restrict__ wr =
-            (const float*)__builtin_assume_aligned(w + (size_t)r * cols, 64);
-        PREMISE_LOOP
-        for (int c = 0; c < cols; c++) sum += wr[c] * x[c];
-        y[r] = sum > 0.0f ? sum : 0.0f;
-    }
-}
-__attribute__((hot,noinline))
-static void saxpy_premise(float alpha, const float* __restrict__ x0,
-                          float* __restrict__ y0, int n) {
-    const float* __restrict__ x =
-        (const float*)__builtin_assume_aligned(x0, 64);
-    float* __restrict__ y = (float*)__builtin_assume_aligned(y0, 64);
-    ASSUME(n >= 0 && n <= 16777216 && n % 16 == 0);
-    PREMISE_LOOP
-    for (int i = 0; i < n; i++) {
-        float v = alpha * x[i] + y[i];
-        y[i] = v > 0.0f ? v : 0.0f;
-    }
-}
-
-// ---- 前提C++ + OpenMP並列（@parallel + 前提 相当） ----
-__attribute__((hot,noinline))
-static void matvec_premise_omp(const float* __restrict__ w0,
-                               const float* __restrict__ x0,
-                               const float* __restrict__ bias0,
-                               float* __restrict__ y0, int rows, int cols) {
-    const float* __restrict__ w =
-        (const float*)__builtin_assume_aligned(w0, 64);
-    const float* __restrict__ x =
-        (const float*)__builtin_assume_aligned(x0, 64);
-    const float* __restrict__ bias =
-        (const float*)__builtin_assume_aligned(bias0, 64);
-    float* __restrict__ y = (float*)__builtin_assume_aligned(y0, 64);
-    ASSUME(rows >= 0 && rows <= 8192);
-    ASSUME(cols >= 0 && cols <= 8192 && cols % 16 == 0);
-#pragma omp parallel for schedule(static)
-    for (int r = 0; r < rows; r++) {
-        float sum = bias[r];
-        const float* __restrict__ wr =
-            (const float*)__builtin_assume_aligned(w + (size_t)r * cols, 64);
-        PREMISE_LOOP
-        for (int c = 0; c < cols; c++) sum += wr[c] * x[c];
-        y[r] = sum > 0.0f ? sum : 0.0f;
-    }
-}
-__attribute__((hot,noinline))
-static void saxpy_premise_omp(float alpha, const float* __restrict__ x0,
-                              float* __restrict__ y0, int n) {
-    const float* __restrict__ x =
-        (const float*)__builtin_assume_aligned(x0, 64);
-    float* __restrict__ y = (float*)__builtin_assume_aligned(y0, 64);
-    ASSUME(n >= 0 && n <= 16777216 && n % 16 == 0);
-#pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; i++) {
-        float v = alpha * x[i] + y[i];
-        y[i] = v > 0.0f ? v : 0.0f;
-    }
-}
-
 static bool close(double got, double ref, double tol) {
     return std::fabs(got - ref) <= tol + 1e-4 * std::fabs(ref);
 }
@@ -225,6 +94,7 @@ template <typename F>
 static void bench(const char* name, int reps, F&& fn) {
     std::vector<double> times;
     double sink = 0;
+    sink += fn(reps);  // ウォームアップ（キャッシュ・プール起動）
     for (int trial = 0; trial < 7; trial++) {
         auto t0 = std::chrono::steady_clock::now();
         sink += fn(reps);
@@ -233,8 +103,9 @@ static void bench(const char* name, int reps, F&& fn) {
             std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
     std::sort(times.begin(), times.end());
-    printf("%-34s best %.3f ms median %.3f ms (sink=%f)\n", name,
-           times.front(), times[times.size() / 2], sink);
+    printf("%-34s best %.3f ms median %.3f ms max %.3f ms (sink=%f)\n",
+           name, times.front(), times[times.size() / 2], times.back(),
+           sink);
 }
 
 int main(int argc, char** argv) {
@@ -243,10 +114,12 @@ int main(int argc, char** argv) {
     const bool do_premise = std::strcmp(mode, "premise") == 0
         || std::strcmp(mode, "premise-single") == 0;
     const bool do_omp = std::strcmp(mode, "premise") == 0;
+    const bool do_cache = std::strcmp(mode, "cache") == 0;
     const bool do_verify = std::strcmp(mode, "verify") == 0 || do_dragster
-        || do_premise;
+        || do_premise || do_cache;
     if (!do_verify) {
-        printf("usage: %s [dragster|premise|premise-single|verify]\n", argv[0]);
+        printf("usage: %s [dragster|premise|premise-single|cache|verify]\n",
+               argv[0]);
         return 2;
     }
 #ifndef _OPENMP
@@ -276,8 +149,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; i++) ref += (double)a[i] * b[i];
         check(close(dot_cpp(a.p, b.p, n), ref, 1e-2), "dot_cpp");
         check(close(dot_premise(a.p, b.p, n), ref, 1e-2), "dot_premise");
+        check(close(dot_premise_256(a.p, b.p, n), ref, 1e-2),
+              "dot_premise_256");
         check(close(dot(a.p, b.p, n), ref, 1e-2), "dot dragster");
         check(close(dot_simd(a.p, b.p, n), ref, 1e-2), "dot_simd dragster");
+        check(close(dot_simd8(a.p, b.p, n), ref, 1e-2),
+              "dot_simd8 dragster");
     }
     {
         const int rows = 512, cols = 512;
@@ -344,6 +221,78 @@ int main(int argc, char** argv) {
     printf("verify: %d checks, %d failed\n", checked, failed);
     if (failed) return 1;
     if (std::strcmp(mode, "verify") == 0) return 0;
+
+    // ---- ベンチ: キャッシュサイズ別dot ----
+    // 256bit自動ベクトル化（前提C++ + vectorize_width(8)、clangのみ）
+    // vs 明示512bit SIMD（dot_simd = vec<f32,16>×4acc）。
+    // 参考列: 前提C++ネイティブ幅自動ベクトル化 / Dragster自動
+    // ベクトル化（dot）/ 明示256bit（dot_simd8 = vec<f32,8>×4acc）。
+    // サイズは2配列合計のフットプリントで決める（f32×2 = 8B/要素）:
+    //   L1: n=2048（16KiB）/ L2: n=65536（512KiB）/
+    //   L3: n=1048576（8MiB）/ メモリ: n=8388608（64MiB）
+    // 前提範囲（n<=65536）に収めるため、大きいサイズは65536要素
+    // チャンクに分けて呼ぶ（全実装同じチャンク分割・同じ呼び出し回数。
+    // チャンク境界は64バイト整列を保つ）。
+    if (do_cache) {
+        using DotFn = float (*)(const float*, const float*, int);
+        struct Impl { const char* name; DotFn fn; };
+        const Impl impls[] = {
+            {"autovec256 premise cpp", dot_premise_256},
+            {"autovec native premise cpp", dot_premise},
+            {"autovec dragster", dot},
+            {"simd512 dragster", dot_simd},
+            {"simd256 dragster", dot_simd8},
+        };
+        struct Size { const char* label; int n; int reps; };
+        const Size sizes[] = {
+            {"L1", 2048, 100000},
+            {"L2", 65536, 2000},
+            {"L3", 1048576, 200},
+            {"mem", 8388608, 30},
+        };
+        for (const Size& sz : sizes) {
+            Aligned<float> a(sz.n), b(sz.n);
+            for (int i = 0; i < sz.n; i++) { a[i] = uf(rng); b[i] = uf(rng); }
+            auto chunked = [&](DotFn fn) {
+                double s = 0;
+                for (int off = 0; off < sz.n; off += 65536) {
+                    int chunk = std::min(65536, sz.n - off);
+                    s += fn(a.p + off, b.p + off, chunk);
+                }
+                return s;
+            };
+            double ref = 0;
+            for (int i = 0; i < sz.n; i++) ref += (double)a[i] * b[i];
+            for (const Impl& im : impls) {
+                char what[96];
+                std::snprintf(what, sizeof(what), "cache %s %s", sz.label,
+                              im.name);
+                check(close(chunked(im.fn), ref, 1e-2), what);
+            }
+            printf("cache %s: n=%d footprint=%.0f KiB reps=%d\n", sz.label,
+                   sz.n, sz.n * 8.0 / 1024.0, sz.reps);
+            for (const Impl& im : impls) {
+                char name[96];
+                std::snprintf(name, sizeof(name), "dot %s %s", sz.label,
+                              im.name);
+                bench(name, sz.reps, [&](int r) {
+                    double s = 0;
+                    for (int i = 0; i < r; i++) {
+                        // 純粋関数のループ不変ホイスティング防止
+                        const float* p = a.p;
+                        asm volatile("" : "+r"(p));
+                        for (int off = 0; off < sz.n; off += 65536) {
+                            int chunk = std::min(65536, sz.n - off);
+                            s += im.fn(p + off, b.p + off, chunk);
+                        }
+                    }
+                    return s;
+                });
+            }
+        }
+        printf("verify(cache): %d checks, %d failed\n", checked, failed);
+        return failed ? 1 : 0;
+    }
 
     // ---- ベンチ: dot 8192x5000 ----
     {

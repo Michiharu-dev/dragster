@@ -1,0 +1,340 @@
+// Dragster: NNUE 第1層〜出力層の整数完全一致カーネル
+// （halfkahm2_512x2-16-32 形: 蓄積 512x2 -> 16 -> 32 -> 1）
+//
+// 重み・バイアスは全て呼び出し側が渡すポインタで、このファイルに
+// 重みの値は含まれない。照合は golden_local_check.py（ローカル専用
+// データを引数で渡す。データ自体はリポジトリに入れない）。
+//
+// 計算（全て整数、許容誤差なし）:
+//   l1_in[k]  = clamp(acc_stm[k], 0, 127)      k=0..511
+//   l1_in[512+k] = clamp(acc_opp[k], 0, 127)   （手番側が先）
+//   l1_sum[o] = b1[o] + sum_k l1_in[k] * w1[o][k]     o=0..15, k=0..1023
+//   l1_out[o] = clamp(l1_sum[o] >> 6, 0, 127)  o=0..15、16..31 は 0
+//   l2_sum[o] = b2[o] + sum_k l1_out[k] * w2[o][k]    o=0..31, k=0..31
+//   l2_out[o] = clamp(l2_sum[o] >> 6, 0, 127)  o=0..31
+//   out       = bo + sum_k l2_out[k] * wo[k]          k=0..31
+// >> は算術右シフト。入力は 0..127 なので maddubs のペア積和は
+// i16 に収まり飽和しない（重み -128 でも 2*127*128=32512 < 32768）。
+// よって maddubs / VNNI / フォールバックは全て同じ値になる。
+//
+// 経路は examples/nn_int8.dsr と同じ5つ:
+//   nnue_forward_maddubs256 / _maddubs512 / _vnni256 / _vnni512 /
+//   _vnni512_fallback（明示フォールバック）
+// 第2層・出力層は入力長32のため256bit幅の dot を使う（512bit経路も
+// 同じ。512bit化は詰め物付きレイアウトが要るためここではしない）。
+// 蓄積の clamp と活性化は経路の幅（256/512）で行う。
+// 前提: 全ポインタ64バイト整列・重ならない。stm は 0=先手 / 1=後手。
+
+// ---- 蓄積 -> l1_in（clamp 0..127、手番側を先に並べる） ----
+
+@inline
+fn clamp_acc256(first: ptr<i16, noalias, nonnull, align=64>,
+                second: ptr<i16, noalias, nonnull, align=64>,
+                out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    for k in 0..32 {
+        vstore(out, k * 16,
+               clamp_u8(min(max(vload16(first, k * 16), 0), 127)))
+        vstore(out, 512 + k * 16,
+               clamp_u8(min(max(vload16(second, k * 16), 0), 127)))
+    }
+}
+
+@inline
+fn clamp_acc512(first: ptr<i16, noalias, nonnull, align=64>,
+                second: ptr<i16, noalias, nonnull, align=64>,
+                out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    for k in 0..16 {
+        vstore(out, k * 32,
+               clamp_u8(min(max(vload32(first, k * 32), 0), 127)))
+        vstore(out, 512 + k * 32,
+               clamp_u8(min(max(vload32(second, k * 32), 0), 127)))
+    }
+}
+
+// ---- 活性化 clamp(sum >> 6, 0, 127) ----
+
+@inline
+fn act16_256(sum: ptr<i32, noalias, nonnull, align=64>,
+             out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    for k in 0..2 {
+        vstore(out, k * 8,
+               clamp_u8(min(max(vload8(sum, k * 8) >> 6, 0), 127)))
+    }
+    for i in 16..32 { out[i] = 0 }
+}
+
+@inline
+fn act16_512(sum: ptr<i32, noalias, nonnull, align=64>,
+             out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    vstore(out, 0, clamp_u8(min(max(vload16(sum, 0) >> 6, 0), 127)))
+    for i in 16..32 { out[i] = 0 }
+}
+
+@inline
+fn act32_256(sum: ptr<i32, noalias, nonnull, align=64>,
+             out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    for k in 0..4 {
+        vstore(out, k * 8,
+               clamp_u8(min(max(vload8(sum, k * 8) >> 6, 0), 127)))
+    }
+}
+
+@inline
+fn act32_512(sum: ptr<i32, noalias, nonnull, align=64>,
+             out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    for k in 0..2 {
+        vstore(out, k * 16,
+               clamp_u8(min(max(vload16(sum, k * 16) >> 6, 0), 127)))
+    }
+}
+
+// ---- dot 積（長さ1024 = 第1層、長さ32 = 第2層・出力層） ----
+
+@inline
+fn dot1024_maddubs256(x: ptr<u8, noalias, nonnull, align=64>,
+                      w: ptr<i8, noalias, nonnull, align=64>,
+                      w_off: i32) -> i32 {
+    ones: vec<i16,16> = 1
+    acc: vec<i32,8> = 0
+    for k in 0..32 {
+        acc += maddwd(maddubs(vload32(x, k * 32),
+                              vload32(w, w_off + k * 32)), ones)
+    }
+    return hsum(acc)
+}
+
+@inline
+fn dot1024_maddubs512(x: ptr<u8, noalias, nonnull, align=64>,
+                      w: ptr<i8, noalias, nonnull, align=64>,
+                      w_off: i32) -> i32 {
+    ones: vec<i16,32> = 1
+    acc: vec<i32,16> = 0
+    for k in 0..16 {
+        acc += maddwd(maddubs(vload64(x, k * 64),
+                              vload64(w, w_off + k * 64)), ones)
+    }
+    return hsum(acc)
+}
+
+@inline
+fn dot1024_vnni256(x: ptr<u8, noalias, nonnull, align=64>,
+                   w: ptr<i8, noalias, nonnull, align=64>,
+                   w_off: i32) -> i32 {
+    acc: vec<i32,8> = 0
+    for k in 0..32 {
+        acc = vpdpbusd(acc, vload32(x, k * 32), vload32(w, w_off + k * 32))
+    }
+    return hsum(acc)
+}
+
+@inline
+fn dot1024_vnni512(x: ptr<u8, noalias, nonnull, align=64>,
+                   w: ptr<i8, noalias, nonnull, align=64>,
+                   w_off: i32) -> i32 {
+    acc: vec<i32,16> = 0
+    for k in 0..16 {
+        acc = vpdpbusd(acc, vload64(x, k * 64), vload64(w, w_off + k * 64))
+    }
+    return hsum(acc)
+}
+
+@inline
+fn dot1024_vnni512_fallback(x: ptr<u8, noalias, nonnull, align=64>,
+                            w: ptr<i8, noalias, nonnull, align=64>,
+                            w_off: i32) -> i32 {
+    acc: vec<i32,16> = 0
+    for k in 0..16 {
+        acc = vpdpbusd_fallback(acc, vload64(x, k * 64),
+                                vload64(w, w_off + k * 64))
+    }
+    return hsum(acc)
+}
+
+@inline
+fn dot32_maddubs(x: ptr<u8, noalias, nonnull, align=64>,
+                 w: ptr<i8, noalias, nonnull, align=64>,
+                 w_off: i32) -> i32 {
+    ones: vec<i16,16> = 1
+    acc: vec<i32,8> = 0
+    acc += maddwd(maddubs(vload32(x, 0), vload32(w, w_off)), ones)
+    return hsum(acc)
+}
+
+@inline
+fn dot32_vnni(x: ptr<u8, noalias, nonnull, align=64>,
+              w: ptr<i8, noalias, nonnull, align=64>,
+              w_off: i32) -> i32 {
+    acc: vec<i32,8> = 0
+    acc = vpdpbusd(acc, vload32(x, 0), vload32(w, w_off))
+    return hsum(acc)
+}
+
+@inline
+fn dot32_vnni_fallback(x: ptr<u8, noalias, nonnull, align=64>,
+                       w: ptr<i8, noalias, nonnull, align=64>,
+                       w_off: i32) -> i32 {
+    acc: vec<i32,8> = 0
+    acc = vpdpbusd_fallback(acc, vload32(x, 0), vload32(w, w_off))
+    return hsum(acc)
+}
+
+// ---- maddubs256 経路 ----
+
+@hot
+fn nnue_forward_maddubs256(
+        acc_black: ptr<i16, noalias, nonnull, align=64>,
+        acc_white: ptr<i16, noalias, nonnull, align=64>,
+        stm: i32,
+        w1: ptr<i8, noalias, nonnull, align=64>,
+        b1: ptr<i32, noalias, nonnull, align=64>,
+        w2: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>,
+        bo: i32,
+        l1_in: ptr<u8, noalias, nonnull, align=64, mut>,
+        l1_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l1_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        l2_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l2_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    if stm == 0 { clamp_acc256(acc_black, acc_white, l1_in) }
+    if stm != 0 { clamp_acc256(acc_white, acc_black, l1_in) }
+    for o in 0..16 {
+        l1_sum[o] = dot1024_maddubs256(l1_in, w1, o * 1024) + b1[o]
+    }
+    act16_256(l1_sum, l1_out)
+    for o in 0..32 {
+        l2_sum[o] = dot32_maddubs(l1_out, w2, o * 32) + b2[o]
+    }
+    act32_256(l2_sum, l2_out)
+    out[0] = dot32_maddubs(l2_out, wo, 0) + bo
+}
+
+// ---- maddubs512 経路 ----
+
+@hot
+fn nnue_forward_maddubs512(
+        acc_black: ptr<i16, noalias, nonnull, align=64>,
+        acc_white: ptr<i16, noalias, nonnull, align=64>,
+        stm: i32,
+        w1: ptr<i8, noalias, nonnull, align=64>,
+        b1: ptr<i32, noalias, nonnull, align=64>,
+        w2: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>,
+        bo: i32,
+        l1_in: ptr<u8, noalias, nonnull, align=64, mut>,
+        l1_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l1_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        l2_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l2_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    if stm == 0 { clamp_acc512(acc_black, acc_white, l1_in) }
+    if stm != 0 { clamp_acc512(acc_white, acc_black, l1_in) }
+    for o in 0..16 {
+        l1_sum[o] = dot1024_maddubs512(l1_in, w1, o * 1024) + b1[o]
+    }
+    act16_512(l1_sum, l1_out)
+    for o in 0..32 {
+        l2_sum[o] = dot32_maddubs(l1_out, w2, o * 32) + b2[o]
+    }
+    act32_512(l2_sum, l2_out)
+    out[0] = dot32_maddubs(l2_out, wo, 0) + bo
+}
+
+// ---- vnni256 経路 ----
+
+@hot
+fn nnue_forward_vnni256(
+        acc_black: ptr<i16, noalias, nonnull, align=64>,
+        acc_white: ptr<i16, noalias, nonnull, align=64>,
+        stm: i32,
+        w1: ptr<i8, noalias, nonnull, align=64>,
+        b1: ptr<i32, noalias, nonnull, align=64>,
+        w2: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>,
+        bo: i32,
+        l1_in: ptr<u8, noalias, nonnull, align=64, mut>,
+        l1_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l1_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        l2_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l2_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    if stm == 0 { clamp_acc256(acc_black, acc_white, l1_in) }
+    if stm != 0 { clamp_acc256(acc_white, acc_black, l1_in) }
+    for o in 0..16 {
+        l1_sum[o] = dot1024_vnni256(l1_in, w1, o * 1024) + b1[o]
+    }
+    act16_256(l1_sum, l1_out)
+    for o in 0..32 {
+        l2_sum[o] = dot32_vnni(l1_out, w2, o * 32) + b2[o]
+    }
+    act32_256(l2_sum, l2_out)
+    out[0] = dot32_vnni(l2_out, wo, 0) + bo
+}
+
+// ---- vnni512 経路 ----
+
+@hot
+fn nnue_forward_vnni512(
+        acc_black: ptr<i16, noalias, nonnull, align=64>,
+        acc_white: ptr<i16, noalias, nonnull, align=64>,
+        stm: i32,
+        w1: ptr<i8, noalias, nonnull, align=64>,
+        b1: ptr<i32, noalias, nonnull, align=64>,
+        w2: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>,
+        bo: i32,
+        l1_in: ptr<u8, noalias, nonnull, align=64, mut>,
+        l1_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l1_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        l2_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l2_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    if stm == 0 { clamp_acc512(acc_black, acc_white, l1_in) }
+    if stm != 0 { clamp_acc512(acc_white, acc_black, l1_in) }
+    for o in 0..16 {
+        l1_sum[o] = dot1024_vnni512(l1_in, w1, o * 1024) + b1[o]
+    }
+    act16_512(l1_sum, l1_out)
+    for o in 0..32 {
+        l2_sum[o] = dot32_vnni(l1_out, w2, o * 32) + b2[o]
+    }
+    act32_512(l2_sum, l2_out)
+    out[0] = dot32_vnni(l2_out, wo, 0) + bo
+}
+
+// ---- vnni512_fallback 経路 ----
+
+@hot
+fn nnue_forward_vnni512_fallback(
+        acc_black: ptr<i16, noalias, nonnull, align=64>,
+        acc_white: ptr<i16, noalias, nonnull, align=64>,
+        stm: i32,
+        w1: ptr<i8, noalias, nonnull, align=64>,
+        b1: ptr<i32, noalias, nonnull, align=64>,
+        w2: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>,
+        bo: i32,
+        l1_in: ptr<u8, noalias, nonnull, align=64, mut>,
+        l1_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l1_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        l2_sum: ptr<i32, noalias, nonnull, align=64, mut>,
+        l2_out: ptr<u8, noalias, nonnull, align=64, mut>,
+        out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    if stm == 0 { clamp_acc512(acc_black, acc_white, l1_in) }
+    if stm != 0 { clamp_acc512(acc_white, acc_black, l1_in) }
+    for o in 0..16 {
+        l1_sum[o] = dot1024_vnni512_fallback(l1_in, w1, o * 1024) + b1[o]
+    }
+    act16_512(l1_sum, l1_out)
+    for o in 0..32 {
+        l2_sum[o] = dot32_vnni_fallback(l1_out, w2, o * 32) + b2[o]
+    }
+    act32_512(l2_sum, l2_out)
+    out[0] = dot32_vnni_fallback(l2_out, wo, 0) + bo
+}
+

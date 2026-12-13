@@ -15,6 +15,8 @@
 - 整数SIMD（vec<i8/u8/i16/i32>・maddubs/maddwd/vpdpbusd・飽和変換。
   VNNIなし target-features では汎用IRフォールバックに切り替わる）
 - tune.py の組探索（paired_knobs）と prefetch「なし」候補0
+- const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
+  完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -42,7 +44,7 @@ FAILED = []
 def expect_error(name, src, **kw):
     try:
         compile_src(src, **kw)
-    except ValueError as e:
+    except (ValueError, SyntaxError) as e:
         print(f"ok (error as expected): {name}: {e}")
         return
     FAILED.append(name)
@@ -473,6 +475,196 @@ if knobs["prefetch"] == [0, 128] and len(excluded) == 1:
 else:
     FAILED.append("prefetch none filter")
     print(f"FAIL prefetch none filter: {knobs} {excluded}")
+
+# --- const サイズ決め打ち / ptr size・padded 前提 ---
+CONST_SRC = """
+const IN = 1024
+const OUT = 16
+const W = OUT * IN
+const TAIL = 1000
+@hot
+fn layer_c(x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+           w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+           out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>)
+        -> void {
+    for o in 0..OUT {
+        acc: vec<i32,16> = 0
+        for k in 0..IN / 64 {
+            acc = vpdpbusd(acc, vload64(x, k * 64),
+                           vload64(w, o * IN + k * 64))
+        }
+        out[o] = hsum(acc)
+    }
+}
+@hot
+fn dot_tail_c(x: ptr<u8, noalias, nonnull, align=64, size=TAIL, padded=64>,
+              w: ptr<i8, noalias, nonnull, align=64, size=TAIL, padded=64>)
+        -> i32 {
+    acc: vec<i32,16> = 0
+    for k in 0..(TAIL + 63) / 64 {
+        acc = vpdpbusd(acc, vload64(x, k * 64), vload64(w, k * 64))
+    }
+    return hsum(acc)
+}
+fn read_at_c(x: ptr<u8, noalias, nonnull, align=64, size=TAIL, padded=64>,
+             i: int<0..4096>) -> i32 {
+    return i32(x[i])
+}
+fn scratch_c(x: ptr<f32, noalias, nonnull, align=64, size=IN>) -> f32<fast> {
+    static buf: array<f32, IN>
+    s: f32<fast> = 0.0
+    for i in 0..IN / 64 {
+        buf[i] = x[i]
+        s += buf[i]
+    }
+    return s
+}
+"""
+ir = expect_ok("const size/padded source", CONST_SRC)
+for needle in ("dereferenceable(1088)",      # x: (1024+64) * 1B
+               "dereferenceable(16448)",     # w: (16384+64) * 1B
+               "dereferenceable(64)",        # out: 16 * 4B
+               "llvm.loop.unroll.full",      # const回数ループ完全展開
+               "[1024 x float]"):            # array<f32, IN>
+    if needle in ir:
+        print(f"ok: const IR has {needle}")
+    else:
+        FAILED.append(f"const IR {needle}")
+        print(f"FAIL: const IR missing {needle}")
+ir_check = expect_ok("const size/padded check source", CONST_SRC, check=True)
+if ("dereferenceable" not in ir_check
+        and "padding is not zero" in ir_check
+        and "llvm.loop.unroll.full" not in ir_check):
+    print("ok: --check strips premise attrs, checks padding zero")
+else:
+    FAILED.append("const check IR")
+    print("FAIL: --check should strip dereferenceable/unroll.full and "
+          "check padding zero")
+# リテラルだけのループには自動完全展開を付けない（従来挙動維持）
+ir_lit = expect_ok("literal loop no auto unroll", """
+fn f(a: ptr<f32, noalias, nonnull, align=64, mut>) -> void {
+    for i in 0..16 {
+        a[i] = 0.0
+    }
+}
+""")
+if "llvm.loop.unroll.full" not in ir_lit:
+    print("ok: literal loop keeps previous behavior")
+else:
+    FAILED.append("literal loop unroll")
+    print("FAIL: literal loop should not auto-unroll")
+expect_error("write to const", CONST_SRC.replace(
+    "out[o] = hsum(acc)", "IN = 3"))
+expect_error("duplicate const", "const A = 1\nconst A = 2\n" + CONST_SRC)
+expect_error("const referencing later const",
+             "const A = B + 1\nconst B = 2\nfn f() -> i32 { return A }\n")
+expect_error("const tune_ prefix reserved",
+             "const tune_x = 1\nfn f() -> i32 { return tune_x }\n")
+expect_error("padded without size", """
+fn f(x: ptr<u8, noalias, nonnull, align=64, padded=64>) -> i32 {
+    return i32(x[0])
+}
+""")
+expect_error("unknown ptr attr typo", """
+fn f(x: ptr<u8, noalias, nonnull, align=64, paddded=64>) -> i32 {
+    return i32(x[0])
+}
+""")
+expect_error("size with unknown const", """
+fn f(x: ptr<u8, noalias, nonnull, align=64, size=NOPE>) -> i32 {
+    return i32(x[0])
+}
+""")
+expect_error("call with smaller extent", """
+const IN = 1024
+fn need(x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>)
+        -> i32 {
+    return i32(x[0])
+}
+fn give(x: ptr<u8, noalias, nonnull, align=64, size=512, padded=64>)
+        -> i32 {
+    return need(x)
+}
+""")
+expect_ok("call with matching extent", """
+const IN = 1024
+fn need(x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>)
+        -> i32 {
+    return i32(x[0])
+}
+fn give(x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=128>)
+        -> i32 {
+    return need(x)
+}
+""")
+expect_error("param collides with const", """
+const IN = 1024
+fn f(IN: int<0..4096>) -> i32 { return IN }
+""")
+
+# --check 実行時: 詰め物ゼロ前提と境界（正常系は通り、違反は abort）
+if os.path.exists(CLANG):
+    pad_harness = r"""
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+extern "C" {
+int32_t dot_tail_c(const uint8_t*, const int8_t*);
+int32_t read_at_c(const uint8_t*, int);
+}
+static uint8_t x[1064] __attribute__((aligned(64)));
+static int8_t w[1064] __attribute__((aligned(64)));
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "good";
+    for (int i = 0; i < 1000; i++) { x[i] = 1; w[i] = 2; }
+    if (std::strcmp(mode, "badpad") == 0) x[1000] = 9;  // 詰め物が非ゼロ
+    if (std::strcmp(mode, "badindex") == 0) {
+        printf("%d\n", read_at_c(x, 2000));  // size+padded の外
+        return 0;
+    }
+    // 詰め物内（実長1000の先）はゼロとして読める
+    if (read_at_c(x, 1030) != 0) { printf("FAIL pad read\n"); return 1; }
+    int32_t s = dot_tail_c(x, w);
+    if (s != 2000) { printf("FAIL dot_tail got=%d\n", s); return 1; }
+    printf("ok: padded good path\n");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "pad_harness.cpp"), "w") as f:
+            f.write(pad_harness)
+        for check in (False, True):
+            ir_path = os.path.join(td, f"pad{'.check' if check else ''}.ll")
+            with open(ir_path, "w") as f:
+                f.write(compile_src(CONST_SRC, check=check))
+            exe = os.path.join(td, f"pad{'.check' if check else ''}")
+            r = subprocess.run(
+                [CLANG, "-O2", "-march=native",
+                 os.path.join(td, "pad_harness.cpp"), ir_path, "-o", exe],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"padded build check={check}")
+                print(f"FAIL padded build check={check}:\n{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            print(r.stdout, end="")
+            if r.returncode != 0:
+                FAILED.append(f"padded good check={check}")
+                print(f"FAIL padded good check={check} rc={r.returncode} "
+                      f"{r.stderr}")
+            if check:
+                for mode in ("badpad", "badindex"):
+                    r = subprocess.run([exe, mode], capture_output=True,
+                                       text=True, timeout=60)
+                    if r.returncode == 0 or "dragster check failed" not in (
+                            r.stdout + r.stderr):
+                        FAILED.append(f"padded check {mode}")
+                        print(f"FAIL padded check {mode} rc={r.returncode} "
+                              f"out={r.stdout} err={r.stderr}")
+                    else:
+                        print(f"ok: --check aborts on {mode}: "
+                              f"{(r.stdout + r.stderr).strip()}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

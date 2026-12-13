@@ -25,6 +25,20 @@ vpdpbusd(acc,u8,i8→i32、VNNI。--target-features に VNNI が無ければ
 @tune(name=[候補,...]) で候補つまみを宣言し、本体では tune_<name> 定数として
 参照できる。選択は --tune name=value（候補に無い値はエラー、未指定は先頭）。
 --list-tunes はつまみ一覧をJSONで出す。実測選択は tune.py 担当。
+const NAME = 式 でモジュール定数（ビルド時定数）を宣言できる。式は整数
+リテラル・先行する const・四則/ビット演算のみ。本体では tune_ 定数と同じく
+焼き込み定数として参照でき、書き込みはエラー。array<T,NAME> / vec<T,NAME> /
+ptr の size=NAME・padded=NAME・ループ境界にも使える（形の決め打ち）。
+ptr<elem, ..., size=N, padded=P> は形の前提: 実長 N 要素に加え、実長の
+先に P 要素分の確保済みゼロ詰め物がある（SIMD幅分はみ出して読んでも
+ゼロが返る前提。端数処理を消すため）。本番IRでは
+dereferenceable((N+P)*要素バイト) になる。--check では前提属性を外し、
+詰め物がゼロであることと size/padded 境界内のアクセスを実行時検査する
+（確保自体は詰め物を読むことでしか確かめられない。未確保なら検査版でも
+落ちうる）。書き込みは実長内のみ（詰め物は読み取り専用の前提）。
+const を参照する定数回数ループ（回数<=64、入れ子の積<=512、@simd /
+@unroll 明示なし）は完全展開メタデータ llvm.loop.unroll.full が付く。
+リテラルだけのループには付けない（従来挙動の維持）。
 --target-cpu / --target-features / --prefer-vector-width で対象CPUを
 IRの関数属性に明示できる（既定は付けない＝現状維持）。
 
@@ -102,6 +116,68 @@ def is_builtin(name):
     return name in BUILTINS or re.fullmatch(r"vload\d+", name) is not None
 
 
+class Program(list):
+    """関数リスト + モジュール定数。list 互換なので既存の呼び出し側
+    （collect_tunes / Codegen(fns)）はそのまま使える。"""
+
+    def __init__(self, fns, consts):
+        super().__init__(fns)
+        self.consts = dict(consts)
+
+
+def _trunc_div(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def eval_const_expr(node, consts):
+    """整数定数式を評価する。定数でなければ None。
+
+    const 宣言の右辺とループ境界の回数判定に使う。除算はC準拠の
+    切り捨て。0除算・不正なシフトは ValueError（黙って毒にしない）。
+    """
+    if not isinstance(node, Node):
+        return None
+    if node.op == "num":
+        return node.value
+    if node.op == "var":
+        return consts.get(node.value)
+    if node.op == "unary":
+        v = eval_const_expr(node.args[0], consts)
+        if v is None:
+            return None
+        return {"-": -v, "~": ~v}.get(node.value)
+    if node.op == "binop":
+        a = eval_const_expr(node.args[0], consts)
+        b = eval_const_expr(node.args[1], consts)
+        if a is None or b is None:
+            return None
+        oper = node.value
+        if oper in ("/", "%"):
+            if b == 0:
+                raise ValueError("constant division by zero")
+            q = _trunc_div(a, b)
+            return q if oper == "/" else a - q * b
+        if oper in ("<<", ">>"):
+            if b < 0 or b >= 63:
+                raise ValueError(f"bad constant shift amount {b}")
+            return a << b if oper == "<<" else a >> b
+        return {"+": a + b, "-": a - b, "*": a * b,
+                "&": a & b, "|": a | b, "^": a ^ b}.get(oper)
+    return None
+
+
+def mentions_const(node, consts):
+    """式がモジュール定数を参照しているか（自動完全展開の判定用）。"""
+    if isinstance(node, Node):
+        if node.op == "var" and node.value in consts:
+            return True
+        return any(mentions_const(a, consts) for a in node.args)
+    if isinstance(node, (list, tuple)):
+        return any(mentions_const(a, consts) for a in node)
+    return False
+
+
 def collect_tunes(fns):
     """全関数の注釈と for ループ注釈から @tune つまみを集める。
 
@@ -151,6 +227,7 @@ class Parser:
         for i, t in enumerate(toks[:-1]):
             if t.text == "fn" and toks[i + 1].kind == "ident":
                 self.func_names.add(toks[i + 1].text)
+        self.consts = {}   # const NAME = 式（宣言順に評価）
 
     def peek(self, ahead=0):
         return self.toks[min(self.pos + ahead, len(self.toks) - 1)]
@@ -220,13 +297,27 @@ class Parser:
         self.expect(")")
         return knobs
 
+    def parse_const_bound(self):
+        # int<lo..hi> の端: リテラル（符号可）か宣言済み const 名。
+        # 型に埋め込むため、ここだけは宣言が先行している必要がある
+        # （式中・array/vec/ptr の size= は順序不問でコード生成側解決）。
+        sign = -1 if self.accept("-") else 1
+        tok = self.next()
+        if tok.kind == "num":
+            return sign * int(tok.text)
+        if sign == 1 and tok.text in self.consts:
+            return self.consts[tok.text]
+        raise SyntaxError(
+            f"bad int range bound {tok.text!r} "
+            "(literal or previously declared const)")
+
     def parse_type(self):
         t = self.next()
         if t.text == "int":
             self.expect("<")
-            lo = int(self.next().text)
+            lo = self.parse_const_bound()
             self.expect("..")
-            hi = int(self.next().text)
+            hi = self.parse_const_bound()
             self.expect(">")
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
@@ -249,9 +340,10 @@ class Parser:
             size = 0
             if self.accept(","):
                 tok = self.next()
-                # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅
+                # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅 /
+                # vec<f32,LANES> const幅（コード生成側で解決）
                 size = int(tok.text) if tok.kind == "num" else tok.text
-                if isinstance(size, str) and not size.startswith("tune_"):
+                if isinstance(size, str) and tok.kind != "ident":
                     raise SyntaxError(f"bad vec size {size!r}")
             self.expect(">")
             return Type("vec", elem=elem, size=size)
@@ -281,10 +373,17 @@ class Parser:
                 self.expect(">")
             return Type("ptr", attrs=attrs, elem=elem)
         if t.text == "array":
+            # array<f32,1024> / array<f32,IN>（const名、生成側で解決）
             self.expect("<")
             elem = self.parse_type()
             self.expect(",")
-            size = int(self.next().text)
+            tok = self.next()
+            if tok.kind == "num":
+                size = int(tok.text)
+            elif tok.kind == "ident":
+                size = tok.text
+            else:
+                raise SyntaxError(f"bad array size {tok.text!r}")
             self.expect(">")
             return Type("array", elem=elem, size=size)
         raise SyntaxError(f"unknown type {t.text!r}")
@@ -292,10 +391,40 @@ class Parser:
     def parse_program(self):
         fns = []
         while self.peek().kind != "eof":
-            fns.append(self.parse_function())
+            if self.peek().text == "const":
+                self.parse_const_decl()
+            else:
+                fns.append(self.parse_function())
         if not fns:
             raise SyntaxError("no function defined")
-        return fns
+        return Program(fns, self.consts)
+
+    def parse_const_decl(self):
+        # const IN = 1024 / const W = OUT * IN（先行 const のみ参照可）
+        self.expect("const")
+        name = self.next().text
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise SyntaxError(f"bad const name {name!r}")
+        if name.startswith("tune_"):
+            raise SyntaxError(
+                f"const name {name!r} is reserved for @tune constants")
+        if name in self.consts:
+            raise SyntaxError(f"duplicate const {name}")
+        if name in self.func_names or is_builtin(name):
+            raise SyntaxError(f"const {name} collides with a function name")
+        self.expect("=")
+        expr = self.parse_expr()
+        try:
+            value = eval_const_expr(expr, self.consts)
+        except ValueError as e:
+            raise SyntaxError(f"const {name}: {e}") from e
+        if value is None:
+            raise SyntaxError(
+                f"const {name} must be an integer constant expression "
+                "(literals and previously declared consts only)")
+        if not (-(1 << 31) <= value < (1 << 31)):
+            raise SyntaxError(f"const {name}={value} does not fit i32")
+        self.consts[name] = value
 
     def parse_function(self):
         anns = self.parse_annotations()
@@ -519,29 +648,45 @@ def is_signed(kind):
     return kind in INT_KINDS and INT_KINDS[kind][1]
 
 
-def kind_of_type(ty, simd_bits=512, tune_values=None):
-    if ty.kind == "vec":
-        elem = kind_of_type(ty.elem, simd_bits, tune_values)
-        if isinstance(ty.size, str):   # vec<f32,tune_vecwidth>
-            knob = ty.size[len("tune_"):]
+def resolve_size(size, tune_values=None, consts=None):
+    """型のサイズ指定（数値 / tune_<knob> / const名）を整数に解決する。"""
+    if isinstance(size, str):
+        if size.startswith("tune_"):
+            knob = size[len("tune_"):]
             if not tune_values or knob not in tune_values:
-                raise ValueError(
-                    f"vec size {ty.size} needs @tune({knob}=[...])")
-            n = tune_values[knob]
+                raise ValueError(f"size {size} needs @tune({knob}=[...])")
+            return tune_values[knob]
+        if consts and size in consts:
+            return consts[size]
+        raise ValueError(f"unknown const {size!r} used as a size")
+    return size
+
+
+def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
+    if ty.kind == "vec":
+        elem = kind_of_type(ty.elem, simd_bits, tune_values, consts)
+        if isinstance(ty.size, str):   # vec<f32,tune_vecwidth> / const幅
+            n = resolve_size(ty.size, tune_values, consts)
         else:
             n = ty.size or max(1, simd_bits // elem_bits(elem))
+        if n <= 0:
+            raise ValueError(f"vec size must be positive, got {n}")
         return f"vec:{elem}:{n}"
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
             "void": "void"}.get(ty.kind, ty.kind if ty.kind in INT_KINDS
                                  else "ptr")
 
 
-def llvm_type(ty, simd_bits=512, tune_values=None):
+def llvm_type(ty, simd_bits=512, tune_values=None, consts=None):
     if ty.kind == "array":
-        return (f"[{ty.size} x "
-                f"{llvm_type(ty.elem, simd_bits, tune_values)}]")
+        n = resolve_size(ty.size, tune_values, consts)
+        if n <= 0:
+            raise ValueError(f"array size must be positive, got {n}")
+        return (f"[{n} x "
+                f"{llvm_type(ty.elem, simd_bits, tune_values, consts)}]")
     if ty.kind == "vec":
-        return llvm_of_kind(kind_of_type(ty, simd_bits, tune_values))
+        return llvm_of_kind(
+            kind_of_type(ty, simd_bits, tune_values, consts))
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
             "ptr": "ptr", "void": "void",
             **{k: LLVM_SCALAR.get(k, k) for k in INT_KINDS}}[ty.kind]
@@ -649,6 +794,8 @@ class Codegen:
                     f"@tune {k}={v} is not in candidates "
                     f"{self.tune_knobs[k]}")
             self.tune_values[k] = v
+        # モジュール定数（const NAME = 式）。Program が運んでくる。
+        self.consts = dict(getattr(fns, "consts", {}) or {})
         self.check_counter = 0
         self.var_types = {}      # name -> Type（--check の範囲検査用）
         self.declares = set()    # 使ったintrinsicのdeclare行
@@ -682,6 +829,12 @@ class Codegen:
         self.scope_names = []
         self.ret_kind = None
         self.fast_math = False
+        # ptr の形前提: SSA -> (size, padded)（要素数）。--check の
+        # 境界検査と呼び出し側の形照合に使う。派生ポインタは
+        # 定数オフセットのときだけ残量で引き継ぐ。
+        self.ptr_extents = {}
+        # 自動完全展開の入れ子積（コード膨張の上限判定用）
+        self._unroll_factor = 1
         # @parallel: アウトライン待ちのワーカジョブとプール使用フラグ
         self.pending_parallel = []
         self.parallel_counter = 0
@@ -706,11 +859,21 @@ class Codegen:
         for k, v in self.tune_values.items():
             self.env[f"tune_{k}"] = (str(v), "const", None)
 
+    def inject_consts(self):
+        # const NAME も同じく焼き込み定数として環境に入れる
+        for k, v in self.consts.items():
+            self.env[k] = (str(v), "const", None)
+
     def kind_of(self, ty):
-        return kind_of_type(ty, self.simd_bits, self.tune_values)
+        return kind_of_type(ty, self.simd_bits, self.tune_values,
+                            self.consts)
 
     def llvm_type_of(self, ty):
-        return llvm_type(ty, self.simd_bits, self.tune_values)
+        return llvm_type(ty, self.simd_bits, self.tune_values,
+                         self.consts)
+
+    def type_size(self, ty):
+        return resolve_size(ty.size, self.tune_values, self.consts)
 
     def declare(self, line):
         self.declares.add(line)
@@ -1020,14 +1183,134 @@ class Codegen:
         self.cur.emit(f"  {ok} = fcmp olt {kind} {r}, {inf}")
         self.gen_check(ok, f"{what} is NaN or Inf (fast premise)")
 
+    # ----- ptr の形前提 size=N / padded=P -----
+    # size: 実長（要素数）。padded: 実長の先にある確保済みゼロ詰め物の
+    # 要素数。読み取りは size+padded 未満まで、書き込みは size 未満まで
+    # が前提の範囲。値はリテラルか const 名。
+    PTR_ATTRS = ("noalias", "nonnull", "mut", "write", "writeonly",
+                 "readonly", "fast")
+
+    def ptr_premise(self, pty):
+        """ptr型の前提を検証して (size or None, padded) を返す。
+
+        未知の属性はタイポとしてエラーにする（従来はそのままLLVM属性に
+        流れて壊れたIRになっていた）。
+        """
+        size = None
+        padded = 0
+        seen = set()
+        for a in pty.attrs:
+            if "=" in a:
+                key, val = a.split("=", 1)
+                if key in seen:
+                    raise ValueError(f"duplicate ptr attribute {key}=")
+                seen.add(key)
+                if key == "align":
+                    if not val.isdigit() or int(val) < 1 \
+                            or int(val) & (int(val) - 1):
+                        raise ValueError(
+                            f"align must be a power of two, got {val!r}")
+                elif key in ("size", "padded"):
+                    n = int(val) if val.isdigit() else self.consts.get(val)
+                    if n is None:
+                        raise ValueError(
+                            f"ptr {key}={val} is not a literal or const")
+                    if n < 0:
+                        raise ValueError(f"ptr {key} must be >= 0, got {n}")
+                    if key == "size":
+                        size = n
+                    else:
+                        padded = n
+                else:
+                    raise ValueError(f"unknown ptr attribute {a!r}")
+            elif a not in self.PTR_ATTRS:
+                raise ValueError(f"unknown ptr attribute {a!r}")
+            elif a in seen:
+                raise ValueError(f"duplicate ptr attribute {a}")
+            else:
+                seen.add(a)
+        if padded and size is None:
+            raise ValueError(
+                "ptr padded=P needs size=N (padding is beyond the "
+                "logical length)")
+        if "readonly" in seen and seen & {"mut", "write", "writeonly"}:
+            raise ValueError("ptr cannot be both readonly and mut/write")
+        return size, padded
+
+    def check_ptr_index(self, ptr_ssa, idx_ssa, width, write, what):
+        """--check: size/padded 前提のあるポインタの境界検査。
+
+        width はアクセス要素数（スカラー1、vload/vstoreはレーン数）。
+        形前提のないポインタ（派生で残量不明含む）は検査しない。
+        """
+        if not self.check:
+            return
+        extent = self.ptr_extents.get(ptr_ssa)
+        if extent is None:
+            return
+        size, padded = extent
+        limit = size if write else size + padded
+        self.check_range(idx_ssa, 0, limit - width,
+                         f"{what} index (size={size}, padded={padded})")
+
+    def check_padding_zero(self, pname, pty, size, padded):
+        """--check: 詰め物 [size, size+padded) が全てゼロか検査する。
+
+        前提属性（dereferenceable）は付けず、実際に読んで確かめる。
+        確保されていない領域は読んだ時点で落ちうる（確保自体は
+        ポインタだけでは検証不能。それでもゼロ前提の嘘は捕まえられる）。
+        """
+        if not self.check or not padded:
+            return
+        elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
+        llvm_elem = llvm_of_kind(elem_kind)
+        pre = self.cur
+        header = self.new_block("check.pad.header")
+        body_b = self.new_block("check.pad.body")
+        exit_b = self.new_block("check.pad.exit")
+        pre.term = f"  br label %{header.name}"
+        self.cur = header
+        iv = self.fresh("check.pad.i")
+        header.emit(f"  {iv} = phi i32 [ {size}, %{pre.name} ], "
+                    f"[ %PADNEXT, %{body_b.name} ]")
+        cond = self.fresh("check.pad.cond")
+        header.emit(f"  {cond} = icmp slt i32 {iv}, {size + padded}")
+        header.term = (f"  br i1 {cond}, label %{body_b.name}, "
+                       f"label %{exit_b.name}")
+        self.cur = body_b
+        gep = self.fresh("check.pad.gep")
+        body_b.emit(f"  {gep} = getelementptr {llvm_elem}, "
+                    f"ptr %{pname}, i32 {iv}")
+        val = self.fresh("check.pad.val")
+        body_b.emit(f"  {val} = load {llvm_elem}, ptr {gep}, "
+                    f"align {align_of(elem_kind)}")
+        ok = self.fresh("check.pad.zero")
+        if elem_kind in ("float", "double"):
+            body_b.emit(f"  {ok} = fcmp oeq {llvm_elem} {val}, "
+                        f"0.000000e+00")
+        else:
+            body_b.emit(f"  {ok} = icmp eq {llvm_elem} {val}, 0")
+        self.gen_check(ok, f"param {pname} of {self.fn_name} padding "
+                           f"is not zero (size={size}, padded={padded})")
+        # gen_check 後は ok ブロックが現在地。次イテレーションへ
+        latch = self.cur
+        iv_next = self.fresh("check.pad.next")
+        latch.emit(f"  {iv_next} = add i32 {iv}, 1")
+        latch.term = f"  br label %{header.name}"
+        header.lines = [ln.replace("%PADNEXT", iv_next)
+                        .replace(f"%{body_b.name}", f"%{latch.name}")
+                        for ln in header.lines]
+        self.cur = exit_b
+
     # ----- アドレス計算（添字アクセス） -----
-    def gen_addr(self, node):
+    def gen_addr(self, node, write=False):
         """indexノードのアドレスを返す: (ptr_ssa, elem_kind, scope)"""
         base, idx_node = node.args
         idx = self.coerce(self.gen_expr(idx_node), "i32")[0]
         if base.op == "var" and base.value in self.statics:
             ty = self.statics[base.value]
-            self.check_index(idx, ty.size, f"static {base.value}")
+            self.check_index(idx, self.type_size(ty),
+                             f"static {base.value}")
             gep = self.fresh("gep")
             self.cur.emit(
                 f"  {gep} = {self.gep_kw} {self.llvm_type_of(ty)}, "
@@ -1038,9 +1321,11 @@ class Codegen:
                 and base.args[0].value in self.statics \
                 and self.statics[base.args[0].value].elem.kind == "array":
             inner = self.statics[base.args[0].value].elem
-            self.check_index(idx, inner.size,
+            self.check_index(idx, self.type_size(inner),
                              f"static {base.args[0].value} row")
         base_val = self.gen_expr(base)
+        self.check_ptr_index(base_val[0], idx, 1, write,
+                             "ptr" if not write else "ptr write")
         elem = base_val[1].removeprefix("ptr_")
         gep = self.fresh("gep")
         self.cur.emit(
@@ -1079,6 +1364,9 @@ class Codegen:
         if op == "fnum":
             return (repr(node.value), "fconst", None)
         if op == "var":
+            if node.value not in self.env:
+                raise ValueError(f"unknown variable {node.value!r} "
+                                 f"in {self.fn_name}")
             return self.env[node.value]
         if op == "index":
             base, idx_node = node.args
@@ -1087,7 +1375,7 @@ class Codegen:
                     and self.statics[base.value].elem.kind == "array":
                 ty = self.statics[base.value]
                 idx = self.coerce(self.gen_expr(idx_node), "i32")[0]
-                self.check_index(idx, ty.size, f"static {base.value}")
+                self.check_index(idx, self.type_size(ty), f"static {base.value}")
                 r = self.fresh("row")
                 self.cur.emit(
                     f"  {r} = {self.gep_kw} {self.llvm_type_of(ty)}, "
@@ -1108,6 +1396,10 @@ class Codegen:
             return (val, elem, scope)
         if op == "unary":
             v = self.gen_expr(node.args[0])
+            if v[1] == "const" and node.value in ("-", "~"):
+                folded = -int(v[0]) if node.value == "-" else ~int(v[0])
+                if -(1 << 31) <= folded < (1 << 31):
+                    return (str(folded), "const", None)
             if node.value == "!":
                 if v[1] == "i1":
                     r = self.fresh("not")
@@ -1165,14 +1457,39 @@ class Codegen:
         oper = node.value
         a = self.gen_expr(node.args[0])
         b = self.gen_expr(node.args[1])
+        if a[1] == "const" and b[1] == "const" and oper in (
+                "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"):
+            # 定数畳み込み（const / tune_ 同士）。i32 に収まる場合のみ。
+            # IN/64 のような形計算をリテラルにして展開・強度低減を助ける。
+            av, bv = int(a[0]), int(b[0])
+            if -(1 << 31) <= av < (1 << 31) \
+                    and -(1 << 31) <= bv < (1 << 31) \
+                    and not (oper in ("<<", ">>") and not 0 <= bv < 32):
+                folded = eval_const_expr(
+                    Node("binop", [Node("num", [], av),
+                                   Node("num", [], bv)], oper), {})
+                if folded is not None and \
+                        -(1 << 31) <= folded < (1 << 31):
+                    return (str(folded), "const", None)
         if oper == "+" and (a[1].startswith("ptr") or b[1].startswith("ptr")):
             # ポインタ加算: p + i（要素単位、境界チェックなし）
             p, idx = (a, b) if a[1].startswith("ptr") else (b, a)
             elem = p[1].removeprefix("ptr_")
+            idx_const = int(idx[0]) if idx[1] == "const" else None
             idx = self.coerce(idx, "i32")
             r = self.fresh("gep")
             self.cur.emit(
                 f"  {r} = {self.gep_kw} {elem}, ptr {p[0]}, i32 {idx[0]}")
+            # 形前提の引き継ぎ: 定数オフセットなら残量が分かる。
+            # 詰め物は実長の先にあるので、オフセット分だけ実長が減り、
+            # 詰め物はそのまま（読み取り上限 size+padded は保存される）。
+            if idx_const is not None and p[0] in self.ptr_extents \
+                    and idx_const >= 0:
+                size, padded = self.ptr_extents[p[0]]
+                if idx_const <= size:
+                    # 残りの実長は size-idx、その先のゼロ詰めは padded の
+                    # まま（読み取り上限 size+padded-idx が保存される）
+                    self.ptr_extents[r] = (size - idx_const, padded)
             return (r, p[1], p[2])
         if oper in ("<<", ">>"):
             if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
@@ -1525,6 +1842,8 @@ class Codegen:
             else:
                 n = int(name[5:])
             idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
+            # 詰め物前提があれば実長をはみ出す読み取りもここで許される
+            self.check_ptr_index(p[0], idx, n, False, name)
             gep = self.fresh("vgep")
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
@@ -1547,6 +1866,8 @@ class Codegen:
             if elem_bits(vec_parts(v[1])[0]) != elem_bits(elem):
                 raise ValueError(
                     f"vstore element mismatch: ptr elem {elem} vs {v[1]}")
+            # 書き込みは実長内のみ（詰め物への書き込みは前提違反）
+            self.check_ptr_index(p[0], idx, vec_parts(v[1])[1], True, name)
             gep = self.fresh("vgep")
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
@@ -1611,6 +1932,26 @@ class Codegen:
                 if pty.kind == "ptr":
                     if not v[1].startswith("ptr"):
                         raise ValueError(f"{name}: ptr argument expected")
+                    # 形前提の照合: 呼び出し側の形が分かっていれば
+                    # 要求を満たすかコンパイル時に確かめる。分からな
+                    # ければ前提は呼び出し側へ移る（--check では
+                    # 呼び出し先の詰め物ゼロ検査が捕まえる）。
+                    req_size, req_padded = self.ptr_premise(pty)
+                    have = self.ptr_extents.get(v[0])
+                    if req_size is not None and have is not None:
+                        have_size, have_padded = have
+                        if req_padded:
+                            # ゼロ詰めは実長の直後から始まる必要がある
+                            ok = have_size == req_size \
+                                and have_padded >= req_padded
+                        else:
+                            ok = have_size >= req_size
+                        if not ok:
+                            raise ValueError(
+                                f"{name}: argument {_pname} needs "
+                                f"size={req_size}, padded={req_padded}, "
+                                f"got size={have_size}, "
+                                f"padded={have_padded}")
                     arg_strs.append(f"ptr {v[0]}")
                 else:
                     v = self.coerce(v, self.kind_of(pty))
@@ -1666,6 +2007,9 @@ class Codegen:
                 raise ValueError(
                     f"cannot write to @tune constant {w} "
                     f"(selected at compile time)")
+            if w in self.consts:
+                raise ValueError(
+                    f"cannot write to const {w} (compile-time constant)")
         if s.op == "static":
             # グローバルは gen_function 冒頭で宣言済み（関数名で名前空間を分ける）
             return
@@ -1712,7 +2056,7 @@ class Codegen:
             self.env[s.value[1]] = (val[0][1], "i64", None)
             return
         if s.op == "store":
-            addr, elem, scope = self.gen_addr(s.args[0])
+            addr, elem, scope = self.gen_addr(s.args[0], write=True)
             val = self.coerce(self.gen_expr(s.args[1]), elem)
             align = align_of(elem)
             sc, na = self.alias_meta(scope)
@@ -1738,7 +2082,7 @@ class Codegen:
                                      f"assign {lhs.value} in {self.fn_name}")
                 self.env[lhs.value] = result
             else:
-                addr, elem, scope = self.gen_addr(lhs)
+                addr, elem, scope = self.gen_addr(lhs, write=True)
                 result = self.coerce(result, elem)
                 align = align_of(elem)
                 sc, na = self.alias_meta(scope)
@@ -1849,10 +2193,33 @@ class Codegen:
 
     def gen_for(self, s):
         var, anns, inclusive = s.value
+        if var in self.consts:
+            raise ValueError(
+                f"loop variable {var} collides with const {var}")
         if any(a == "parallel" for a, _ in anns):
             self.gen_parallel_for(s)
             return
         lo_node, hi_node, body = s.args
+        # 形の決め打ちループ: 境界が const 参照の定数式で回数が小さ
+        # ければ完全展開を指示する（端数処理なし・直線コード化）。
+        # リテラルだけのループには付けない（従来挙動維持）。@simd /
+        # @unroll 明示時はそちらを優先。入れ子の積で膨張を抑える。
+        auto_unroll = False
+        if not self.check and not any(
+                a in ("simd", "unroll") for a, _ in anns) \
+                and (mentions_const(lo_node, self.consts)
+                     or mentions_const(hi_node, self.consts)):
+            merged = dict(self.consts)
+            merged.update({f"tune_{k}": v
+                           for k, v in self.tune_values.items()})
+            lo_v = eval_const_expr(lo_node, merged)
+            hi_v = eval_const_expr(hi_node, merged)
+            if lo_v is not None and hi_v is not None:
+                trip = hi_v - lo_v + (1 if inclusive else 0)
+                auto_unroll = 1 <= trip <= 64 \
+                    and self._unroll_factor * trip <= 512
+                if auto_unroll:
+                    auto_unroll = trip
         lo = self.coerce(self.gen_expr(lo_node), "i32")[0]
         hi = self.coerce(self.gen_expr(hi_node), "i32")[0]
         if self.check:
@@ -1905,7 +2272,11 @@ class Codegen:
                        f"!prof !{weights}")
 
         self.cur = body_b
+        saved_factor = self._unroll_factor
+        if auto_unroll:
+            self._unroll_factor = saved_factor * auto_unroll
         self.gen_block(body)
+        self._unroll_factor = saved_factor
         body_end = self.cur
         if body_end.term is None:
             body_end.term = f"  br label %{latch.name}"
@@ -1929,6 +2300,10 @@ class Codegen:
 
         # ループメタデータ（@unroll等）
         loop_props = [f"!{{!\"llvm.loop.mustprogress\"}}"]
+        if auto_unroll:
+            # const 決め打ちの定数回数ループは完全展開
+            loop_props.append(f"!{{!\"llvm.loop.unroll.enable\"}}")
+            loop_props.append(f"!{{!\"llvm.loop.unroll.full\"}}")
         for name, arg in ([] if self.check else anns):
             if name == "tune" and isinstance(arg, dict):
                 # @tune(unroll=[...]) 等は選択値をメタデータに焼き込む
@@ -2010,8 +2385,9 @@ class Codegen:
         def walk_expr(x, locals_):
             if isinstance(x, Node):
                 if x.op == "var":
-                    if x.value in locals_ or x.value in self.statics:
-                        pass
+                    if x.value in locals_ or x.value in self.statics \
+                            or x.value in self.consts:
+                        pass   # const は焼き込み済み。キャプチャ不要
                     elif x.value in outer:
                         reads.add(x.value)
                     else:
@@ -2110,13 +2486,15 @@ class Codegen:
                 ssa, kind = fmt_float(float(ssa), "float"), "float"
             if kind in ("pair_i64", "void"):
                 raise ValueError(f"cannot capture {name} of kind {kind}")
-            captures.append((name, ssa, kind, scope))
+            captures.append((name, ssa, kind, scope,
+                             self.ptr_extents.get(ssa)))
         return captures
 
     @staticmethod
     def _ctx_layout(captures):
         """コンテキスト構造体の型文字列とサイズ（64バイト境界にパディング）。"""
-        fields = [(kind, llvm_of_kind(kind)) for _n, _s, kind, _sc in captures]
+        fields = [(kind, llvm_of_kind(kind))
+                  for _n, _s, kind, _sc, _e in captures]
         fields += [("i32", "i32"), ("i32", "i32")]   # lo, hi（hiは排他的）
         offset, max_align = 0, 1
         for kind, _ty in fields:
@@ -2154,7 +2532,8 @@ class Codegen:
         self.pending_parallel.append({
             "name": worker, "var": var, "body": body,
             "anns": [(a, arg) for a, arg in anns if a != "parallel"],
-            "captures": [(n, kind, scope) for n, _ssa, kind, scope in captures],
+            "captures": [(n, kind, scope, ext)
+                         for n, _ssa, kind, scope, ext in captures],
             "ctx_ty": ctx_ty, "statics": dict(self.statics),
             "static_symbols": dict(self.static_symbols),
             "scope_names": list(self.scope_names),
@@ -2218,7 +2597,7 @@ class Codegen:
         ctx = self.fresh("par.ctx")
         fill_body.emit(f"  {ctx} = getelementptr inbounds {ctx_ty}, "
                        f"ptr {ctxs}, i32 {t}")
-        for i, (_name, ssa, kind, _scope) in enumerate(captures):
+        for i, (_name, ssa, kind, _scope, _ext) in enumerate(captures):
             field = self.fresh("par.field")
             fill_body.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
                            f"ptr {ctx}, i32 0, i32 {i}")
@@ -2278,12 +2657,16 @@ class Codegen:
         saved = (self.fn_name, self.blocks, self.cur, self.counter, self.env,
                  self.statics, self.static_symbols, self.scope_names,
                  self.ret_kind, self.fast_math, self.in_parallel_worker,
-                 self.var_types, getattr(self, "ret_type", None))
+                 self.var_types, getattr(self, "ret_type", None),
+                 self.ptr_extents, self._unroll_factor)
         self.fn_name = job["fn_name"]
         self.blocks = []
         self.counter = 0
         self.env = {}
         self.inject_tunes()
+        self.inject_consts()
+        self.ptr_extents = {}
+        self._unroll_factor = 1
         self.statics = job["statics"]
         self.static_symbols = job["static_symbols"]
         self.scope_names = job["scope_names"]
@@ -2296,7 +2679,7 @@ class Codegen:
             entry = self.new_block("entry")
             self.cur = entry
             ctx_ty = job["ctx_ty"]
-            for i, (name, kind, scope) in enumerate(job["captures"]):
+            for i, (name, kind, scope, extent) in enumerate(job["captures"]):
                 field = self.fresh("par.field")
                 entry.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
                            f"ptr %ctx, i32 0, i32 {i}")
@@ -2305,6 +2688,8 @@ class Codegen:
                 entry.emit(f"  {val} = load {llvm_of_kind(kind)}, ptr {field}, "
                            f"align {align}")
                 self.env[name] = (val, kind, scope)
+                if extent is not None:
+                    self.ptr_extents[val] = extent
             for j, key in enumerate(("__par.lo", "__par.hi")):
                 field = self.fresh("par.field")
                 entry.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
@@ -2335,7 +2720,8 @@ class Codegen:
              self.statics, self.static_symbols, self.scope_names,
              self.ret_kind, self.fast_math,
              self.in_parallel_worker, self.var_types,
-             self.ret_type) = saved
+             self.ret_type, self.ptr_extents,
+             self._unroll_factor) = saved
 
     @staticmethod
     def pool_runtime():
@@ -2719,6 +3105,9 @@ finish:
         self.counter = 0
         self.env = {}
         self.inject_tunes()
+        self.inject_consts()
+        self.ptr_extents = {}
+        self._unroll_factor = 1
         self.var_types = {}
         self.statics = {}
         self.static_symbols = {}
@@ -2746,24 +3135,43 @@ finish:
 
         param_strs = []
         for pname, pty in params:
+            if pname in self.consts:
+                raise ValueError(
+                    f"parameter {pname} of {name} collides with const")
             self.var_types[pname] = pty
             if pty.kind == "ptr":
+                # 形前提の検証は本番/検査の両方で行う（タイポ検出）
+                size, padded = self.ptr_premise(pty)
+                elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
+                if size is not None:
+                    self.ptr_extents[f"%{pname}"] = (size, padded)
                 attrs = []
                 if self.check:
+                    # 検査版では前提属性を一切付けない（検査を消させない）
                     param_strs.append(f"ptr %{pname}")
-                    elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
                     self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                        f"{name}:{pname}")
+                    if pty.elem is not None and pty.elem.kind == "int":
+                        self.range_by_scope[f"{name}:{pname}"] = \
+                            (pty.elem.lo, pty.elem.hi)
                     continue
                 writable = any(a in ("mut", "write", "writeonly")
                                for a in pty.attrs)
                 for a in pty.attrs:
                     if a.startswith("align="):
                         attrs.append(f"align {a.split('=')[1]}")
-                    elif a in ("mut", "write", "fast"):
-                        pass
+                    elif a in ("mut", "write", "fast") \
+                            or a.startswith(("size=", "padded=")):
+                        pass   # Dragster側の前提。LLVM属性に変換する
                     else:
                         attrs.append(a)
+                if size is not None and size + padded > 0:
+                    # 実長+詰め物まで読める前提をそのまま渡す
+                    nbytes = (size + padded) * align_of(elem_kind)
+                    if "nonnull" in pty.attrs:
+                        attrs.append(f"dereferenceable({nbytes})")
+                    else:
+                        attrs.append(f"dereferenceable_or_null({nbytes})")
                 attrs.append("noundef")
                 if not writable:
                     attrs.append("readonly")
@@ -2825,6 +3233,13 @@ finish:
                     self.gen_check(
                         ok, f"params {noalias_ptrs[i]} and "
                             f"{noalias_ptrs[j]} of {name} alias (noalias)")
+            # 詰め物前提: 実長の先 padded 要素がゼロであることを読んで
+            # 検査する（nonnull/align/noalias 検査の後）
+            for pname, pty in params:
+                if pty.kind == "ptr":
+                    size, padded = self.ptr_premise(pty)
+                    if size is not None:
+                        self.check_padding_zero(pname, pty, size, padded)
         # 前提宣言: 範囲をllvm.assumeでも明示（range属性の二重化）。
         # checkモードでは検査を最適化で消させないため付けない。
         for pname, pty in ([] if self.check else params):

@@ -14,12 +14,16 @@
 | 処理 | C++版 | Dragster版 |
 |---|---|---|
 | Levenshtein距離（2000文字×20回、ビット並列） | 約4.61〜4.69ms | 約4.74〜4.83ms |
-| dot積 f32（明示SIMD vec<f32,8>×4acc） | 約3.76〜3.81ms | 約3.12ms |
-| saxpy+ReLU（SIMD融合1パス） | 約14.75〜14.82ms | 約9.07〜9.15ms |
+| dot積 f32（8192要素、明示SIMD vec<f32,16>×4acc） | 約3.45〜3.52ms | 約3.41〜3.47ms |
+| dot積 f32 L1サイズ（2048要素、256bit自動ベクトル化 vs 明示512bit SIMD） | 約14.14〜14.40ms | 約7.57〜7.73ms |
+| saxpy+ReLU（融合1パス、明示SIMD vs C++自動ベクトル化） | 約8.96〜9.11ms | 約9.12〜9.40ms |
 | 行列ベクトル積+ReLU 2048×2048（並列4スレッド） | 約16.7〜17.8ms（単） | 約4.49〜4.85ms |
 | int8第1層風（u8[1024]×i8[16][1024]、512bit VNNI） | 約338ns/call（256bit maddubs） | 約140ns/call |
 
 2026-12-13測り直し、各5回実行のbest〜中央値。VMノイズあり。
+浮動小数点系はC++側も別TUの外部関数呼び出しに揃えた値で、
+前提を全部書いたC++とは同等（詳細とキャッシュサイズ別の
+256bit vs 512bit比較は BENCH.md）。
 
 詳細は [BENCH.md](BENCH.md) を参照。
 
@@ -51,7 +55,11 @@
   176件照合＋C++/従来版/intrinsics比較ベンチ、`bench_nn_int8.cpp` が
   int8積和の1600件完全一致照合＋ベンチ、`bench_parallel.cpp` が
   並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
-  OpenMPとの比較はプロセスを分けて計測する）
+  OpenMPとの比較はプロセスを分けて計測する。
+  `bench_premise.cpp` + `bench_premise_kernels.cpp` が
+  「同じ前提を書いたC++」との比較とキャッシュサイズ別dot
+  （256bit自動ベクトル化 vs 明示512bit SIMD）。C++カーネルは
+  別TUに置き、Dragster側と外部関数呼び出しの条件を揃える）
 - `test_dragster.py` — 回帰テスト（`@parallel` の書き込み検出、
   `static` の thread_local 化、前提検査モード、fork後の並列実行）
 - 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で

@@ -1,0 +1,220 @@
+// Dragster: サイズ決め打ち（const）+ 詰め物前提（padded）の第1層風カーネル
+// 合成データ専用ベンチ。照合・計測は bench_nn_int8_const.cpp。
+//
+// 形は const で決め打ちする: 入力 u8[IN] × 重み i8[OUT][IN] + bias -> i32[OUT]。
+//   - const 参照の定数回数ループは完全展開メタデータが付き、
+//     端数処理なしで直線コードになる
+//   - ptr の size= は実長（要素数）、padded= は実長の先にある
+//     確保済みゼロ詰め物の要素数。本番IRでは dereferenceable になり、
+//     --check では前提を外して詰め物のゼロと境界を実行時検査する
+// 比較用に、同じ計算を実行時サイズ引数で書いた _dyn 版も置く
+// （前提: in_n はSIMD幅の倍数。端数処理はどちらにもない）。
+// maddubs版の前提範囲: 入力0..127 / 重み-127..127（飽和が起きない範囲）。
+// VNNI版は u8/i8 全範囲で厳密。照合は整数完全一致。
+
+const IN = 1024
+const OUT = 16
+const W = OUT * IN
+const TAIL = 1000
+
+// ---- 実行時サイズ版（定数化前） ----
+
+@hot
+fn layer_maddubs256_dyn(x: ptr<u8, noalias, nonnull, align=64>,
+                        w: ptr<i8, noalias, nonnull, align=64>,
+                        bias: ptr<i32, noalias, nonnull, align=64>,
+                        out: ptr<i32, noalias, nonnull, align=64, mut>,
+                        in_n: int<0..65536>, out_n: int<0..4096>) -> void {
+    ones: vec<i16,16> = 1
+    nblk = in_n / 32
+    for o in 0..out_n {
+        acc: vec<i32,8> = 0
+        for k in 0..nblk {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * in_n + k * 32)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_maddubs512_dyn(x: ptr<u8, noalias, nonnull, align=64>,
+                        w: ptr<i8, noalias, nonnull, align=64>,
+                        bias: ptr<i32, noalias, nonnull, align=64>,
+                        out: ptr<i32, noalias, nonnull, align=64, mut>,
+                        in_n: int<0..65536>, out_n: int<0..4096>) -> void {
+    ones: vec<i16,32> = 1
+    nblk = in_n / 64
+    for o in 0..out_n {
+        acc: vec<i32,16> = 0
+        for k in 0..nblk {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * in_n + k * 64)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_vnni256_dyn(x: ptr<u8, noalias, nonnull, align=64>,
+                     w: ptr<i8, noalias, nonnull, align=64>,
+                     bias: ptr<i32, noalias, nonnull, align=64>,
+                     out: ptr<i32, noalias, nonnull, align=64, mut>,
+                     in_n: int<0..65536>, out_n: int<0..4096>) -> void {
+    nblk = in_n / 32
+    for o in 0..out_n {
+        acc: vec<i32,8> = 0
+        for k in 0..nblk {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * in_n + k * 32)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_vnni512_dyn(x: ptr<u8, noalias, nonnull, align=64>,
+                     w: ptr<i8, noalias, nonnull, align=64>,
+                     bias: ptr<i32, noalias, nonnull, align=64>,
+                     out: ptr<i32, noalias, nonnull, align=64, mut>,
+                     in_n: int<0..65536>, out_n: int<0..4096>) -> void {
+    nblk = in_n / 64
+    for o in 0..out_n {
+        acc: vec<i32,16> = 0
+        for k in 0..nblk {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * in_n + k * 64)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// ---- サイズ決め打ち版（const + size/padded 前提） ----
+// x/w は実長の先に64要素のゼロ詰め物がある前提（INは64の倍数なので
+// このカーネルでははみ出し読みはしないが、前提として宣言し
+// --check でゼロであることを検査できる）。bias/out は実長のみ。
+
+@hot
+fn layer_maddubs256_const(
+        x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+        bias: ptr<i32, noalias, nonnull, align=64, size=OUT>,
+        out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>) -> void {
+    ones: vec<i16,16> = 1
+    for o in 0..OUT {
+        acc: vec<i32,8> = 0
+        for k in 0..IN / 32 {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * IN + k * 32)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_maddubs512_const(
+        x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+        bias: ptr<i32, noalias, nonnull, align=64, size=OUT>,
+        out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>) -> void {
+    ones: vec<i16,32> = 1
+    for o in 0..OUT {
+        acc: vec<i32,16> = 0
+        for k in 0..IN / 64 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * IN + k * 64)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_vnni256_const(
+        x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+        bias: ptr<i32, noalias, nonnull, align=64, size=OUT>,
+        out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>) -> void {
+    for o in 0..OUT {
+        acc: vec<i32,8> = 0
+        for k in 0..IN / 32 {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * IN + k * 32)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+@hot
+fn layer_vnni512_const(
+        x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+        bias: ptr<i32, noalias, nonnull, align=64, size=OUT>,
+        out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>) -> void {
+    for o in 0..OUT {
+        acc: vec<i32,16> = 0
+        for k in 0..IN / 64 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * IN + k * 64)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// 512bit VNNI フォールバック（汎用IR。VNNIなし環境でも完全一致）
+@hot
+fn layer_vnni512_const_fallback(
+        x: ptr<u8, noalias, nonnull, align=64, size=IN, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=W, padded=64>,
+        bias: ptr<i32, noalias, nonnull, align=64, size=OUT>,
+        out: ptr<i32, noalias, nonnull, align=64, size=OUT, mut>) -> void {
+    for o in 0..OUT {
+        acc: vec<i32,16> = 0
+        for k in 0..IN / 64 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * IN + k * 64)
+            acc = vpdpbusd_fallback(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// ---- 詰め物で端数を消す例 ----
+// 実長 TAIL=1000 は64の倍数でないが、実長の先に64要素のゼロ詰め物が
+// ある前提なら、最後の vload64 が詰め物まではみ出して読んでも
+// 積和にゼロしか足さない。端数ループなしで (TAIL+63)/64 回回せる。
+// --check では詰め物がゼロであることと、はみ出しが padded 内に
+// 収まることが実行時検査される。
+
+@hot
+fn dot_tail_vnni512(
+        x: ptr<u8, noalias, nonnull, align=64, size=TAIL, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=TAIL, padded=64>)
+        -> i32 {
+    acc: vec<i32,16> = 0
+    for k in 0..(TAIL + 63) / 64 {
+        acc = vpdpbusd(acc, vload64(x, k * 64), vload64(w, k * 64))
+    }
+    return hsum(acc)
+}
+
+@hot
+fn dot_tail_maddubs512(
+        x: ptr<u8, noalias, nonnull, align=64, size=TAIL, padded=64>,
+        w: ptr<i8, noalias, nonnull, align=64, size=TAIL, padded=64>)
+        -> i32 {
+    ones: vec<i16,32> = 1
+    acc: vec<i32,16> = 0
+    for k in 0..(TAIL + 63) / 64 {
+        acc += maddwd(maddubs(vload64(x, k * 64), vload64(w, k * 64)),
+                      ones)
+    }
+    return hsum(acc)
+}
