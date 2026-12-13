@@ -17,15 +17,29 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
 - 範囲付き整数: `int<0..80>`, `int<0..8>` など。値域からビット幅とオーバーフローなしを推論
 - `u64`: ビット演算用64bit符号なし。`& | ^ ~ << >>`、キャリー付き加算
   `(sum, carry) = addcarry(a, b, carry)`（i128加算としてIR化、add/adcに落ちる）
-- 前提付きポインタ: `ptr<noalias, align=64, nonnull>`
-- 浮動小数点: `f32<fast>`（NaNなし、結合則OK、丸め自由）
-- 配列: `array<T, N>`（長さ固定、境界チェックなし）
+- 浮動小数点: `f32` / `f64`。`f32<fast>` / `f64<fast>` は fast-math 前提
+  （NaN/Infなし、結合則・再結合OK、丸め自由）。前提のある関数全体の
+  浮動小数点演算・比較に LLVM の `fast` フラグが付く。リテラル `1.5`, `1.5e2`, `1.25f`
+- 前提付きポインタ: `ptr<noalias, align=64, nonnull>`（要素はi8）、
+  `ptr<f32, noalias, align=64, nonnull, mut>`（要素型付き。`mut` がないポインタは
+  読み取り専用前提で `readonly` が付く）。ポインタ加算 `p + i` 可
+- 配列: `array<T, N>`（長さ固定、境界チェックなし）。静的バッファは関数ごとに名前空間が分かれる
+- `void`: 戻り値なし関数
+
+## 関数
+- 複数関数定義、ユーザー定義関数呼び出し、前方参照、再帰・相互再帰可
+- 呼び出し文 `foo(args);` 相当（セミコロンなし、戻り値は捨てる）
+- 組み込み: `min` / `max`（整数・浮動小数点）、キャスト `i32(x)` `u64(x)` `f32(x)` `f64(x)`、
+  `addcarry(a, b, carry)`、`swap(a, b)`
+- 暗黙変換: i8->i32->i64（ゼロ拡張）、整数->浮動小数点、f32<->f64
 
 ## 注釈
 - `@assume(cond)`: コンパイラへの前提宣言。嘘なら未定義動作
-- `@unroll(full)`: ループ完全展開
-- `@simd(width=512)`: 明示的ベクトル化
+- `@unroll(full)` / `@unroll(N)`: ループ展開
+- `@simd`: 明示的ベクトル化（ループメタデータ）
 - `@hot` / `@cold`: 分岐・配置のヒント
+- `@inline`: 関数を `alwaysinline` にする
+- `@fastmath`: 関数全体に fast-math 前提を付ける
 - `@pure`: 副作用なし宣言（並べ替え・削除自由）
 
 ## 禁止事項（切り捨てるもの）
@@ -39,11 +53,16 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
 
 ## 実装方針
 - v0: Dragster注釈付きC++へのトランスパイル（Clang++ -O3 -march=native -ffast-math）
-- v1: LLVM IR直接生成（noalias / fast-math / range metadata を付与）
+- v1: LLVM IR直接生成（noalias / fast-math / range metadata を付与）← 現在ここ。
+  Python製フロントエンド `dragster.py` が複数関数・浮動小数点まで対応
 - ライセンス: LLVMはApache 2.0。改造・商用自由
 
-## 最初のベンチ
-- Levenshtein距離: 素朴C vs Dragster注釈C vs SIMD明示版
+## ベンチマーク
+- Levenshtein距離: 素朴DP約323ms → 前提宣言DP約94ms → ビット並列約4.75ms
+  （2000文字×20回、`lev.dsr` / `lev2.dsr`、照合500件・2044件）
+- 浮動小数点（`nn.dsr`、照合102件・許容誤差付き）: dot積・行列ベクトル積+ReLU・
+  saxpy+ReLU で C++（-O3 -ffast-math、`__restrict__`付き）と同等〜やや高速。
+  `align=64` 前提を渡せる分が効く
 
 ## 加速の手（ドラッグレース用）
 

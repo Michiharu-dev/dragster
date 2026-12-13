@@ -2,17 +2,24 @@
 """Dragster フロントエンド。
 
 Dragsterソースを読んで LLVM IR を生成する。
-対応: 範囲付き整数 int<lo..hi> / u64 / 前提付きポインタ / 静的バッファ
+対応: 複数関数・ユーザー定義関数呼び出し（前方参照・再帰可）/
+範囲付き整数 int<lo..hi> / u64 / f32・f64（f32<fast> で fast-math 前提）/
+前提付きポインタ ptr<elem, noalias, nonnull, align=N, mut> / 静的バッファ
 （1次元・2次元）/ for（.. と ..=）/ if-else / ビット演算 / シフト /
-キャリー付き加算 addcarry(a, b, carry) -> (sum, carry) / min / swap /
-複合代入（+=, -=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/ キャスト u64(x), i32(x)。
+キャリー付き加算 addcarry(a, b, carry) -> (sum, carry) / min / max / swap /
+複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
+キャスト u64(x), i32(x), f32(x), f64(x)。
 
-前提は !range / noalias / nonnull / range属性 / llvm.loop メタデータとして
-IRに直接付ける（C++では表現しにくい部分）。
+前提は !range / noalias / nonnull / range属性 / llvm.loop メタデータ /
+fast-math フラグとして IRに直接付ける（C++では表現しにくい部分）。
+fast-math は関数境界の型（引数・戻り値・宣言）に <fast> があるか
+@fastmath 注釈がある関数全体に付く。前提: NaN/Infなし、結合則・再結合OK。
 正しさは見ない。前提が嘘なら未定義動作。検証は照合テスト担当。
 型の暗黙変換: i8->i32->i64 はゼロ拡張（範囲付き整数は非負前提）。
+整数->浮動小数点、f32<->f64 も暗黙変換する。
 """
 import re
+import struct
 import sys
 from dataclasses import dataclass, field
 
@@ -20,7 +27,8 @@ from dataclasses import dataclass, field
 TOKEN_RE = re.compile(r"""
     (?P<comment>//[^\n]*)
   | (?P<ws>\s+)
-  | (?P<op>\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|&=|\|=|\^=|\+\+|--)
+  | (?P<op>\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
+  | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<punct>.)
@@ -47,11 +55,11 @@ def tokenize(src):
 # ---------- AST ----------
 @dataclass
 class Type:
-    kind: str                      # 'int' | 'u64' | 'ptr' | 'array'
+    kind: str                      # 'int'|'u64'|'f32'|'f64'|'ptr'|'array'|'void'
     lo: int = 0
     hi: int = 0                    # int<lo..hi>（両端含む）
-    attrs: list = field(default_factory=list)   # ptr<noalias, nonnull, align=64>
-    elem: object = None            # array<elem, N>
+    attrs: list = field(default_factory=list)   # ptr<...>/f32<fast> の前提
+    elem: object = None            # array<elem, N> / ptr<elem, ...>
     size: int = 0
 
 
@@ -63,10 +71,20 @@ class Node:
 
 
 # ---------- パーサー ----------
+BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry")
+
+
 class Parser:
     def __init__(self, toks):
         self.toks = toks
         self.pos = 0
+        # 関数名を事前に集める（前方参照可。文末の変数の次行にある
+        # "(sum, carry) = ..." を関数呼び出しと誤認しないため、
+        # 呼び出しは既知の関数名・組み込み名のみに限る）
+        self.func_names = set()
+        for i, t in enumerate(toks[:-1]):
+            if t.text == "fn" and toks[i + 1].kind == "ident":
+                self.func_names.add(toks[i + 1].text)
 
     def peek(self, ahead=0):
         return self.toks[min(self.pos + ahead, len(self.toks) - 1)]
@@ -111,9 +129,29 @@ class Parser:
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
             return Type("u64")
-        if t.text == "ptr":
+        if t.text in ("f32", "f64"):
             attrs = []
             if self.accept("<"):
+                while True:
+                    attrs.append(self.next().text)
+                    if not self.accept(","):
+                        break
+                self.expect(">")
+            return Type(t.text, attrs=attrs)
+        if t.text == "void":
+            return Type("void")
+        if t.text == "ptr":
+            # ptr<noalias, nonnull>（要素はi8）/
+            # ptr<f32, noalias, nonnull, align=64, mut>（要素型付き）
+            attrs = []
+            elem = None
+            if self.accept("<"):
+                if self.peek().text in ("int", "u64", "f32", "f64", "array"):
+                    elem = self.parse_type()
+                    if self.peek().text == ">":
+                        self.next()
+                        return Type("ptr", attrs=attrs, elem=elem)
+                    self.expect(",")
                 while True:
                     a = self.next().text
                     if self.accept("="):
@@ -122,7 +160,7 @@ class Parser:
                     if not self.accept(","):
                         break
                 self.expect(">")
-            return Type("ptr", attrs=attrs)
+            return Type("ptr", attrs=attrs, elem=elem)
         if t.text == "array":
             self.expect("<")
             elem = self.parse_type()
@@ -133,6 +171,14 @@ class Parser:
         raise SyntaxError(f"unknown type {t.text!r}")
 
     def parse_program(self):
+        fns = []
+        while self.peek().kind != "eof":
+            fns.append(self.parse_function())
+        if not fns:
+            raise SyntaxError("no function defined")
+        return fns
+
+    def parse_function(self):
         anns = self.parse_annotations()
         self.expect("fn")
         name = self.next().text
@@ -195,7 +241,13 @@ class Parser:
             return Node("if", [cond, then, els])
         if t.text == "return":
             self.next()
+            if self.peek().text == "}":
+                return Node("return", [])
             return Node("return", [self.parse_expr()])
+        # 関数呼び出し文: foo(args)（戻り値は捨てる）
+        if t.kind == "ident" and t.text in self.func_names \
+                and self.peek(1).text == "(":
+            return Node("expr_stmt", [self.parse_expr()])
         if t.text == "swap":
             self.next()
             self.expect("(")
@@ -236,7 +288,7 @@ class Parser:
             if lhs.op == "var":
                 return Node("assign", [rhs], name)
             return Node("store", [lhs, rhs])
-        for cop in ("+=", "-=", "&=", "|=", "^="):
+        for cop in ("+=", "-=", "*=", "/=", "&=", "|=", "^="):
             if self.accept(cop):
                 return Node("compound", [lhs, self.parse_expr()], cop[0])
         if self.accept("++"):
@@ -297,11 +349,13 @@ class Parser:
         t = self.next()
         if t.kind == "num":
             return Node("num", [], int(t.text))
+        if t.kind == "fnum":
+            return Node("fnum", [], float(t.text.rstrip("f")))
         if t.text == "(":
             e = self.parse_expr()
             self.expect(")")
             node = e
-        elif t.kind == "ident" and t.text in ("min", "u64", "i32", "addcarry") \
+        elif t.kind == "ident" and (t.text in BUILTINS or t.text in self.func_names) \
                 and self.peek().text == "(":
             self.next()
             args = []
@@ -328,16 +382,35 @@ def leaf_type(ty):
 
 
 def kind_of_type(ty):
-    return {"int": "i32", "u64": "i64"}.get(ty.kind, "ptr")
+    return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
+            "void": "void"}.get(ty.kind, "ptr")
 
 
 def llvm_type(ty):
     if ty.kind == "array":
         return f"[{ty.size} x {llvm_type(ty.elem)}]"
-    return {"int": "i32", "u64": "i64", "ptr": "ptr"}[ty.kind]
+    return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
+            "ptr": "ptr", "void": "void"}[ty.kind]
 
 
-# 値: (ssa, kind, scope)  kind: i1/i8/i32/i64/const/ptr_i8/ptr_i32/ptr_i64
+def align_of(kind):
+    return {"i8": 1, "i32": 4, "i64": 8, "float": 4, "double": 8}[kind]
+
+
+def fmt_float(v, kind):
+    """LLVM IRの浮動小数点リテラル。f32は単精度に丸めてから書く。"""
+    if kind == "float":
+        v = struct.unpack("f", struct.pack("f", v))[0]
+    if v == 0.0:
+        return "0.000000e+00"
+    s = f"{v:.17g}"
+    if "e" not in s and "." not in s:
+        s += ".0"
+    return s
+
+
+# 値: (ssa, kind, scope)
+# kind: i1/i8/i32/i64/float/double/const/fconst/ptr_<elem>/pair_i64/void
 # scope: alias scope名（ポインタ値のみ意味を持つ）
 class Block:
     def __init__(self, name):
@@ -350,18 +423,33 @@ class Block:
 
 
 class Codegen:
-    def __init__(self, fn):
-        self.fn = fn
+    def __init__(self, fns):
+        self.fns = fns
+        # 関数シグネチャ登録（前方参照・再帰のため先に全部集める）
+        self.signatures = {}
+        for fn in fns:
+            params, ret, _ = fn.args
+            name, anns = fn.value
+            if name in self.signatures:
+                raise ValueError(f"duplicate function {name}")
+            self.signatures[name] = (params, ret, anns)
+        # モジュール全体で共有
+        self.globals = []
+        self.metadata = []       # (id, text)
+        self.meta_ids = {}
+        self.range_by_scope = {} # scope -> (lo, hi) 値域（!range用）
+        # 関数ごとにリセット
+        self.fn = None
+        self.fn_name = None
         self.blocks = []
         self.cur = None
         self.counter = 0
         self.env = {}            # name -> (ssa, kind, scope)
         self.statics = {}        # name -> Type
-        self.range_by_scope = {} # scope -> (lo, hi) 値域（!range用）
-        self.globals = []
-        self.metadata = []       # (id, text)
-        self.meta_ids = {}
+        self.static_symbols = {} # name -> グローバルシンボル名
         self.scope_names = []
+        self.ret_kind = None
+        self.fast_math = False
 
     def fresh(self, hint="v"):
         self.counter += 1
@@ -413,25 +501,63 @@ class Codegen:
     # ----- 型変換 -----
     def coerce(self, val, target):
         ssa, kind, scope = val
-        if kind == target or kind == "const":
+        if kind == target:
+            return val
+        if kind == "const":
+            if target in ("float", "double"):
+                return (fmt_float(float(ssa), target), target, scope)
             return (ssa, target, scope)
-        if kind in ("i1", "i8", "i32") and target in ("i32", "i64") \
-                and (kind, target) != ("i32", "i32"):
+        if kind == "fconst":
+            if target in ("float", "double"):
+                return (fmt_float(float(ssa), target), target, scope)
+            if target in ("i8", "i32", "i64"):
+                return (str(int(float(ssa))), target, scope)
+            raise ValueError(f"cannot coerce fconst to {target}")
+        if target in ("float", "double"):
+            if kind in ("float", "double"):
+                ins = "fpext" if target == "double" else "fptrunc"
+            elif kind in ("i8", "i64"):   # u8/u64は符号なし
+                ins = "uitofp"
+            elif kind == "i1":
+                v = self.coerce(val, "i32")
+                return self.coerce(v, target)
+            elif kind == "i32":
+                ins = "sitofp"
+            else:
+                raise ValueError(f"cannot coerce {kind} to {target}")
+            r = self.fresh("fcvt")
+            self.cur.emit(f"  {r} = {ins} {kind} {ssa} to {target}")
+            return (r, target, scope)
+        if kind in ("float", "double"):
+            if target == "i32":
+                ins = "fptosi"
+            elif target in ("i8", "i64"):
+                ins = "fptoui"
+            else:
+                raise ValueError(f"cannot coerce {kind} to {target}")
+            r = self.fresh("fcvt")
+            self.cur.emit(f"  {r} = {ins} {kind} {ssa} to {target}")
+            return (r, target, scope)
+        if kind in ("i1", "i8", "i32") and target in ("i32", "i64"):
             r = self.fresh("ext")
             self.cur.emit(f"  {r} = zext {kind} {ssa} to {target}")
             return (r, target, scope)
-        if kind == "i64" and target in ("i32", "i8"):
+        if kind in ("i32", "i64") and target in ("i8", "i32"):
             r = self.fresh("trunc")
-            self.cur.emit(f"  {r} = trunc i64 {ssa} to {target}")
-            return (r, target, scope)
-        if kind == "i32" and target == "i8":
-            r = self.fresh("trunc")
-            self.cur.emit(f"  {r} = trunc i32 {ssa} to i8")
+            self.cur.emit(f"  {r} = trunc {kind} {ssa} to {target}")
             return (r, target, scope)
         raise ValueError(f"cannot coerce {kind} to {target}")
 
     @staticmethod
     def common_kind(k1, k2, promote_i8=True):
+        floats = ("float", "double")
+        if k1 == "fconst" or k2 == "fconst":
+            other = k2 if k1 == "fconst" else k1
+            return other if other in floats else "float"
+        if k1 in floats or k2 in floats:
+            if "double" in (k1, k2):
+                return "double"
+            return "float"
         if k1 == "const":
             k = k2
         elif k2 == "const":
@@ -445,6 +571,10 @@ class Codegen:
             return "i32"
         return k
 
+    def fm(self):
+        """fast-mathフラグ（前提宣言のある関数でのみ付く）"""
+        return " fast" if self.fast_math else ""
+
     # ----- アドレス計算（添字アクセス） -----
     def gen_addr(self, node):
         """indexノードのアドレスを返す: (ptr_ssa, elem_kind, scope)"""
@@ -455,8 +585,8 @@ class Codegen:
             gep = self.fresh("gep")
             self.cur.emit(
                 f"  {gep} = getelementptr inbounds {llvm_type(ty)}, "
-                f"ptr @{base.value}, i64 0, i32 {idx}")
-            return gep, kind_of_type(ty.elem), base.value
+                f"ptr @{self.static_symbols[base.value]}, i64 0, i32 {idx}")
+            return gep, kind_of_type(ty.elem), f"{self.fn_name}:{base.value}"
         base_val = self.gen_expr(base)
         elem = base_val[1].removeprefix("ptr_")
         gep = self.fresh("gep")
@@ -465,8 +595,7 @@ class Codegen:
         return gep, elem, base_val[2]
 
     def load_meta(self, elem, scope):
-        align = {"i8": 1, "i32": 4, "i64": 8}[elem]
-        extra = f", align {align}, !noundef !{self.meta('!{}')}"
+        extra = f", align {align_of(elem)}, !noundef !{self.meta('!{}')}"
         if elem == "i32" and scope in self.range_by_scope:
             lo, hi = self.range_by_scope[scope]
             extra += f", !range !{self.range_meta(lo, hi)}"
@@ -474,11 +603,25 @@ class Codegen:
         extra += f", !alias.scope !{sc}, !noalias !{na}"
         return extra
 
+    def to_bool(self, v):
+        if v[1] == "i1":
+            return v
+        k = self.common_kind(v[1], "const")
+        v = self.coerce(v, k)
+        r = self.fresh("tobool")
+        if k in ("float", "double"):
+            self.cur.emit(f"  {r} = fcmp{self.fm()} one {k} {v[0]}, 0.000000e+00")
+        else:
+            self.cur.emit(f"  {r} = icmp ne {k} {v[0]}, 0")
+        return (r, "i1", None)
+
     # ----- 式 -----
     def gen_expr(self, node):
         op = node.op
         if op == "num":
             return (str(node.value), "const", None)
+        if op == "fnum":
+            return (repr(node.value), "fconst", None)
         if op == "var":
             return self.env[node.value]
         if op == "index":
@@ -491,12 +634,12 @@ class Codegen:
                 r = self.fresh("row")
                 self.cur.emit(
                     f"  {r} = getelementptr inbounds {llvm_type(ty)}, "
-                    f"ptr @{base.value}, i64 0, i32 {idx}, i64 0")
+                    f"ptr @{self.static_symbols[base.value]}, i64 0, i32 {idx}, i64 0")
                 # リテラル行は行ごとに別スコープ（prev/curの非重なり宣言）
                 if idx_node.op == "num":
-                    scope = f"{base.value}[{idx_node.value}]"
+                    scope = f"{self.fn_name}:{base.value}[{idx_node.value}]"
                 else:
-                    scope = base.value
+                    scope = f"{self.fn_name}:{base.value}"
                 leaf = leaf_type(ty)
                 if leaf.kind == "int":
                     self.range_by_scope[scope] = (leaf.lo, leaf.hi)
@@ -515,8 +658,17 @@ class Codegen:
                 k = self.common_kind(v[1], "const")
                 v = self.coerce(v, k)
                 r = self.fresh("not")
-                self.cur.emit(f"  {r} = icmp eq {k} {v[0]}, 0")
+                if k in ("float", "double"):
+                    self.cur.emit(f"  {r} = fcmp{self.fm()} oeq {k} {v[0]}, 0.000000e+00")
+                else:
+                    self.cur.emit(f"  {r} = icmp eq {k} {v[0]}, 0")
                 return (r, "i1", None)
+            if node.value == "-" and v[1] in ("float", "double", "fconst"):
+                k = self.common_kind(v[1], "const")
+                v = self.coerce(v, k)
+                r = self.fresh("fneg")
+                self.cur.emit(f"  {r} = fneg{self.fm()} {k} {v[0]}")
+                return (r, k, None)
             k = self.common_kind(v[1], "const")
             v = self.coerce(v, k)
             r = self.fresh("un")
@@ -528,13 +680,7 @@ class Codegen:
         if op == "binop":
             return self.gen_binop(node)
         if op == "ternary":
-            c = self.gen_expr(node.args[0])
-            if c[1] != "i1":
-                k = self.common_kind(c[1], "const")
-                c = self.coerce(c, k)
-                r = self.fresh("tobool")
-                self.cur.emit(f"  {r} = icmp ne {k} {c[0]}, 0")
-                c = (r, "i1", None)
+            c = self.to_bool(self.gen_expr(node.args[0]))
             a = self.gen_expr(node.args[1])
             b = self.gen_expr(node.args[2])
             k = self.common_kind(a[1], b[1])
@@ -551,7 +697,18 @@ class Codegen:
         oper = node.value
         a = self.gen_expr(node.args[0])
         b = self.gen_expr(node.args[1])
+        if oper == "+" and (a[1].startswith("ptr") or b[1].startswith("ptr")):
+            # ポインタ加算: p + i（要素単位、境界チェックなし）
+            p, idx = (a, b) if a[1].startswith("ptr") else (b, a)
+            elem = p[1].removeprefix("ptr_")
+            idx = self.coerce(idx, "i32")
+            r = self.fresh("gep")
+            self.cur.emit(
+                f"  {r} = getelementptr inbounds {elem}, ptr {p[0]}, i32 {idx[0]}")
+            return (r, p[1], p[2])
         if oper in ("<<", ">>"):
+            if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst"):
+                raise ValueError("shift on float")
             k = a[1] if a[1] != "const" else self.common_kind(b[1], "const")
             if k in ("i1", "i8"):
                 k = "i32"
@@ -567,17 +724,30 @@ class Codegen:
                 k = "i32"
             a = self.coerce(a, k)
             b = self.coerce(b, k)
+            r = self.fresh("cmp")
+            if k in ("float", "double"):
+                pred = {"==": "oeq", "!=": "one", "<": "olt", ">": "ogt",
+                        "<=": "ole", ">=": "oge"}[oper]
+                self.cur.emit(f"  {r} = fcmp{self.fm()} {pred} {k} {a[0]}, {b[0]}")
+                return (r, "i1", None)
             pred = {"==": "eq", "!=": "ne"}.get(oper)
             if pred is None:
                 # i64は符号なし（u64）、それ以外は符号付き
                 sign = "u" if k == "i64" else "s"
                 pred = sign + {"<": "lt", ">": "gt", "<=": "le", ">=": "ge"}[oper]
-            r = self.fresh("cmp")
             self.cur.emit(f"  {r} = icmp {pred} {k} {a[0]}, {b[0]}")
             return (r, "i1", None)
         k = self.common_kind(a[1], b[1])
         a = self.coerce(a, k)
         b = self.coerce(b, k)
+        if k in ("float", "double"):
+            if oper in ("&", "|", "^"):
+                raise ValueError(f"bitwise {oper} on float")
+            ins = {"+" : "fadd", "-": "fsub", "*": "fmul",
+                   "/": "fdiv", "%": "frem"}[oper] + self.fm()
+            r = self.fresh("farith")
+            self.cur.emit(f"  {r} = {ins} {k} {a[0]}, {b[0]}")
+            return (r, k, None)
         if oper == "+":
             ins = "add nuw nsw" if k == "i32" else "add"
         elif oper == "-":
@@ -596,20 +766,27 @@ class Codegen:
 
     def gen_call(self, node):
         name = node.value
-        if name in ("u64", "i32"):
-            target = "i64" if name == "u64" else "i32"
+        if name in ("u64", "i32", "f32", "f64"):
+            target = {"u64": "i64", "i32": "i32",
+                      "f32": "float", "f64": "double"}[name]
             return self.coerce(self.gen_expr(node.args[0]), target)
-        if name == "min":
+        if name in ("min", "max"):
             vals = [self.gen_expr(a) for a in node.args]
             k = vals[0][1]
             for v in vals[1:]:
                 k = self.common_kind(k, v[1])
             vals = [self.coerce(v, k) for v in vals]
-            intrinsic = "llvm.umin" if k == "i64" else "llvm.smin"
+            if k in ("float", "double"):
+                intrinsic = "llvm.minnum" if name == "min" else "llvm.maxnum"
+            elif k == "i64":
+                intrinsic = "llvm.umin" if name == "min" else "llvm.umax"
+            else:
+                intrinsic = "llvm.smin" if name == "min" else "llvm.smax"
             acc = vals[0][0]
             for v in vals[1:]:
-                r = self.fresh("min")
-                self.cur.emit(f"  {r} = call {k} @{intrinsic}.{k}({k} {acc}, {k} {v[0]})")
+                r = self.fresh(name)
+                self.cur.emit(f"  {r} = call{self.fm() if k in ('float', 'double') else ''} "
+                              f"{k} @{intrinsic}.{k}({k} {acc}, {k} {v[0]})")
                 acc = r
             return (acc, k, None)
         if name == "addcarry":
@@ -634,6 +811,30 @@ class Codegen:
             cout = self.fresh("adc.cout")
             self.cur.emit(f"  {cout} = trunc i128 {hi} to i64")
             return ((sum64, cout), "pair_i64", None)
+        if name in self.signatures:
+            params, ret, _anns = self.signatures[name]
+            if len(node.args) != len(params):
+                raise ValueError(
+                    f"{name}: expected {len(params)} args, got {len(node.args)}")
+            arg_strs = []
+            for arg_node, (_pname, pty) in zip(node.args, params):
+                v = self.gen_expr(arg_node)
+                if pty.kind == "ptr":
+                    if not v[1].startswith("ptr"):
+                        raise ValueError(f"{name}: ptr argument expected")
+                    arg_strs.append(f"ptr {v[0]}")
+                else:
+                    v = self.coerce(v, kind_of_type(pty))
+                    arg_strs.append(f"{kind_of_type(pty)} {v[0]}")
+            ret_kind = kind_of_type(ret)
+            if ret_kind == "void":
+                self.cur.emit(f"  call void @{name}({', '.join(arg_strs)})")
+                return (None, "void", None)
+            r = self.fresh("call")
+            self.cur.emit(
+                f"  {r} = call{self.fm() if ret_kind in ('float', 'double') else ''} "
+                f"{ret_kind} @{name}({', '.join(arg_strs)})")
+            return (r, ret_kind, None)
         raise ValueError(f"unknown call {name}")
 
     # ----- 文 -----
@@ -663,12 +864,10 @@ class Codegen:
 
     def gen_stmt(self, s):
         if s.op == "static":
-            ty = s.args[0]
-            self.globals.append(
-                f"@{s.value} = internal global {llvm_type(ty)} zeroinitializer, align 64")
-            leaf = leaf_type(ty)
-            if leaf.kind == "int":
-                self.range_by_scope[s.value] = (leaf.lo, leaf.hi)
+            # グローバルは gen_function 冒頭で宣言済み（関数名で名前空間を分ける）
+            return
+        if s.op == "expr_stmt":
+            self.gen_expr(s.args[0])
             return
         if s.op == "decl":
             ty, expr = s.args
@@ -676,7 +875,15 @@ class Codegen:
             self.env[s.value] = val
             return
         if s.op == "assign":
-            self.env[s.value] = self.gen_expr(s.args[0])
+            val = self.gen_expr(s.args[0])
+            old = self.env.get(s.value)
+            if old is not None and old[1] in ("float", "double", "i32", "i64") \
+                    and val[1] in ("const", "fconst", "float", "double", "i32", "i64") \
+                    and val[1] != old[1]:
+                # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）
+                if old[1] in ("float", "double") or val[1] in ("const", "fconst"):
+                    val = self.coerce(val, old[1])
+            self.env[s.value] = val
             return
         if s.op == "tuple_assign":
             val = self.gen_expr(s.args[0])
@@ -688,7 +895,7 @@ class Codegen:
         if s.op == "store":
             addr, elem, scope = self.gen_addr(s.args[0])
             val = self.coerce(self.gen_expr(s.args[1]), elem)
-            align = {"i8": 1, "i32": 4, "i64": 8}[elem]
+            align = align_of(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
                 f"  store {elem} {val[0]}, ptr {addr}, align {align}, "
@@ -700,14 +907,15 @@ class Codegen:
             rhs_val = self.gen_expr(rhs)
             result = self.gen_binop_values(s.value, cur_val, rhs_val)
             if lhs.op == "var":
-                # 変数の型は維持（carry: u64 に += 1 等）
-                if lhs.value in self.env and self.env[lhs.value][1] != "const":
+                # 変数の型は維持（carry: u64 に += 1、sum: f32 に += x 等）
+                if lhs.value in self.env \
+                        and self.env[lhs.value][1] not in ("const", "fconst"):
                     result = self.coerce(result, self.env[lhs.value][1])
                 self.env[lhs.value] = result
             else:
                 addr, elem, scope = self.gen_addr(lhs)
                 result = self.coerce(result, elem)
-                align = {"i8": 1, "i32": 4, "i64": 8}[elem]
+                align = align_of(elem)
                 sc, na = self.alias_meta(scope)
                 self.cur.emit(
                     f"  store {elem} {result[0]}, ptr {addr}, align {align}, "
@@ -718,6 +926,11 @@ class Codegen:
             self.env[a], self.env[b] = self.env[b], self.env[a]
             return
         if s.op == "return":
+            if self.ret_kind == "void":
+                if s.args:
+                    self.gen_expr(s.args[0])
+                self.cur.term = "  ret void"
+                return
             val = self.coerce(self.gen_expr(s.args[0]), self.ret_kind)
             self.cur.term = f"  ret {self.ret_kind} {val[0]}"
             return
@@ -742,13 +955,7 @@ class Codegen:
 
     def gen_if(self, s):
         cond_node, then_stmts, else_stmts = s.args
-        cond = self.gen_expr(cond_node)
-        if cond[1] != "i1":
-            k = self.common_kind(cond[1], "const")
-            cond = self.coerce(cond, k)
-            r = self.fresh("tobool")
-            self.cur.emit(f"  {r} = icmp ne {k} {cond[0]}, 0")
-            cond = (r, "i1", None)
+        cond = self.to_bool(self.gen_expr(cond_node))
         pre = self.cur
         saved_env = dict(self.env)
         then_b = self.new_block("if.then")
@@ -779,7 +986,7 @@ class Codegen:
                     continue
                 if tv[1].startswith("ptr") or ev[1].startswith("ptr"):
                     k = tv[1]
-                    scope = tv[2] if tv[2] == ev[2] else v
+                    scope = tv[2] if tv[2] == ev[2] else f"{self.fn_name}:{v}"
                     p = self.fresh(v + ".phi")
                     join_b.emit(
                         f"  {p} = phi ptr [ {tv[0]}, %{then_end.name} ], "
@@ -791,7 +998,7 @@ class Codegen:
                 tv = self.coerce(tv, k)
                 self.cur = else_end
                 ev = self.coerce(ev, k)
-                scope = tv[2] if tv[2] == ev[2] else v
+                scope = tv[2] if tv[2] == ev[2] else f"{self.fn_name}:{v}"
                 p = self.fresh(v + ".phi")
                 join_b.emit(
                     f"  {p} = phi {k} [ {tv[0]}, %{then_end.name} ], "
@@ -834,12 +1041,18 @@ class Codegen:
         phi_ssa = {}
         for v in phi_vars:
             old, kind, scope = saved_env[v]
-            ty = "ptr" if kind.startswith("ptr") else kind
-            if ty == "const":
-                ty = "i32"
+            if kind.startswith("ptr"):
+                ty = "ptr"
+            elif kind == "const":
+                ty, kind = "i32", "i32"
+            elif kind == "fconst":
+                ty, kind = "float", "float"
+                old = fmt_float(float(old), "float")
+            else:
+                ty = kind
             p = self.fresh(v + ".phi")
             header.emit(f"  {p} = phi {ty} [ {old}, %{pre.name} ], [ %NEXT_{v}, %{latch.name} ]")
-            phi_ssa[v] = (p, ty if not kind.startswith("ptr") else kind, scope)
+            phi_ssa[v] = (p, kind, scope)
             self.env[v] = phi_ssa[v]
         self.env[var] = (iv, "i32", None)
         cond = self.fresh("cond")
@@ -905,7 +1118,9 @@ class Codegen:
         names = []
 
         def add(n):
-            if n and n not in names:
+            # scope名は関数名で名前空間を分ける（モジュール共有メタデータのため）
+            n = f"{self.fn_name}:{n}"
+            if n not in names:
                 names.append(n)
 
         for pname, pty in params:
@@ -935,35 +1150,86 @@ class Codegen:
         walk(body)
         return names
 
-    # ----- 関数全体 -----
-    def generate(self):
-        params, ret, body = self.fn.args
-        name, anns = self.fn.value
+    # ----- 関数・モジュール全体 -----
+    @staticmethod
+    def _type_has_fast(ty):
+        if ty is None:
+            return False
+        if "fast" in ty.attrs:
+            return True
+        return Codegen._type_has_fast(ty.elem)
+
+    def _body_has_fast(self, body):
+        def walk(x):
+            if isinstance(x, Type):
+                return self._type_has_fast(x)
+            if isinstance(x, Node):
+                return any(walk(a) for a in x.args)
+            if isinstance(x, (list, tuple)):
+                return any(walk(a) for a in x)
+            return False
+        return walk(body)
+
+    def gen_function(self, fn):
+        params, ret, body = fn.args
+        name, anns = fn.value
+        self.fn = fn
+        self.fn_name = name
+        self.blocks = []
+        self.counter = 0
+        self.env = {}
+        self.statics = {}
+        self.static_symbols = {}
         self.ret_kind = kind_of_type(ret)
+        self.fast_math = any(a == "fastmath" for a, _ in anns) \
+            or any(self._type_has_fast(pty) for _n, pty in params) \
+            or self._type_has_fast(ret) or self._body_has_fast(body)
         for s in body:
             if s.op == "static":
-                self.statics[s.value] = s.args[0]
+                ty = s.args[0]
+                self.statics[s.value] = ty
+                symbol = f"{name}.{s.value}"
+                self.static_symbols[s.value] = symbol
+                self.globals.append(
+                    f"@{symbol} = internal global {llvm_type(ty)} "
+                    f"zeroinitializer, align 64")
+                leaf = leaf_type(ty)
+                if leaf.kind == "int":
+                    self.range_by_scope[f"{name}:{s.value}"] = (leaf.lo, leaf.hi)
         self.scope_names = self.collect_scopes(params, body)
 
         param_strs = []
         for pname, pty in params:
             if pty.kind == "ptr":
                 attrs = []
+                writable = any(a in ("mut", "write", "writeonly")
+                               for a in pty.attrs)
                 for a in pty.attrs:
                     if a.startswith("align="):
                         attrs.append(f"align {a.split('=')[1]}")
+                    elif a in ("mut", "write", "fast"):
+                        pass
                     else:
                         attrs.append(a)
-                attrs += ["noundef", "readonly", "captures(none)"]
+                attrs.append("noundef")
+                if not writable:
+                    attrs.append("readonly")
+                attrs.append("captures(none)")
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
-                self.env[pname] = (f"%{pname}", "ptr_i8", pname)
-            elif pty.kind == "u64":
-                param_strs.append(f"i64 noundef %{pname}")
-                self.env[pname] = (f"%{pname}", "i64", None)
-            else:
+                elem_kind = kind_of_type(pty.elem) if pty.elem else "i8"
+                self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
+                                   f"{name}:{pname}")
+                if pty.elem is not None and pty.elem.kind == "int":
+                    self.range_by_scope[f"{name}:{pname}"] = \
+                        (pty.elem.lo, pty.elem.hi)
+            elif pty.kind == "int":
                 param_strs.append(
                     f"i32 noundef range(i32 {pty.lo}, {pty.hi + 1}) %{pname}")
                 self.env[pname] = (f"%{pname}", "i32", None)
+            else:
+                k = kind_of_type(pty)
+                param_strs.append(f"{k} noundef %{pname}")
+                self.env[pname] = (f"%{pname}", k, None)
 
         entry = self.new_block("entry")
         self.cur = entry
@@ -974,15 +1240,37 @@ class Codegen:
                 self.cur.emit(f"  {c} = icmp ule i32 %{pname}, {pty.hi}")
                 self.cur.emit(f"  call void @llvm.assume(i1 {c})")
         self.gen_block(body)
+        if self.cur.term is None:
+            # 末尾returnなし: voidはret void、それ以外は未定義動作（unreachable）
+            self.cur.term = "  ret void" if self.ret_kind == "void" \
+                else "  unreachable"
 
         fn_attrs = ["nounwind", "willreturn", "mustprogress"]
         if any(a == "hot" for a, _ in anns):
             fn_attrs.append("hot")
+        if any(a == "inline" for a, _ in anns):
+            fn_attrs.append("alwaysinline")
         if ret.kind == "int":
-            ret_attr = f"noundef range(i32 {ret.lo}, {ret.hi + 1})"
+            ret_attr = f"noundef range(i32 {ret.lo}, {ret.hi + 1}) "
+        elif ret.kind == "void":
+            ret_attr = ""
         else:
-            ret_attr = "noundef"
+            ret_attr = "noundef "
 
+        out = []
+        out.append(f"define dso_local {ret_attr}{self.ret_kind} @{name}"
+                   f"({', '.join(param_strs)}) "
+                   f"local_unnamed_addr {' '.join(fn_attrs)} {{")
+        for b in self.blocks:
+            out.append(f"{b.name}:")
+            out.extend(b.lines)
+            if b.term:
+                out.append(b.term)
+        out.append("}")
+        return out
+
+    def generate(self):
+        fn_texts = [self.gen_function(fn) for fn in self.fns]
         out = []
         out.append('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-'
                    'i64:64-i128:128-f80:128-n8:16:32:64-S128"')
@@ -992,17 +1280,16 @@ class Codegen:
         out.append("")
         out.append("declare void @llvm.assume(i1 noundef)")
         out.append("declare i32 @llvm.smin.i32(i32, i32)")
+        out.append("declare i32 @llvm.smax.i32(i32, i32)")
         out.append("declare i64 @llvm.umin.i64(i64, i64)")
-        out.append("")
-        out.append(f"define dso_local {ret_attr} {self.ret_kind} @{name}"
-                   f"({', '.join(param_strs)}) "
-                   f"local_unnamed_addr {' '.join(fn_attrs)} {{")
-        for b in self.blocks:
-            out.append(f"{b.name}:")
-            out.extend(b.lines)
-            if b.term:
-                out.append(b.term)
-        out.append("}")
+        out.append("declare i64 @llvm.umax.i64(i64, i64)")
+        out.append("declare float @llvm.minnum.f32(float, float)")
+        out.append("declare float @llvm.maxnum.f32(float, float)")
+        out.append("declare double @llvm.minnum.f64(double, double)")
+        out.append("declare double @llvm.maxnum.f64(double, double)")
+        for lines in fn_texts:
+            out.append("")
+            out.extend(lines)
         out.append("")
         for mid, text in sorted(self.metadata):
             out.append(f"!{mid} = {text}")
@@ -1014,8 +1301,8 @@ def main():
     out_path = sys.argv[2] if len(sys.argv) > 2 else "lev.ll"
     with open(src_path) as f:
         src = f.read()
-    fn = Parser(tokenize(src)).parse_program()
-    ir = Codegen(fn).generate()
+    fns = Parser(tokenize(src)).parse_program()
+    ir = Codegen(fns).generate()
     with open(out_path, "w") as f:
         f.write(ir)
     print(f"{src_path} -> {out_path}")
