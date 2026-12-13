@@ -1,0 +1,22 @@
+// Dragster形式の例: Levenshtein距離
+// これがトランスパイルされて bench.cpp の lev_fast になる
+
+@hot
+fn lev(a: ptr<noalias, nonnull>, n: int<0..4096>,
+       b: ptr<noalias, nonnull>, m: int<0..4096>) -> int<0..4096> {
+    static buf: array<array<int<0..4096>, 4097>, 2>
+    prev = buf[0]
+    cur = buf[1]
+    for j in 0..=m { prev[j] = j }
+    for i in 1..=n {
+        cur[0] = i
+        ca = a[i-1]
+        @unroll(8)
+        for j in 1..=m {
+            cost = (ca == b[j-1]) ? 0 : 1
+            cur[j] = min(prev[j] + 1, cur[j-1] + 1, prev[j-1] + cost)
+        }
+        swap(prev, cur)
+    }
+    return prev[m]
+}
