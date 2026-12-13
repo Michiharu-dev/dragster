@@ -12,6 +12,9 @@
 - @tune つまみ（定数焼き込み・候補外/未宣言/書き込み/候補衝突のエラー）
 - tune.py の統計判定（t分位点・対差の採用/棄却/保留・候補除外）
 - target-cpu 等の関数属性（指定時のみ付く）
+- 整数SIMD（vec<i8/u8/i16/i32>・maddubs/maddwd/vpdpbusd・飽和変換。
+  VNNIなし target-features では汎用IRフォールバックに切り替わる）
+- tune.py の組探索（paired_knobs）と prefetch「なし」候補0
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -24,7 +27,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
-from tune import alpha_per_look, filter_knobs, paired_decision, t_quantile  # noqa: E402
+from tune import (alpha_per_look, filter_knobs, make_combos,  # noqa: E402
+                  paired_decision, t_quantile)
 
 
 def compile_src(src, check=False, **kw):
@@ -396,6 +400,79 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
                     else:
                         print(f"ok: --check aborts on {mode}: "
                               f"{(r.stdout + r.stderr).strip()}")
+
+
+# --- 整数SIMD / int8積和 / 飽和変換 ---
+INT_SIMD_SRC = """
+fn layer(acc: ptr<i32, noalias, nonnull, align=64>,
+         a: ptr<u8, noalias, nonnull, align=64>,
+         b: ptr<i8, noalias, nonnull, align=64>,
+         out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    ones: vec<i16,32> = 1
+    s: vec<i16,32> = maddubs(vload64(a, 0), vload64(b, 0))
+    t: vec<i32,16> = maddwd(s, ones)
+    u: vec<i32,16> = vpdpbusd(vload16(acc, 0), vload64(a, 0), vload64(b, 0))
+    vstore(out, 0, t + u)
+}
+fn pack(a: ptr<i32, noalias, nonnull, align=64>,
+        out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    vstore(out, 0, clamp_u8(vload16(a, 0)))
+}
+fn red(a: ptr<i16, noalias, nonnull, align=64>) -> i32 {
+    return hsum(vload32(a, 0)) + hmin(vload32(a, 0)) + hmax(vload32(a, 0))
+}
+"""
+ir = expect_ok("int simd source", INT_SIMD_SRC)
+for needle in ("llvm.x86.avx512.pmaddubs.w.512",
+               "llvm.x86.avx512.pmaddw.d.512",
+               "llvm.x86.avx512.vpdpbusd.512"):
+    if needle in ir:
+        print(f"ok: {needle} emitted")
+    else:
+        FAILED.append(needle)
+        print(f"FAIL: {needle} not in IR")
+# VNNIなし target-features では vpdpbusd が汎用IRフォールバックになる
+ir_novnni = expect_ok("int simd without vnni", INT_SIMD_SRC,
+                      target_features="+avx512bw,+avx512f")
+if "vpdpbusd" not in ir_novnni and "pmaddubs" in ir_novnni:
+    print("ok: vpdpbusd falls back without VNNI feature")
+else:
+    FAILED.append("vnni fallback")
+    print("FAIL: vpdpbusd should fall back without VNNI feature")
+expect_error("maddubs wrong elem types", """
+fn f(a: ptr<i8, noalias, nonnull, align=64>,
+     b: ptr<i8, noalias, nonnull, align=64>) -> vec<i16,32> {
+    return maddubs(vload64(a, 0), vload64(b, 0))
+}
+""")
+expect_error("vpdpbusd lane mismatch", """
+fn f(acc: ptr<i32, noalias, nonnull, align=64>,
+     a: ptr<u8, noalias, nonnull, align=64>,
+     b: ptr<i8, noalias, nonnull, align=64>) -> vec<i32,16> {
+    return vpdpbusd(vload16(acc, 0), vload32(a, 0), vload32(b, 0))
+}
+""")
+
+# --- tune.py 組探索 / prefetchなし ---
+combos = make_combos(
+    {"simd_bits": [512, 256], "acc": [4, 8],
+     "prefetch": [0, 128, 256, 512, 1024]},
+    [["simd_bits", "acc"]])
+if len(combos) == 10 and all(
+        (c["simd_bits"], c["acc"]) in [(512, 4), (256, 8)]
+        for c in combos) and any(c["prefetch"] == 0 for c in combos):
+    print("ok: paired_knobs combos (width x accumulators, prefetch none)")
+else:
+    FAILED.append("paired_knobs")
+    print(f"FAIL paired_knobs: {combos}")
+knobs, excluded = filter_knobs(
+    {"prefetch": [0, 128, 4096]},
+    {"knob_limits": {"prefetch": {"max": 1024, "reason": "test"}}})
+if knobs["prefetch"] == [0, 128] and len(excluded) == 1:
+    print("ok: prefetch none (0) kept, oversized excluded")
+else:
+    FAILED.append("prefetch none filter")
+    print(f"FAIL prefetch none filter: {knobs} {excluded}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

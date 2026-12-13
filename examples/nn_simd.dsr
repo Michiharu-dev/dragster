@@ -53,10 +53,11 @@ fn dot_simd(a: ptr<f32, noalias, nonnull, align=64>,
 }
 
 // dot積 SIMD 4アキュムレータ + prefetch（先読み距離は @tune 候補。
-// 既定は先頭の1024。候補は対象配列（8192要素）より十分小さい範囲に
-// 絞る。配列より大きい距離は実質「prefetchなし」の選択になるため
-// 候補に入れない。実測選択は tune.py、設計は DESIGN_TUNING.md）
-@tune(prefetch=[1024, 128, 256, 512])
+// 0 は「prefetchなし」で既定。候補は対象配列より十分小さい範囲に絞る。
+// 配列より大きい距離は実質「prefetchなし」の選択になるため候補に入れず、
+// 「なし」は明示候補として入れる。実測選択は tune.py、設計は
+// DESIGN_TUNING.md。データサイズは候補ではなく計測条件として指定する）
+@tune(prefetch=[0, 128, 256, 512, 1024])
 @hot
 fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
                b: ptr<f32, noalias, nonnull, align=64>,
@@ -67,8 +68,10 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
     acc3: vec<f32,16> = 0.0
     for k in 0..n / 64 {
         i = k * 64
-        prefetch(a, i + tune_prefetch)
-        prefetch(b, i + tune_prefetch)
+        if tune_prefetch > 0 {
+            prefetch(a, i + tune_prefetch)
+            prefetch(b, i + tune_prefetch)
+        }
         acc0 = fma(vload16(a, i), vload16(b, i), acc0)
         acc1 = fma(vload16(a, i + 16), vload16(b, i + 16), acc1)
         acc2 = fma(vload16(a, i + 32), vload16(b, i + 32), acc2)
@@ -176,4 +179,48 @@ fn saxpy_relu_simd_nt(alpha: f32<fast>,
     for i in (n / 16) * 16..n {
         y[i] = relu_s(alpha * x[i] + y[i])
     }
+}
+
+// dot積 実測選択用: ベクトル幅（simd_bits）と足し込み本数（acc）を
+// 組で探索する（tune.py の paired_knobs。512bit×4本 / 256bit×8本）。
+// prefetch は 0 が「なし」。つまみは全て定数焼き込みで、
+// 分岐はコンパイル時に消える。
+@tune(simd_bits=[512, 256], acc=[4, 8], prefetch=[0, 128, 256, 512, 1024])
+@hot
+fn dot_tuned(a: ptr<f32, noalias, nonnull, align=64>,
+             b: ptr<f32, noalias, nonnull, align=64>,
+             n: int<0..1048576>) -> f32<fast> {
+    w = tune_simd_bits / 32
+    acc0: vec<f32> = 0.0
+    acc1: vec<f32> = 0.0
+    acc2: vec<f32> = 0.0
+    acc3: vec<f32> = 0.0
+    acc4: vec<f32> = 0.0
+    acc5: vec<f32> = 0.0
+    acc6: vec<f32> = 0.0
+    acc7: vec<f32> = 0.0
+    for k in 0..n / (tune_acc * w) {
+        i = k * tune_acc * w
+        if tune_prefetch > 0 {
+            prefetch(a, i + tune_prefetch)
+            prefetch(b, i + tune_prefetch)
+        }
+        acc0 = fma(vload(a, i), vload(b, i), acc0)
+        if tune_acc > 1 { acc1 = fma(vload(a, i + w), vload(b, i + w), acc1) }
+        if tune_acc > 2 { acc2 = fma(vload(a, i + 2 * w), vload(b, i + 2 * w), acc2) }
+        if tune_acc > 3 { acc3 = fma(vload(a, i + 3 * w), vload(b, i + 3 * w), acc3) }
+        if tune_acc > 4 { acc4 = fma(vload(a, i + 4 * w), vload(b, i + 4 * w), acc4) }
+        if tune_acc > 5 { acc5 = fma(vload(a, i + 5 * w), vload(b, i + 5 * w), acc5) }
+        if tune_acc > 6 { acc6 = fma(vload(a, i + 6 * w), vload(b, i + 6 * w), acc6) }
+        if tune_acc > 7 { acc7 = fma(vload(a, i + 7 * w), vload(b, i + 7 * w), acc7) }
+    }
+    acc: vec<f32> = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))
+    for k in (n / (tune_acc * w)) * tune_acc..n / w {
+        acc = fma(vload(a, k * w), vload(b, k * w), acc)
+    }
+    sum: f32<fast> = hsum(acc)
+    for i in (n / w) * w..n {
+        sum += a[i] * b[i]
+    }
+    return sum
 }

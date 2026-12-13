@@ -27,7 +27,15 @@
   水準を超えるため、判定回数（looks = max_rounds-min_rounds+1）で
   alphaを割る alpha spending（Bonferroni型）で補正する。
 - 意味のない候補（対象配列より大きいprefetch距離等）は対象登録簿の
-  knob_limits で最初から除外する。
+  knob_limits で最初から除外する。prefetch の「なし」は候補 0 として
+  明示的に入れる（大きい距離で代用しない）。
+- ベクトル幅と足し込み本数のような相関する軸は paired_knobs で組に
+  して探索する（512bit×4本 / 256bit×8本 のような対だけを測る。
+  直積で無意味な組み合わせを測らない）。
+- データサイズは候補ではなく計測条件。--data-size で指定し、
+  実際の使い方に合わせた大きさで測る（キャッシュキーにも含める）。
+  小さい配列はL1/L2に乗り続けprefetchが効く余地がないため、
+  条件を間違えると選択も間違う。
 """
 import argparse
 import hashlib
@@ -53,14 +61,20 @@ TARGETS = {
         "src": "examples/nn_simd.dsr",
         "extra_srcs": ["examples/nn.dsr"],
         "harness": "bench_simd.cpp",
-        "score_label": "dot dragster simd4+pf",
-        "verify": r"verify: 152 cases OK",
-        # 意味のない候補の除外: 対象配列は8192要素。prefetch距離が
-        # 大きすぎると実質「prefetchなし」を選ぶだけになるため、
-        # 配列の1/8（1024）までに絞る。
+        "score_label": "dot dragster tuned",
+        "verify": r"verify: 176 cases OK",
+        # ベクトル幅と足し込み本数は組で探索する（対だけ測る）
+        "paired_knobs": [["simd_bits", "acc"]],
+        # データサイズは計測条件（候補ではない）。既定8192要素。
+        "data_size": 8192,
+        "data_size_env": "DRAGSTER_BENCH_N",
+        # 意味のない候補の除外: prefetch距離が対象配列より大きいと
+        # 実質「prefetchなし」を選ぶだけになるため上限を切る。
+        # 「なし」は候補 0 として明示的に含める。
         "knob_limits": {
             "prefetch": {"max": 1024,
-                         "reason": "対象配列8192要素の1/8まで"},
+                         "reason": "対象配列8192要素の1/8まで"
+                                   "（なしは候補0で明示）"},
         },
     },
 }
@@ -406,6 +420,42 @@ def filter_knobs(knobs, spec):
 
 
 
+def make_combos(knobs, paired_knobs=None):
+    """候補組み合わせを作る。
+
+    paired_knobs は組で探索する軸のリスト（例: [["simd_bits", "acc"]]）。
+    組の中は候補リストの同じ位置同士だけを対にし（512×4 / 256×8）、
+    組同士・単独軸とは直積を取る。組の候補数が揃っていなければエラー。
+    """
+    paired = [list(g) for g in (paired_knobs or [])]
+    grouped = [n for g in paired for n in g]
+    if len(grouped) != len(set(grouped)):
+        raise SystemExit(f"paired_knobs overlap: {paired}")
+    axes = []          # 各軸は「部分割り当て dict のリスト」
+    for group in paired:
+        for n in group:
+            if n not in knobs:
+                raise SystemExit(f"paired knob {n} not declared "
+                                 f"(declared: {sorted(knobs)})")
+        lengths = {len(knobs[n]) for n in group}
+        if len(lengths) != 1:
+            raise SystemExit(
+                f"paired knobs {group} candidate counts differ: "
+                f"{[len(knobs[n]) for n in group]}")
+        axes.append([dict(zip(group, vals)) for vals in
+                     zip(*(knobs[n] for n in group))])
+    for name in knobs:
+        if name not in grouped:
+            axes.append([{name: v} for v in knobs[name]])
+    combos = []
+    for parts in itertools.product(*axes) if axes else [()]:
+        combo = {}
+        for part in parts:
+            combo.update(part)
+        combos.append({n: combo[n] for n in knobs})
+    return combos
+
+
 def find_clang():
     for cand in (os.environ.get("DRAGSTER_CLANGXX"), shutil.which("clang++"),
                  "/usr/lib/llvm-23/bin/clang++"):
@@ -420,8 +470,10 @@ def gen_ir(src_path, tune_values, target, check=False):
     # つまみは対象ソース側の宣言分だけ渡す（補助ソースに宣言が無くてもよい）
     declared = collect_tunes(fns)
     values = {k: v for k, v in tune_values.items() if k in declared}
+    # simd_bits つまみはネイティブ幅（vec<f32> / vload）にも反映する
+    simd_bits = tune_values.get("simd_bits", 512)
     return Codegen(fns, check=check, tune_values=values,
-                   **target).generate()
+                   simd_bits=simd_bits, **target).generate()
 
 
 def build_candidate(spec, tune_values, target, clang, workdir,
@@ -449,9 +501,17 @@ def build_candidate(spec, tune_values, target, clang, workdir,
     return exe, ir_paths, None
 
 
-def run_exe(spec, exe):
-    """ビルド済み候補を別プロセスで1回実行し (照合OK, スコアms, 出力)。"""
-    r = subprocess.run([exe], capture_output=True, text=True, timeout=600)
+def run_exe(spec, exe, data_size=None):
+    """ビルド済み候補を別プロセスで1回実行し (照合OK, スコアms, 出力)。
+
+    data_size は計測条件（候補ではない）。対象登録簿の data_size_env
+    経由でハーネスに渡す。
+    """
+    env = dict(os.environ)
+    if data_size is not None and spec.get("data_size_env"):
+        env[spec["data_size_env"]] = str(data_size)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=600,
+                       env=env)
     out = r.stdout + r.stderr
     verified = (r.returncode == 0
                 and re.search(spec["verify"], out) is not None
@@ -466,12 +526,12 @@ def run_exe(spec, exe):
 
 
 def build_and_run(target_name, spec, tune_values, target, clang,
-                  workdir, check=False):
+                  workdir, check=False, data_size=None):
     exe, ir_paths, err = build_candidate(spec, tune_values, target,
                                          clang, workdir, check=check)
     if err:
         return False, None, err, exe, ir_paths
-    verified, ms, out = run_exe(spec, exe)
+    verified, ms, out = run_exe(spec, exe, data_size=data_size)
     return verified, ms, out, exe, ir_paths
 
 def run_target(args):
@@ -491,19 +551,21 @@ def run_target(args):
         print(f"excluded candidate {e['knob']}={e['value']}: "
               f"{e['reason']}", file=sys.stderr)
 
+    data_size = args.data_size if args.data_size is not None \
+        else spec.get("data_size")
     if not args.force and os.path.exists(cache_path):
         with open(cache_path) as f:
             cached = json.load(f)
         sel = cached.get("selected", {})
-        if cached.get("cpu_key") == info["cpu_key"] and all(
+        if cached.get("cpu_key") == info["cpu_key"] \
+                and cached.get("data_size") == data_size and all(
                 sel.get(k) in vals for k, vals in knobs.items()):
             cached["cached"] = True
             print(json.dumps(cached, ensure_ascii=False, indent=2))
             return
 
     names = list(knobs)
-    combos = [dict(zip(names, vals)) for vals in
-              itertools.product(*(knobs[n] for n in names))] or [{}]
+    combos = make_combos(knobs, spec.get("paired_knobs")) or [{}]
     if len(combos) > args.max_candidates:
         raise SystemExit(
             f"{len(combos)} candidates exceeds --max-candidates="
@@ -515,7 +577,8 @@ def run_target(args):
     clang = find_clang()
     print(f"cpu: {info['model_name']} key={info['cpu_key']} "
           f"target={target}", file=sys.stderr)
-    print(f"knobs: {knobs} -> {len(combos)} candidates "
+    print(f"knobs: {knobs} paired={spec.get('paired_knobs')} "
+          f"data_size={data_size} -> {len(combos)} candidates "
           f"(default {default_combo}), paired rounds "
           f"{args.min_rounds}..{args.max_rounds}, alpha={args.alpha}, "
           f"min_effect={args.min_effect}", file=sys.stderr)
@@ -535,7 +598,7 @@ def run_target(args):
                 built.append({"tune": combo, "verified": False,
                               "exe": exe, "ir_paths": ir_paths})
                 continue
-            verified, ms, out = run_exe(spec, exe)
+            verified, ms, out = run_exe(spec, exe, data_size=data_size)
             print(f"  {combo}: verified={verified} first_ms={ms}",
                   file=sys.stderr)
             built.append({"tune": combo, "verified": verified and ms,
@@ -563,11 +626,15 @@ def run_target(args):
                 break
             for cand in list(pending):
                 if rnd % 2 == 0:
-                    _, d_ms, _ = run_exe(spec, default_entry["exe"])
-                    _, c_ms, _ = run_exe(spec, cand["exe"])
+                    _, d_ms, _ = run_exe(spec, default_entry["exe"],
+                                         data_size=data_size)
+                    _, c_ms, _ = run_exe(spec, cand["exe"],
+                                         data_size=data_size)
                 else:
-                    _, c_ms, _ = run_exe(spec, cand["exe"])
-                    _, d_ms, _ = run_exe(spec, default_entry["exe"])
+                    _, c_ms, _ = run_exe(spec, cand["exe"],
+                                         data_size=data_size)
+                    _, d_ms, _ = run_exe(spec, default_entry["exe"],
+                                         data_size=data_size)
                 if d_ms is None or c_ms is None:
                     cand["verified"] = False
                     pending.remove(cand)
@@ -631,7 +698,7 @@ def run_target(args):
             os.makedirs(workdir)
             check_verified, _ms, out, _e, _i = build_and_run(
                 args.target, spec, best["tune"], target, clang, workdir,
-                check=True)
+                check=True, data_size=data_size)
             print(f"  check-mode verify of selected: {check_verified}",
                   file=sys.stderr)
             if not check_verified:
@@ -655,6 +722,8 @@ def run_target(args):
             "p_cores", "e_cores", "llvm_host_cpu")},
         "target_options": target,
         "knobs": knobs,
+        "paired_knobs": spec.get("paired_knobs"),
+        "data_size": data_size,
         "excluded_candidates": excluded,
         "default": default_combo,
         "selection": selection,
@@ -697,6 +766,9 @@ def main():
                     help="target属性を付けない（比較用）")
     rp.add_argument("--no-check-verify", action="store_true",
                     help="選択候補の前提検査モード照合を省略")
+    rp.add_argument("--data-size", type=int, default=None,
+                    help="計測条件のデータサイズ（候補ではない。"
+                         "実際の使い方に合わせる。既定は対象登録簿の値）")
     args = ap.parse_args()
     if args.cmd == "cpu":
         print(json.dumps(cpu_info(), ensure_ascii=False, indent=2))

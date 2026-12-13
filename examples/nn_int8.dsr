@@ -1,0 +1,95 @@
+// Dragster: int8積和による第1層風カーネル（合成データ専用ベンチ）
+// 入力 u8[1024] × 重み i8[16][1024] + bias i32[16] -> 出力 i32[16]。
+// 前提: ポインタは64バイト整列・重ならない。行は1024バイトで整列が保たれる。
+// maddubs版の前提: 入力は0..127、重みは-127..127
+//   （ペア積和がi16に収まり、飽和が起きない範囲。範囲外では
+//     maddubsの飽和により結果が変わる。それが仕様）
+// VNNI版は u8/i8 全範囲で厳密（飽和なし・i32ラップ）。
+// 照合は整数完全一致（許容誤差なし）。ベンチは bench_nn_int8.cpp。
+
+// 256bit maddubs + maddwd
+@hot
+fn layer_maddubs256(x: ptr<u8, noalias, nonnull, align=64>,
+                    w: ptr<i8, noalias, nonnull, align=64>,
+                    bias: ptr<i32, noalias, nonnull, align=64>,
+                    out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    ones: vec<i16,16> = 1
+    for o in 0..16 {
+        acc: vec<i32,8> = 0
+        for k in 0..32 {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * 1024 + k * 32)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// 512bit maddubs + maddwd
+@hot
+fn layer_maddubs512(x: ptr<u8, noalias, nonnull, align=64>,
+                    w: ptr<i8, noalias, nonnull, align=64>,
+                    bias: ptr<i32, noalias, nonnull, align=64>,
+                    out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    ones: vec<i16,32> = 1
+    for o in 0..16 {
+        acc: vec<i32,16> = 0
+        for k in 0..16 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * 1024 + k * 64)
+            acc += maddwd(maddubs(a, ww), ones)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// 256bit VNNI (vpdpbusd)
+@hot
+fn layer_vnni256(x: ptr<u8, noalias, nonnull, align=64>,
+                 w: ptr<i8, noalias, nonnull, align=64>,
+                 bias: ptr<i32, noalias, nonnull, align=64>,
+                 out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    for o in 0..16 {
+        acc: vec<i32,8> = 0
+        for k in 0..32 {
+            a = vload32(x, k * 32)
+            ww = vload32(w, o * 1024 + k * 32)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// 512bit VNNI (vpdpbusd)
+@hot
+fn layer_vnni512(x: ptr<u8, noalias, nonnull, align=64>,
+                 w: ptr<i8, noalias, nonnull, align=64>,
+                 bias: ptr<i32, noalias, nonnull, align=64>,
+                 out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    for o in 0..16 {
+        acc: vec<i32,16> = 0
+        for k in 0..16 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * 1024 + k * 64)
+            acc = vpdpbusd(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}
+
+// 512bit VNNI フォールバック（汎用IR。VNNIなし環境でも完全一致）
+@hot
+fn layer_vnni512_fallback(x: ptr<u8, noalias, nonnull, align=64>,
+                          w: ptr<i8, noalias, nonnull, align=64>,
+                          bias: ptr<i32, noalias, nonnull, align=64>,
+                          out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    for o in 0..16 {
+        acc: vec<i32,16> = 0
+        for k in 0..16 {
+            a = vload64(x, k * 64)
+            ww = vload64(w, o * 1024 + k * 64)
+            acc = vpdpbusd_fallback(acc, a, ww)
+        }
+        out[o] = hsum(acc) + bias[o]
+    }
+}

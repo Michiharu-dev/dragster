@@ -8,7 +8,13 @@ Dragsterソースを読んで LLVM IR を生成する。
 （1次元・2次元）/ for（.. と ..=）/ if-else / ビット演算 / シフト /
 キャリー付き加算 addcarry(a, b, carry) -> (sum, carry) / min / max / swap /
 明示的SIMD vec<f32,16>（vec<f32> は --simd-bits 指定のネイティブ幅）/
-vload・vload16・vstore・vstore_nt・hsum・hmax・fma・prefetch 組み込み /
+整数SIMD vec<i8,N>/vec<u8,N>/vec<i16,N>/vec<u16,N>/vec<i32,N>/vec<u32,N> と
+スカラー i8/u8/i16/u16/i32/u32（符号付きは符号拡張、符号なしはゼロ拡張）/
+vload・vload16・vstore・vstore_nt・hsum・hmin・hmax・fma・prefetch 組み込み /
+int8積和 maddubs(u8×i8→i16、飽和)・maddwd(i16×i16→i32)・
+vpdpbusd(acc,u8,i8→i32、VNNI。--target-features に VNNI が無ければ
+汎用IRの厳密フォールバック。_fallback 明示版もある）/
+飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
 複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
 キャスト u64(x), i32(x), f32(x), f64(x) /
 @parallel for のマルチスレッド並列実行（スレッドプール内蔵、
@@ -27,7 +33,7 @@ fast-math フラグとして IRに直接付ける（C++では表現しにくい�
 fast-math は関数境界の型（引数・戻り値・宣言）に <fast> があるか
 @fastmath 注釈がある関数全体に付く。前提: NaN/Infなし、結合則・再結合OK。
 正しさは見ない。前提が嘘なら未定義動作。検証は照合テスト担当。
-型の暗黙変換: i8->i32->i64 はゼロ拡張（範囲付き整数は非負前提）。
+型の暗黙変換: 符号付き小整数は符号拡張、符号なし小整数と範囲付き整数はゼロ拡張。
 整数->浮動小数点、f32<->f64 も暗黙変換する。
 """
 import json
@@ -85,8 +91,11 @@ class Node:
 
 # ---------- パーサー ----------
 BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
+            "i8", "u8", "i16", "u16", "u32",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
-            "prefetch")
+            "prefetch", "maddubs", "maddubs_fallback", "maddwd",
+            "vpdpbusd", "vpdpbusd_fallback",
+            "clamp_i8", "clamp_u8", "clamp_i16")
 
 
 def is_builtin(name):
@@ -222,6 +231,8 @@ class Parser:
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
             return Type("u64")
+        if t.text in ("i8", "u8", "i16", "u16", "i32", "u32"):
+            return Type(t.text)
         if t.text in ("f32", "f64"):
             attrs = []
             if self.accept("<"):
@@ -237,7 +248,11 @@ class Parser:
             elem = self.parse_type()
             size = 0
             if self.accept(","):
-                size = int(self.next().text)
+                tok = self.next()
+                # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅
+                size = int(tok.text) if tok.kind == "num" else tok.text
+                if isinstance(size, str) and not size.startswith("tune_"):
+                    raise SyntaxError(f"bad vec size {size!r}")
             self.expect(">")
             return Type("vec", elem=elem, size=size)
         if t.text == "void":
@@ -248,7 +263,9 @@ class Parser:
             attrs = []
             elem = None
             if self.accept("<"):
-                if self.peek().text in ("int", "u64", "f32", "f64", "array"):
+                if self.peek().text in ("int", "u64", "f32", "f64", "array",
+                                        "i8", "u8", "i16", "u16", "i32",
+                                        "u32"):
                     elem = self.parse_type()
                     if self.peek().text == ">":
                         self.next()
@@ -483,22 +500,51 @@ def leaf_type(ty):
     return ty
 
 
-def kind_of_type(ty, simd_bits=512):
+# 整数kind: 符号付き i8/i16/i32、符号なし u8/u16/u32 と i64（u64）。
+# LLVM型は符号なしも i8/i16/i32/i64。符号は拡張・比較・除算・min/max・
+# シフトの選択にだけ効く。
+INT_KINDS = {"i8": (8, True), "u8": (8, False), "i16": (16, True),
+             "u16": (16, False), "i32": (32, True), "u32": (32, False),
+             "i64": (64, False)}
+LLVM_SCALAR = {"u8": "i8", "u16": "i16", "u32": "i32"}
+
+
+def elem_bits(kind):
+    if kind in INT_KINDS:
+        return INT_KINDS[kind][0]
+    return {"float": 32, "double": 64, "i1": 1}[kind]
+
+
+def is_signed(kind):
+    return kind in INT_KINDS and INT_KINDS[kind][1]
+
+
+def kind_of_type(ty, simd_bits=512, tune_values=None):
     if ty.kind == "vec":
-        elem = kind_of_type(ty.elem, simd_bits)
-        n = ty.size or max(1, simd_bits // (64 if elem in ("i64", "double") else 32))
+        elem = kind_of_type(ty.elem, simd_bits, tune_values)
+        if isinstance(ty.size, str):   # vec<f32,tune_vecwidth>
+            knob = ty.size[len("tune_"):]
+            if not tune_values or knob not in tune_values:
+                raise ValueError(
+                    f"vec size {ty.size} needs @tune({knob}=[...])")
+            n = tune_values[knob]
+        else:
+            n = ty.size or max(1, simd_bits // elem_bits(elem))
         return f"vec:{elem}:{n}"
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
-            "void": "void"}.get(ty.kind, "ptr")
+            "void": "void"}.get(ty.kind, ty.kind if ty.kind in INT_KINDS
+                                 else "ptr")
 
 
-def llvm_type(ty, simd_bits=512):
+def llvm_type(ty, simd_bits=512, tune_values=None):
     if ty.kind == "array":
-        return f"[{ty.size} x {llvm_type(ty.elem, simd_bits)}]"
+        return (f"[{ty.size} x "
+                f"{llvm_type(ty.elem, simd_bits, tune_values)}]")
     if ty.kind == "vec":
-        return llvm_of_kind(kind_of_type(ty, simd_bits))
+        return llvm_of_kind(kind_of_type(ty, simd_bits, tune_values))
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
-            "ptr": "ptr", "void": "void"}[ty.kind]
+            "ptr": "ptr", "void": "void",
+            **{k: LLVM_SCALAR.get(k, k) for k in INT_KINDS}}[ty.kind]
 
 
 # kind: i1/i8/i32/i64/float/double/const/fconst/ptr_<elem>/pair_i64/void/
@@ -515,17 +561,19 @@ def vec_parts(k):
 def llvm_of_kind(k):
     if is_vec(k):
         elem, n = vec_parts(k)
-        return f"<{n} x {elem}>"
+        return f"<{n} x {LLVM_SCALAR.get(elem, elem)}>"
     if k.startswith("ptr"):
         return "ptr"
-    return k
+    return LLVM_SCALAR.get(k, k)
 
 
 def intrinsic_suffix(k):
     if is_vec(k):
         elem, n = vec_parts(k)
         return f"v{n}" + {"float": "f32", "double": "f64",
-                           "i32": "i32", "i64": "i64", "i8": "i8"}[elem]
+                           "i32": "i32", "u32": "i32", "i64": "i64",
+                           "i16": "i16", "u16": "i16",
+                           "i8": "i8", "u8": "i8"}[elem]
     return {"float": "f32", "double": "f64"}.get(k, k)
 
 
@@ -533,7 +581,8 @@ def align_of(kind):
     if is_vec(kind):
         elem, n = vec_parts(kind)
         return min(64, align_of(elem) * n)
-    return {"i8": 1, "i32": 4, "i64": 8, "float": 4, "double": 8}[kind]
+    return {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4,
+            "i64": 8, "float": 4, "double": 8}[kind]
 
 
 def fmt_float(v, kind):
@@ -658,7 +707,10 @@ class Codegen:
             self.env[f"tune_{k}"] = (str(v), "const", None)
 
     def kind_of(self, ty):
-        return kind_of_type(ty, self.simd_bits)
+        return kind_of_type(ty, self.simd_bits, self.tune_values)
+
+    def llvm_type_of(self, ty):
+        return llvm_type(ty, self.simd_bits, self.tune_values)
 
     def declare(self, line):
         self.declares.add(line)
@@ -721,17 +773,38 @@ class Codegen:
         if is_vec(target):
             elem, n = vec_parts(target)
             if is_vec(kind):
-                raise ValueError(f"cannot coerce {kind} to {target}")
+                # 同レーン数の要素変換（拡張/縮小/符号変更/fp変換）。
+                # レーン数が変わる変換は maddubs 等の組み込み担当。
+                e0, n0 = vec_parts(kind)
+                if n0 != n:
+                    raise ValueError(f"cannot coerce {kind} to {target} "
+                                     "(lane count differs)")
+                if elem_bits(e0) == elem_bits(elem) \
+                        and (e0 in INT_KINDS) == (elem in INT_KINDS):
+                    return (ssa, target, scope)   # 同幅・符号変更のみ
+                ins = self._convert_ins(e0, elem)
+                r = self.fresh("vcvt")
+                self.cur.emit(f"  {r} = {ins} {llvm_of_kind(kind)} {ssa} "
+                              f"to {llvm_of_kind(target)}")
+                return (r, target, scope)
             v = self.coerce(val, elem)
-            if v[0].lstrip("-").replace(".", "").replace("e", "").replace("+", "").isdigit() \
-                    or v[1] in ("const", "fconst"):
-                # 定数スプラット
-                lit = fmt_float(float(v[0]), elem) if elem in ("float", "double") else v[0]
-                const = "<" + ", ".join(f"{elem} {lit}" for _ in range(n)) + ">"
+            if v[1] in ("const", "fconst") or re.fullmatch(
+                    r"-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?", v[0]):
+                # 定数スプラット（LLVM定数は符号付き表記に寄せる）
+                if elem in ("float", "double"):
+                    lit = fmt_float(float(v[0]), elem)
+                elif elem in INT_KINDS and not is_signed(elem):
+                    bits = elem_bits(elem)
+                    lit = str(((int(v[0]) + (1 << (bits - 1)))
+                               % (1 << bits)) - (1 << (bits - 1)))
+                else:
+                    lit = v[0]
+                const = ("<" + ", ".join(
+                    f"{llvm_of_kind(elem)} {lit}" for _ in range(n)) + ">")
                 return (const, target, scope)
             r1 = self.fresh("splat.ins")
             self.cur.emit(f"  {r1} = insertelement {llvm_of_kind(target)} poison, "
-                          f"{elem} {v[0]}, i32 0")
+                          f"{llvm_of_kind(elem)} {v[0]}, i32 0")
             r2 = self.fresh("splat")
             self.cur.emit(f"  {r2} = shufflevector {llvm_of_kind(target)} {r1}, "
                           f"{llvm_of_kind(target)} poison, <{n} x i32> zeroinitializer")
@@ -745,76 +818,90 @@ class Codegen:
         if kind == "fconst":
             if target in ("float", "double"):
                 return (fmt_float(float(ssa), target), target, scope)
-            if target in ("i8", "i32", "i64"):
+            if target in INT_KINDS:
                 return (str(int(float(ssa))), target, scope)
             raise ValueError(f"cannot coerce fconst to {target}")
-        if target in ("float", "double"):
-            if kind in ("float", "double"):
-                ins = "fpext" if target == "double" else "fptrunc"
-            elif kind in ("i8", "i64"):   # u8/u64は符号なし
-                ins = "uitofp"
-            elif kind == "i1":
-                v = self.coerce(val, "i32")
-                return self.coerce(v, target)
-            elif kind == "i32":
-                ins = "sitofp"
-            else:
-                raise ValueError(f"cannot coerce {kind} to {target}")
-            r = self.fresh("fcvt")
-            self.cur.emit(f"  {r} = {ins} {kind} {ssa} to {target}")
-            return (r, target, scope)
-        if kind in ("float", "double"):
-            if target == "i32":
-                ins = "fptosi"
-            elif target in ("i8", "i64"):
-                ins = "fptoui"
-            else:
-                raise ValueError(f"cannot coerce {kind} to {target}")
-            r = self.fresh("fcvt")
-            self.cur.emit(f"  {r} = {ins} {kind} {ssa} to {target}")
-            return (r, target, scope)
-        if kind in ("i1", "i8", "i32") and target in ("i32", "i64"):
+        if kind == "i1" and target in INT_KINDS:
             r = self.fresh("ext")
-            self.cur.emit(f"  {r} = zext {kind} {ssa} to {target}")
+            self.cur.emit(f"  {r} = zext i1 {ssa} to {llvm_of_kind(target)}")
             return (r, target, scope)
-        if kind in ("i32", "i64") and target in ("i8", "i32"):
-            r = self.fresh("trunc")
-            self.cur.emit(f"  {r} = trunc {kind} {ssa} to {target}")
+        if kind in INT_KINDS and target in INT_KINDS:
+            if elem_bits(kind) == elem_bits(target):
+                return (ssa, target, scope)       # 符号変更のみ
+            ins = self._convert_ins(kind, target)
+            r = self.fresh("cvt")
+            self.cur.emit(f"  {r} = {ins} {llvm_of_kind(kind)} {ssa} "
+                          f"to {llvm_of_kind(target)}")
+            return (r, target, scope)
+        if target in ("float", "double") or kind in ("float", "double"):
+            if kind == "i1":
+                return self.coerce(self.coerce(val, "i32"), target)
+            ins = self._convert_ins(kind, target)
+            r = self.fresh("fcvt")
+            self.cur.emit(f"  {r} = {ins} {llvm_of_kind(kind)} {ssa} "
+                          f"to {llvm_of_kind(target)}")
             return (r, target, scope)
         raise ValueError(f"cannot coerce {kind} to {target}")
 
     @staticmethod
+    def _convert_ins(src, dst):
+        """要素kind src->dst の変換命令名（スカラー・vec共通）。"""
+        if src in ("float", "double") and dst in ("float", "double"):
+            return "fpext" if dst == "double" else "fptrunc"
+        if dst in ("float", "double"):
+            return "sitofp" if is_signed(src) else "uitofp"
+        if src in ("float", "double"):
+            return "fptosi" if is_signed(dst) else "fptoui"
+        if elem_bits(dst) > elem_bits(src):
+            return "sext" if is_signed(src) else "zext"
+        return "trunc"
+
+    @staticmethod
     def common_kind(k1, k2, promote_i8=True):
+        # promote_i8=True はスカラー小整数のC風昇格（i32へ）。
+        # vec要素は昇格させない（vec<i8,64> の演算は i8 のまま回る）。
         if is_vec(k1) or is_vec(k2):
             if is_vec(k1) and is_vec(k2):
                 e1, n1 = vec_parts(k1)
                 e2, n2 = vec_parts(k2)
                 if n1 != n2:
                     raise ValueError(f"vec width mismatch {k1} vs {k2}")
-                return f"vec:{Codegen.common_kind(e1, e2, promote_i8)}:{n1}"
+                return (f"vec:{Codegen.common_kind(e1, e2, promote_i8=False)}"
+                        f":{n1}")
             vec_k, other = (k1, k2) if is_vec(k1) else (k2, k1)
             elem, n = vec_parts(vec_k)
-            return f"vec:{Codegen.common_kind(elem, other, promote_i8)}:{n}"
+            if other in ("const", "fconst"):
+                return vec_k
+            return (f"vec:{Codegen.common_kind(elem, other, promote_i8=False)}"
+                    f":{n}")
         floats = ("float", "double")
         if k1 == "fconst" or k2 == "fconst":
             other = k2 if k1 == "fconst" else k1
             return other if other in floats else "float"
         if k1 in floats or k2 in floats:
-            if "double" in (k1, k2):
-                return "double"
-            return "float"
-        if k1 == "const":
-            k = k2
-        elif k2 == "const":
-            k = k1
-        else:
-            order = {"i1": 0, "i8": 1, "i32": 2, "i64": 3}
-            k = k1 if order[k1] >= order[k2] else k2
-        if k == "const":
+            return "double" if "double" in (k1, k2) else "float"
+        if k1 == "const" and k2 == "const":
             return "i32"
-        if promote_i8 and k in ("i1", "i8"):
+        if k1 == "const" or k2 == "const":
+            k = k2 if k1 == "const" else k1
+            if promote_i8 and k in INT_KINDS and elem_bits(k) < 32:
+                return "i32"
+            return k
+        if k1 == "i1" or k2 == "i1":
+            other = k2 if k1 == "i1" else k1
+            return Codegen.common_kind("i32", other, promote_i8)
+        w1, w2 = elem_bits(k1), elem_bits(k2)
+        if promote_i8 and w1 < 32 and w2 < 32:
             return "i32"
-        return k
+        if w1 != w2:
+            return k1 if w1 > w2 else k2
+        if k1 == k2:
+            return k1
+        # 同幅で符号が違う: 32bit以上は符号なし（C準拠）、
+        # それ未満は符号付きの次幅（u8+i8 -> i16）
+        if w1 >= 32:
+            return k1 if not is_signed(k1) else k2
+        return {8: "i16", 16: "i32"}[w1]
 
     def fm(self):
         """fast-mathフラグ（前提宣言のある関数でのみ付く）"""
@@ -943,9 +1030,9 @@ class Codegen:
             self.check_index(idx, ty.size, f"static {base.value}")
             gep = self.fresh("gep")
             self.cur.emit(
-                f"  {gep} = {self.gep_kw} {llvm_type(ty)}, "
+                f"  {gep} = {self.gep_kw} {self.llvm_type_of(ty)}, "
                 f"ptr @{self.static_symbols[base.value]}, i64 0, i32 {idx}")
-            return gep, kind_of_type(ty.elem), f"{self.fn_name}:{base.value}"
+            return gep, self.kind_of(ty.elem), f"{self.fn_name}:{base.value}"
         # 静的2次元バッファの内側添字 buf[i][j]（外側は行ポインタ生成で検査）
         if base.op == "index" and base.args[0].op == "var" \
                 and base.args[0].value in self.statics \
@@ -957,7 +1044,8 @@ class Codegen:
         elem = base_val[1].removeprefix("ptr_")
         gep = self.fresh("gep")
         self.cur.emit(
-            f"  {gep} = {self.gep_kw} {elem}, ptr {base_val[0]}, i32 {idx}")
+            f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
+            f"ptr {base_val[0]}, i32 {idx}")
         return gep, elem, base_val[2]
 
     def load_meta(self, elem, scope):
@@ -1002,7 +1090,7 @@ class Codegen:
                 self.check_index(idx, ty.size, f"static {base.value}")
                 r = self.fresh("row")
                 self.cur.emit(
-                    f"  {r} = {self.gep_kw} {llvm_type(ty)}, "
+                    f"  {r} = {self.gep_kw} {self.llvm_type_of(ty)}, "
                     f"ptr @{self.static_symbols[base.value]}, i64 0, i32 {idx}, i64 0")
                 # リテラル行は行ごとに別スコープ（prev/curの非重なり宣言）
                 if idx_node.op == "num":
@@ -1012,10 +1100,11 @@ class Codegen:
                 leaf = leaf_type(ty)
                 if leaf.kind == "int":
                     self.range_by_scope[scope] = (leaf.lo, leaf.hi)
-                return (r, f"ptr_{kind_of_type(leaf)}", scope)
+                return (r, f"ptr_{self.kind_of(leaf)}", scope)
             addr, elem, scope = self.gen_addr(node)
             val = self.fresh("ld")
-            self.cur.emit(f"  {val} = load {elem}, ptr {addr}{self.load_meta(elem, scope)}")
+            self.cur.emit(f"  {val} = load {llvm_of_kind(elem)}, ptr {addr}"
+                          f"{self.load_meta(elem, scope)}")
             return (val, elem, scope)
         if op == "unary":
             v = self.gen_expr(node.args[0])
@@ -1089,18 +1178,23 @@ class Codegen:
             if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
                     or (is_vec(a[1]) and vec_parts(a[1])[0] in ("float", "double")):
                 raise ValueError("shift on float")
-            k = a[1] if a[1] != "const" else self.common_kind(b[1], "const")
-            if k in ("i1", "i8"):
-                k = "i32"
+            if is_vec(a[1]):
+                k = a[1]
+            elif a[1] == "const":
+                k = self.common_kind(b[1], "const")
+            else:
+                k = a[1] if elem_bits(a[1]) >= 32 else "i32"
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             elem = vec_parts(k)[0] if is_vec(k) else k
-            ins = "shl" if oper == "<<" else ("lshr" if elem == "i64" else "ashr")
+            ins = "shl" if oper == "<<" else (
+                "ashr" if is_signed(elem) else "lshr")
             r = self.fresh("shift")
             self.cur.emit(f"  {r} = {ins} {llvm_of_kind(k)} {a[0]}, {b[0]}")
             return (r, k, None)
         if oper in ("==", "!=", "<", ">", "<=", ">="):
-            k = self.common_kind(a[1], b[1], promote_i8=False)
+            # 小整数は符号拡張/ゼロ拡張してから比べる（定数の範囲問題回避）
+            k = self.common_kind(a[1], b[1])
             if k == "i1":
                 k = "i32"
             a = self.coerce(a, k)
@@ -1116,8 +1210,7 @@ class Codegen:
                 return (r, res_kind, None)
             pred = {"==": "eq", "!=": "ne"}.get(oper)
             if pred is None:
-                # i64は符号なし（u64）、それ以外は符号付き
-                sign = "u" if elem == "i64" else "s"
+                sign = "s" if is_signed(elem) else "u"
                 pred = sign + {"<": "lt", ">": "gt", "<=": "le", ">=": "ge"}[oper]
             self.cur.emit(f"  {r} = icmp {pred} {llvm_of_kind(k)} {a[0]}, {b[0]}")
             return (r, res_kind, None)
@@ -1140,20 +1233,207 @@ class Codegen:
         elif oper == "*":
             ins = "mul"
         elif oper == "/":
-            ins = "udiv" if elem == "i64" else "sdiv"
+            ins = "sdiv" if is_signed(elem) else "udiv"
         elif oper == "%":
-            ins = "urem" if elem == "i64" else "srem"
+            ins = "srem" if is_signed(elem) else "urem"
         else:
             ins = {"&": "and", "|": "or", "^": "xor"}[oper]
         r = self.fresh("arith")
         self.cur.emit(f"  {r} = {ins} {llvm_of_kind(k)} {a[0]}, {b[0]}")
         return (r, k, None)
 
+
+    # ----- int8積和（maddubs / maddwd / vpdpbusd）と飽和変換 -----
+    # 意味論（整数は完全一致が標準。誤差は許さない）:
+    #   maddubs(a: vec<u8,N>, b: vec<i8,N>) -> vec<i16,N/2>
+    #     ペア積和 a[2i]*b[2i]+a[2i+1]*b[2i+1] を i16 に飽和
+    #     （pmaddubsw と同じ。入力範囲が狭ければ飽和は起きない）
+    #   maddwd(a: vec<i16,N>, b: vec<i16,N>) -> vec<i32,N/2>
+    #     ペア積和（pmaddwd と同じく i32 でラップ）
+    #   vpdpbusd(acc: vec<i32,M>, a: vec<u8,4M>, b: vec<i8,4M>)
+    #     -> vec<i32,M>: 4要素積和を acc に加算（VNNI。ラップ、飽和なし）
+    # 幅が 16/32/64 レーン（i8）で対象機能がある場合は x86 intrinsic を
+    # 直接出し、それ以外（--target-features に機能が無い場合含む）は
+    # shuffle+拡張の汎用IRで厳密に同じ結果を出すフォールバックにする。
+    # target-features 未指定時はビルド機ネイティブ前提（従来の
+    # -march=native 運用）として intrinsic を出す。
+    def _has_feature(self, *names):
+        if self.target_features is None:
+            return True
+        feats = set(self.target_features.split(","))
+        return any(f"+{n}" in feats for n in names)
+
+    def _shuffle(self, val, indices):
+        elem, n = vec_parts(val[1])
+        mask = ", ".join(f"i32 {i}" for i in indices)
+        r = self.fresh("shuf")
+        self.cur.emit(
+            f"  {r} = shufflevector {llvm_of_kind(val[1])} {val[0]}, "
+            f"{llvm_of_kind(val[1])} poison, <{len(indices)} x i32> "
+            f"<{mask}>")
+        return (r, f"vec:{elem}:{len(indices)}", None)
+
+    def _vec_binop(self, oper, a, b):
+        node = Node("binop", [Node("num", [], 0), Node("num", [], 0)], oper)
+        saved = self.gen_expr
+        vals = iter([a, b])
+        self.gen_expr = lambda n: next(vals)
+        try:
+            return self.gen_binop(node)
+        finally:
+            self.gen_expr = saved
+
+    def _maddubs_fallback(self, a, b):
+        # i32 で正確に計算してから i16 に飽和（pmaddubsw と完全一致）
+        n = vec_parts(a[1])[1]
+        ae = self.coerce(self._shuffle(a, list(range(0, n, 2))), "vec:i32:%d" % (n // 2))
+        ao = self.coerce(self._shuffle(a, list(range(1, n, 2))), "vec:i32:%d" % (n // 2))
+        be = self.coerce(self._shuffle(b, list(range(0, n, 2))), "vec:i32:%d" % (n // 2))
+        bo = self.coerce(self._shuffle(b, list(range(1, n, 2))), "vec:i32:%d" % (n // 2))
+        ssum = self._vec_binop("+", self._vec_binop("*", ae, be),
+                               self._vec_binop("*", ao, bo))
+        return self._clamp_vec(ssum, "i16")
+
+    def _maddwd_fallback(self, a, b):
+        n = vec_parts(a[1])[1]
+        ae = self.coerce(self._shuffle(a, list(range(0, n, 2))), "vec:i32:%d" % (n // 2))
+        ao = self.coerce(self._shuffle(a, list(range(1, n, 2))), "vec:i32:%d" % (n // 2))
+        be = self.coerce(self._shuffle(b, list(range(0, n, 2))), "vec:i32:%d" % (n // 2))
+        bo = self.coerce(self._shuffle(b, list(range(1, n, 2))), "vec:i32:%d" % (n // 2))
+        return self._vec_binop("+", self._vec_binop("*", ae, be),
+                               self._vec_binop("*", ao, bo))
+
+    def _vpdpbusd_fallback(self, acc, a, b):
+        # 4要素ずつ i32 に拡張して積和。飽和なし・ラップで VNNI と一致
+        m = vec_parts(acc[1])[1]
+        out = acc
+        for off in range(4):
+            idx = [off + 4 * i for i in range(m)]
+            av = self.coerce(self._shuffle(a, idx), f"vec:i32:{m}")
+            bv = self.coerce(self._shuffle(b, idx), f"vec:i32:{m}")
+            out = self._vec_binop("+", out, self._vec_binop("*", av, bv))
+        return out
+
+    def _clamp_vec(self, v, target_elem):
+        """vec整数を target_elem の範囲に飽和して変換する。"""
+        elem, n = vec_parts(v[1])
+        if elem == target_elem:
+            return v
+        lo, hi = {"i8": (-128, 127), "u8": (0, 255),
+                  "i16": (-32768, 32767)}[target_elem]
+        work = v
+        if elem_bits(elem) < 32:
+            work = self.coerce(v, f"vec:i32:{n}")
+        k = work[1]
+        ty = llvm_of_kind(k)
+        for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
+            self.declare(f"declare {ty} @{intr}.{intrinsic_suffix(k)}"
+                         f"({ty}, {ty})")
+            bound_v = self.coerce((str(bound), "const", None), k)
+            r = self.fresh("clamp")
+            self.cur.emit(f"  {r} = call {ty} @{intr}.{intrinsic_suffix(k)}"
+                          f"({ty} {work[0]}, {ty} {bound_v[0]})")
+            work = (r, k, None)
+        return self.coerce(work, f"vec:{target_elem}:{n}")
+
+    def _clamp_scalar(self, v, target):
+        lo, hi = {"i8": (-128, 127), "u8": (0, 255),
+                  "i16": (-32768, 32767)}[target]
+        work = self.coerce(v, "i32") if v[1] != "const" else v
+        if work[1] == "const":
+            return (str(max(lo, min(hi, int(work[0])))), target, None)
+        for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
+            self.declare(f"declare i32 @{intr}.i32(i32, i32)")
+            r = self.fresh("clamp")
+            self.cur.emit(f"  {r} = call i32 @{intr}.i32"
+                          f"(i32 {work[0]}, i32 {bound})")
+            work = (r, "i32", None)
+        return self.coerce(work, target)
+
+    def gen_int_dot(self, name, node):
+        vals = [self.gen_expr(a) for a in node.args]
+        if name in ("maddubs", "maddubs_fallback"):
+            a, b = vals
+            if not (is_vec(a[1]) and is_vec(b[1])):
+                raise ValueError("maddubs needs vec<u8,N> and vec<i8,N>")
+            ea, na = vec_parts(a[1])
+            eb, nb = vec_parts(b[1])
+            if ea != "u8" or eb != "i8" or na != nb or na % 2:
+                raise ValueError(
+                    f"maddubs needs vec<u8,N>/vec<i8,N> (even N), "
+                    f"got {a[1]} and {b[1]}")
+            intr = {16: ("llvm.x86.ssse3.pmadd.ub.sw.128", ("ssse3",)),
+                    32: ("llvm.x86.avx2.pmadd.ub.sw", ("avx2",)),
+                    64: ("llvm.x86.avx512.pmaddubs.w.512",
+                         ("avx512bw",))}.get(na)
+            if name == "maddubs" and intr and self._has_feature(*intr[1]):
+                ty_in, ty_out = llvm_of_kind(a[1]), f"<{na // 2} x i16>"
+                self.declare(f"declare {ty_out} @{intr[0]}"
+                             f"({ty_in}, {ty_in})")
+                r = self.fresh("maddubs")
+                self.cur.emit(f"  {r} = call {ty_out} @{intr[0]}"
+                              f"({ty_in} {a[0]}, {ty_in} {b[0]})")
+                return (r, f"vec:i16:{na // 2}", None)
+            return self._maddubs_fallback(a, b)
+        if name == "maddwd":
+            a, b = vals
+            if not (is_vec(a[1]) and is_vec(b[1])):
+                raise ValueError("maddwd needs vec<i16,N> x2")
+            ea, na = vec_parts(a[1])
+            eb, nb = vec_parts(b[1])
+            if ea != "i16" or eb != "i16" or na != nb or na % 2:
+                raise ValueError(
+                    f"maddwd needs vec<i16,N> x2 (even N), "
+                    f"got {a[1]} and {b[1]}")
+            intr = {8: ("llvm.x86.sse2.pmadd.wd", ("sse2",)),
+                    16: ("llvm.x86.avx2.pmadd.wd", ("avx2",)),
+                    32: ("llvm.x86.avx512.pmaddw.d.512",
+                         ("avx512bw",))}.get(na)
+            if intr and self._has_feature(*intr[1]):
+                ty_in, ty_out = llvm_of_kind(a[1]), f"<{na // 2} x i32>"
+                self.declare(f"declare {ty_out} @{intr[0]}"
+                             f"({ty_in}, {ty_in})")
+                r = self.fresh("maddwd")
+                self.cur.emit(f"  {r} = call {ty_out} @{intr[0]}"
+                              f"({ty_in} {a[0]}, {ty_in} {b[0]})")
+                return (r, f"vec:i32:{na // 2}", None)
+            return self._maddwd_fallback(a, b)
+        if name in ("vpdpbusd", "vpdpbusd_fallback"):
+            acc, a, b = vals
+            if not all(is_vec(v[1]) for v in vals):
+                raise ValueError(
+                    "vpdpbusd needs vec<i32,M>, vec<u8,4M>, vec<i8,4M>")
+            eacc, m = vec_parts(acc[1])
+            ea, na = vec_parts(a[1])
+            eb, nb = vec_parts(b[1])
+            if eacc != "i32" or ea != "u8" or eb != "i8" \
+                    or na != 4 * m or nb != 4 * m:
+                raise ValueError(
+                    f"vpdpbusd needs vec<i32,M>/vec<u8,4M>/vec<i8,4M>, "
+                    f"got {acc[1]}, {a[1]}, {b[1]}")
+            intr = {16: "llvm.x86.avx512.vpdpbusd.128",
+                    32: "llvm.x86.avx512.vpdpbusd.256",
+                    64: "llvm.x86.avx512.vpdpbusd.512"}.get(na)
+            if name == "vpdpbusd" and intr and self._has_feature(
+                    "avx512vnni", "avxvnni"):
+                ty_acc = llvm_of_kind(acc[1])
+                ty_in = llvm_of_kind(a[1])
+                self.declare(f"declare {ty_acc} @{intr}"
+                             f"({ty_acc}, {ty_in}, {ty_in})")
+                r = self.fresh("vpdpbusd")
+                self.cur.emit(f"  {r} = call {ty_acc} @{intr}"
+                              f"({ty_acc} {acc[0]}, {ty_in} {a[0]}, "
+                              f"{ty_in} {b[0]})")
+                return (r, acc[1], None)
+            return self._vpdpbusd_fallback(acc, a, b)
+        raise ValueError(f"unknown int dot {name}")
+
     def gen_call(self, node):
         name = node.value
-        if name in ("u64", "i32", "f32", "f64"):
+        if name in ("u64", "i32", "f32", "f64", "i8", "u8", "i16",
+                    "u16", "u32"):
             target = {"u64": "i64", "i32": "i32",
-                      "f32": "float", "f64": "double"}[name]
+                      "f32": "float", "f64": "double"}.get(name, name)
             return self.coerce(self.gen_expr(node.args[0]), target)
         if name in ("min", "max"):
             vals = [self.gen_expr(a) for a in node.args]
@@ -1164,10 +1444,10 @@ class Codegen:
             elem = vec_parts(k)[0] if is_vec(k) else k
             if elem in ("float", "double"):
                 intrinsic = "llvm.minnum" if name == "min" else "llvm.maxnum"
-            elif elem == "i64":
-                intrinsic = "llvm.umin" if name == "min" else "llvm.umax"
-            else:
+            elif is_signed(elem):
                 intrinsic = "llvm.smin" if name == "min" else "llvm.smax"
+            else:
+                intrinsic = "llvm.umin" if name == "min" else "llvm.umax"
             ty = llvm_of_kind(k)
             self.declare(f"declare {ty} @{intrinsic}.{intrinsic_suffix(k)}({ty}, {ty})")
             acc = vals[0][0]
@@ -1223,9 +1503,11 @@ class Codegen:
                         f"declare {elem} @{intr}.{intrinsic_suffix(v[1])}({elem}, {ty})")
                     self.declare(f"declare {elem} @{intr}.{intrinsic_suffix(v[1])}({ty})")
                 return (r, elem, None)
-            if name != "hsum":
-                raise ValueError(f"{name} on int vec not supported")
-            intr = "llvm.vector.reduce.add"
+            intr = {"hsum": "llvm.vector.reduce.add",
+                    "hmin": "llvm.vector.reduce." +
+                    ("smin" if is_signed(elem) else "umin"),
+                    "hmax": "llvm.vector.reduce." +
+                    ("smax" if is_signed(elem) else "umax")}[name]
             self.declare(f"declare {elem} @{intr}.{intrinsic_suffix(v[1])}({ty})")
             r = self.fresh(name)
             self.cur.emit(f"  {r} = call {elem} @{intr}.{intrinsic_suffix(v[1])}"
@@ -1239,12 +1521,12 @@ class Codegen:
                 raise ValueError("vload needs ptr")
             elem = p[1].removeprefix("ptr_")
             if name == "vload":
-                n = max(1, self.simd_bits // (64 if elem in ("i64", "double") else 32))
+                n = max(1, self.simd_bits // elem_bits(elem))
             else:
                 n = int(name[5:])
             idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
             gep = self.fresh("vgep")
-            self.cur.emit(f"  {gep} = {self.gep_kw} {elem}, "
+            self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
             k = f"vec:{elem}:{n}"
             self.check_align(gep, align_of(k), f"{name} address")
@@ -1262,8 +1544,11 @@ class Codegen:
             v = self.gen_expr(node.args[2])
             if not is_vec(v[1]):
                 raise ValueError("vstore needs vec value")
+            if elem_bits(vec_parts(v[1])[0]) != elem_bits(elem):
+                raise ValueError(
+                    f"vstore element mismatch: ptr elem {elem} vs {v[1]}")
             gep = self.fresh("vgep")
-            self.cur.emit(f"  {gep} = {self.gep_kw} {elem}, "
+            self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
             self.check_align(gep, align_of(v[1]), f"{name} address")
             sc, na = self.alias_meta(p[2])
@@ -1278,12 +1563,21 @@ class Codegen:
             elem = p[1].removeprefix("ptr_")
             idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
             gep = self.fresh("pfgep")
-            self.cur.emit(f"  {gep} = {self.gep_kw} {elem}, "
+            self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
             self.declare("declare void @llvm.prefetch(ptr, i32 immarg, "
                          "i32 immarg, i32 immarg)")
             self.cur.emit(f"  call void @llvm.prefetch(ptr {gep}, i32 0, i32 3, i32 1)")
             return (None, "void", None)
+        if name in ("maddubs", "maddubs_fallback", "maddwd",
+                    "vpdpbusd", "vpdpbusd_fallback"):
+            return self.gen_int_dot(name, node)
+        if name in ("clamp_i8", "clamp_u8", "clamp_i16"):
+            target = name[len("clamp_"):]
+            v = self.gen_expr(node.args[0])
+            if is_vec(v[1]):
+                return self._clamp_vec(v, target)
+            return self._clamp_scalar(v, target)
         if name == "addcarry":
             # (sum, carry) = addcarry(a, b, carry_in)  全てu64、carryは0/1
             # i128加算で表現する: LLVMが add/adc のキャリーチェーンに落とす
@@ -1392,12 +1686,16 @@ class Codegen:
             old = self.env.get(s.value)
             if old is not None and val[1] != old[1] and (
                     is_vec(old[1])
-                    or (old[1] in ("float", "double", "i32", "i64")
-                        and val[1] in ("const", "fconst", "float", "double",
-                                       "i32", "i64"))):
-                # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）
+                    or (old[1] in ("float", "double") or old[1] in INT_KINDS)
+                    and (val[1] in ("const", "fconst", "float", "double")
+                         or val[1] in INT_KINDS)):
+                # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）。
+                # ただし整数同士で既存より広い値の代入は昇格側を優先
+                # （acc: i32 に i64 を代入したら i64 になる従来挙動を維持）
                 if is_vec(old[1]) or old[1] in ("float", "double") \
-                        or val[1] in ("const", "fconst"):
+                        or val[1] in ("const", "fconst") \
+                        or (old[1] in INT_KINDS and val[1] in INT_KINDS
+                            and elem_bits(val[1]) <= elem_bits(old[1])):
                     val = self.coerce(val, old[1])
             ty = self.var_types.get(s.value)
             if ty is not None and ty.kind == "int":
@@ -1419,7 +1717,8 @@ class Codegen:
             align = align_of(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
-                f"  store {elem} {val[0]}, ptr {addr}, align {align}, "
+                f"  store {llvm_of_kind(elem)} {val[0]}, ptr {addr}, "
+                f"align {align}, "
                 f"!alias.scope !{sc}, !noalias !{na}")
             return
         if s.op == "compound":
@@ -1444,7 +1743,8 @@ class Codegen:
                 align = align_of(elem)
                 sc, na = self.alias_meta(scope)
                 self.cur.emit(
-                    f"  store {elem} {result[0]}, ptr {addr}, align {align}, "
+                    f"  store {llvm_of_kind(elem)} {result[0]}, ptr {addr}, "
+                    f"align {align}, "
                     f"!alias.scope !{sc}, !noalias !{na}")
             return
         if s.op == "swap":
@@ -2437,7 +2737,7 @@ finish:
                 # （ワーカ間で共有せず競合を避ける）。それ以外は共有。
                 tls = "thread_local " if name in self.thread_local_fns else ""
                 self.globals.append(
-                    f"@{symbol} = internal {tls}global {llvm_type(ty)} "
+                    f"@{symbol} = internal {tls}global {self.llvm_type_of(ty)} "
                     f"zeroinitializer, align 64")
                 leaf = leaf_type(ty)
                 if leaf.kind == "int":
@@ -2451,7 +2751,7 @@ finish:
                 attrs = []
                 if self.check:
                     param_strs.append(f"ptr %{pname}")
-                    elem_kind = kind_of_type(pty.elem) if pty.elem else "i8"
+                    elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
                     self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                        f"{name}:{pname}")
                     continue
@@ -2469,7 +2769,7 @@ finish:
                     attrs.append("readonly")
                 attrs.append("captures(none)")
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
-                elem_kind = kind_of_type(pty.elem) if pty.elem else "i8"
+                elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
                 self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                    f"{name}:{pname}")
                 if pty.elem is not None and pty.elem.kind == "int":
@@ -2631,7 +2931,8 @@ def main():
     prefer_vector_width = None
     tune_values = {}
     rest = []
-    for a in args:
+    args_iter = iter(args)
+    for a in args_iter:
         if a.startswith("--simd-bits="):
             simd_bits = int(a.split("=", 1)[1])
         elif a == "--check":
@@ -2644,9 +2945,9 @@ def main():
             target_features = a.split("=", 1)[1]
         elif a.startswith("--prefer-vector-width="):
             prefer_vector_width = int(a.split("=", 1)[1])
-        elif a.startswith("--tune=") or a.startswith("--tune"):
+        elif a == "--tune" or a.startswith("--tune="):
             # --tune name=value / --tune=name=value の両形式
-            kv = a[len("--tune"):].lstrip("=")
+            kv = a[len("--tune"):].lstrip("=") or next(args_iter, "")
             if "=" not in kv:
                 raise SystemExit(f"bad --tune {a!r} (want --tune name=value)")
             k, v = kv.split("=", 1)

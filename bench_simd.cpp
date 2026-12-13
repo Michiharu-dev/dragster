@@ -22,6 +22,7 @@ float dot_simd1(const float* a, const float* b, int n);
 float dot_simd(const float* a, const float* b, int n);
 float dot_simd_pf(const float* a, const float* b, int n);
 float dot_simd8(const float* a, const float* b, int n);
+float dot_tuned(const float* a, const float* b, int n);
 void matvec_relu_simd(const float* w, const float* x, const float* bias,
                       float* y, int rows, int cols);
 void saxpy_relu_simd(float alpha, const float* x, float* y, int n);
@@ -122,7 +123,8 @@ int main() {
         for (int i = 0; i < n; i++) ref += (double)a[i] * b[i];
         struct { const char* name; float (*fn)(const float*, const float*, int); } dots[] = {
             {"dot_simd1", dot_simd1}, {"dot_simd", dot_simd},
-            {"dot_simd_pf", dot_simd_pf}, {"dot_simd8", dot_simd8}};
+            {"dot_simd_pf", dot_simd_pf}, {"dot_simd8", dot_simd8},
+            {"dot_tuned", dot_tuned}};
         for (auto& d : dots) {
             if (!close(d.fn(a.p, b.p, n), ref, 1e-3)) {
                 printf("MISMATCH %s n=%d\n", d.name, n); return 1;
@@ -177,7 +179,12 @@ int main() {
     };
 
     {
-        const int N = 8192, REPS = 5000;
+        // データサイズは計測条件（候補ではない）。tune.py --data-size が
+        // DRAGSTER_BENCH_N で指定する。既定8192要素。
+        const char* env_n = getenv("DRAGSTER_BENCH_N");
+        const int N = env_n ? atoi(env_n) : 8192;
+        const int REPS = std::max(100, 5000 * 8192 / std::max(1, N));
+        printf("dot bench N=%d reps=%d\n", N, REPS);
         Aligned<float> a(N), b(N);
         for (int i = 0; i < N; i++) { a[i] = uf(rng); b[i] = uf(rng); }
         bench("dot cpp", REPS, [&](int reps) {
@@ -192,6 +199,8 @@ int main() {
             double s = 0; for (int r = 0; r < reps; r++) s += dot_simd_pf(a.p, b.p, N); return s; });
         bench("dot dragster simd8", REPS, [&](int reps) {
             double s = 0; for (int r = 0; r < reps; r++) s += dot_simd8(a.p, b.p, N); return s; });
+        bench("dot dragster tuned", REPS, [&](int reps) {
+            double s = 0; for (int r = 0; r < reps; r++) s += dot_tuned(a.p, b.p, N); return s; });
         bench("dot cpp intrinsics", REPS, [&](int reps) {
             double s = 0; for (int r = 0; r < reps; r++) s += dot_intrin(a.p, b.p, N); return s; });
     }

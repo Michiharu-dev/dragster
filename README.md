@@ -17,6 +17,7 @@
 | dot積 f32（明示SIMD vec<f32,8>×4acc） | 約3.76〜3.81ms | 約3.12ms |
 | saxpy+ReLU（SIMD融合1パス） | 約14.75〜14.82ms | 約9.07〜9.15ms |
 | 行列ベクトル積+ReLU 2048×2048（並列4スレッド） | 約16.7〜17.8ms（単） | 約4.49〜4.85ms |
+| int8第1層風（u8[1024]×i8[16][1024]、512bit VNNI） | 約338ns/call（256bit maddubs） | 約140ns/call |
 
 2026-12-13測り直し、各5回実行のbest〜中央値。VMノイズあり。
 
@@ -33,16 +34,22 @@
   `~/.cache/dragster/` へキャッシュ）
 - `dragster.py` — コンパイラ（パーサー→LLVM IR生成。複数関数・前方参照・再帰、
   u64・ビット演算・キャリー付き加算 `addcarry`、f32/f64・fast-math前提、
+  整数SIMD・int8積和 `maddubs`/`maddwd`/`vpdpbusd`（VNNIなし環境向け
+  厳密フォールバック付き）・飽和変換 `clamp_*`、
   if/for・2次元静的バッファ対応）
 - `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
 - `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
 - `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション。
-  prefetch距離は `@tune(prefetch=[1024, 128, 256, 512])` 候補）
+  prefetch距離は `@tune(prefetch=[0, 128, 256, 512, 1024])` 候補
+  （0は「なし」）。ベクトル幅×足し込み本数は組で探索）
+- `examples/nn_int8.dsr` — int8積和の第1層風カーネル（合成データ。
+  maddubs/VNNI 256/512bit比較、整数完全一致照合）
 - `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
-  152件照合＋C++/従来版/intrinsics比較ベンチ、`bench_parallel.cpp` が
+  176件照合＋C++/従来版/intrinsics比較ベンチ、`bench_nn_int8.cpp` が
+  int8積和の1600件完全一致照合＋ベンチ、`bench_parallel.cpp` が
   並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
   OpenMPとの比較はプロセスを分けて計測する）
 - `test_dragster.py` — 回帰テスト（`@parallel` の書き込み検出、
