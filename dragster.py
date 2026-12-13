@@ -10,7 +10,9 @@ Dragsterソースを読んで LLVM IR を生成する。
 明示的SIMD vec<f32,16>（vec<f32> は --simd-bits 指定のネイティブ幅）/
 vload・vload16・vstore・vstore_nt・hsum・hmax・fma・prefetch 組み込み /
 複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
-キャスト u64(x), i32(x), f32(x), f64(x)。
+キャスト u64(x), i32(x), f32(x), f64(x) /
+@parallel for のマルチスレッド並列実行（スレッドプール内蔵、
+スレッド数は DRAGSTER_THREADS 環境変数 > @parallel(N) > オンラインCPU数）。
 
 前提は !range / noalias / nonnull / range属性 / llvm.loop メタデータ /
 fast-math フラグとして IRに直接付ける（C++では表現しにくい部分）。
@@ -508,6 +510,11 @@ class Codegen:
         self.scope_names = []
         self.ret_kind = None
         self.fast_math = False
+        # @parallel: アウトライン待ちのワーカジョブとプール使用フラグ
+        self.pending_parallel = []
+        self.parallel_counter = 0
+        self.used_parallel = False
+        self.in_parallel_worker = False
 
     def kind_of(self, ty):
         return kind_of_type(ty, self.simd_bits)
@@ -1241,6 +1248,9 @@ class Codegen:
 
     def gen_for(self, s):
         var, anns, inclusive = s.value
+        if any(a == "parallel" for a, _ in anns):
+            self.gen_parallel_for(s)
+            return
         lo_node, hi_node, body = s.args
         lo = self.coerce(self.gen_expr(lo_node), "i32")[0]
         hi = self.coerce(self.gen_expr(hi_node), "i32")[0]
@@ -1343,6 +1353,487 @@ class Codegen:
             if v not in saved_env and v != var:
                 del self.env[v]
         self.cur = exit_b
+
+    # ----- @parallel for（マルチスレッド並列実行） -----
+    # 前提: イテレーション間に依存がないことをプログラマが宣言する。
+    # チェックはしない。嘘なら未定義動作（データ競合）。
+    # 実装: ループ本体をワーカ関数にアウトラインし、キャプチャ変数と
+    # 担当範囲 [lo, hi) をコンテキスト構造体で渡す。スレッドは
+    # 生成IR内蔵のプール（pthread + mutex/cond）を使い回す。
+    # 静的分割: chunk = ceil(total / T)、メインスレッドが chunk 0 を実行。
+    def _parallel_captures(self, var, body):
+        reads, assigned, declared = set(), set(), set()
+
+        def walk(x):
+            if isinstance(x, Node):
+                if x.op == "var":
+                    reads.add(x.value)
+                elif x.op in ("decl", "static"):
+                    declared.add(x.value)
+                elif x.op == "assign":
+                    assigned.add(x.value)
+                elif x.op == "tuple_assign":
+                    declared.update(x.value)
+                elif x.op == "swap":
+                    assigned.update(x.value)
+                    reads.update(x.value)
+                elif x.op == "compound" and x.args[0].op == "var":
+                    assigned.add(x.args[0].value)
+                    reads.add(x.args[0].value)
+                elif x.op == "for":
+                    declared.add(x.value[0])
+                    if any(a == "parallel" for a, _ in x.value[1]):
+                        raise ValueError("nested @parallel is not supported")
+                elif x.op == "return":
+                    raise ValueError("return inside @parallel loop is not supported")
+                for a in x.args:
+                    walk(a)
+            elif isinstance(x, (list, tuple)):
+                for a in x:
+                    walk(a)
+
+        walk(body)
+        # 外側変数への書き込みはループ運搬依存／競合になるので禁止
+        # （本体で宣言したローカルへの書き込みは可。リダクションは未対応）
+        writes_outer = (assigned - declared) & set(self.env)
+        if writes_outer:
+            raise ValueError(
+                "@parallel loop writes captured variable(s) "
+                + ", ".join(sorted(writes_outer))
+                + " (declare a local inside the loop; reductions unsupported)")
+        locals_ = declared | (assigned - set(self.env)) | {var} \
+            | set(self.statics)
+        unknown = reads - locals_ - set(self.env)
+        if unknown:
+            raise ValueError(
+                "unknown variable(s) in @parallel loop: "
+                + ", ".join(sorted(unknown)))
+        captures = []
+        for name in sorted(reads & set(self.env) - {var}):
+            ssa, kind, scope = self.env[name]
+            if kind == "const":
+                kind = "i32"
+            elif kind == "fconst":
+                ssa, kind = fmt_float(float(ssa), "float"), "float"
+            if kind in ("pair_i64", "void"):
+                raise ValueError(f"cannot capture {name} of kind {kind}")
+            captures.append((name, ssa, kind, scope))
+        return captures
+
+    @staticmethod
+    def _ctx_layout(captures):
+        """コンテキスト構造体の型文字列とサイズ（64バイト境界にパディング）。"""
+        fields = [(kind, llvm_of_kind(kind)) for _n, _s, kind, _sc in captures]
+        fields += [("i32", "i32"), ("i32", "i32")]   # lo, hi（hiは排他的）
+        offset, max_align = 0, 1
+        for kind, _ty in fields:
+            if kind.startswith("ptr"):
+                size = align = 8
+            elif is_vec(kind):
+                elem, n = vec_parts(kind)
+                size = align_of(elem) * n
+                align = align_of(kind)
+            else:
+                size = align = align_of(kind)
+            offset = (offset + align - 1) // align * align + size
+            max_align = max(max_align, align)
+        total = (offset + max_align - 1) // max_align * max_align
+        padded = (total + 63) // 64 * 64
+        tys = [ty for _k, ty in fields]
+        if padded > total:
+            tys.append(f"[{padded - total} x i8]")
+        return "{ " + ", ".join(tys) + " }", padded
+
+    def gen_parallel_for(self, s):
+        if self.in_parallel_worker:
+            raise ValueError("nested @parallel is not supported")
+        var, anns, inclusive = s.value
+        lo_node, hi_node, body = s.args
+        hint = 0
+        for a, arg in anns:
+            if a == "parallel" and arg and arg.isdigit():
+                hint = int(arg)
+        captures = self._parallel_captures(var, body)
+        ctx_ty, ctx_size = self._ctx_layout(captures)
+        self.parallel_counter += 1
+        worker = f"dragster.par.{self.fn_name}.{self.parallel_counter}"
+        self.used_parallel = True
+        self.pending_parallel.append({
+            "name": worker, "var": var, "body": body,
+            "anns": [(a, arg) for a, arg in anns if a != "parallel"],
+            "captures": [(n, kind, scope) for n, _ssa, kind, scope in captures],
+            "ctx_ty": ctx_ty, "statics": dict(self.statics),
+            "static_symbols": dict(self.static_symbols),
+            "scope_names": list(self.scope_names),
+            "fast_math": self.fast_math, "fn_name": self.fn_name,
+        })
+        self.declare("declare ptr @llvm.stacksave.p0()")
+        self.declare("declare void @llvm.stackrestore.p0(ptr)")
+
+        lo = self.coerce(self.gen_expr(lo_node), "i32")[0]
+        hi = self.coerce(self.gen_expr(hi_node), "i32")[0]
+        pre = self.cur
+        end = hi
+        if inclusive:
+            end = self.fresh("par.end")
+            pre.emit(f"  {end} = add i32 {hi}, 1")
+        total = self.fresh("par.total")
+        pre.emit(f"  {total} = sub i32 {end}, {lo}")
+        nonempty = self.fresh("par.nonempty")
+        pre.emit(f"  {nonempty} = icmp sgt i32 {total}, 0")
+        setup_b = self.new_block("par.setup")
+        fill_header = self.new_block("par.fill.header")
+        fill_body = self.new_block("par.fill.body")
+        run_b = self.new_block("par.run")
+        single_b = self.new_block("par.single")
+        dispatch_b = self.new_block("par.dispatch")
+        join_b = self.new_block("par.join")
+        exit_b = self.new_block("par.exit")
+        pre.term = (f"  br i1 {nonempty}, label %{setup_b.name}, "
+                    f"label %{exit_b.name}")
+
+        self.cur = setup_b
+        nthreads = self.fresh("par.threads")
+        setup_b.emit(f"  {nthreads} = call i32 @dragster.pool.ensure(i32 {hint})")
+        tmp = self.fresh("par.chunk.tmp")
+        setup_b.emit(f"  {tmp} = add i32 {total}, {nthreads}")
+        tmp2 = self.fresh("par.chunk.tmp")
+        setup_b.emit(f"  {tmp2} = sub i32 {tmp}, 1")
+        chunk = self.fresh("par.chunk")
+        setup_b.emit(f"  {chunk} = udiv i32 {tmp2}, {nthreads}")
+        sp = self.fresh("par.sp")
+        setup_b.emit(f"  {sp} = call ptr @llvm.stacksave.p0()")
+        ctxs = self.fresh("par.ctxs")
+        setup_b.emit(f"  {ctxs} = alloca {ctx_ty}, i32 {nthreads}, align 64")
+        setup_b.term = f"  br label %{fill_header.name}"
+
+        self.cur = fill_header
+        t = self.fresh("par.t")
+        fill_header.emit(
+            f"  {t} = phi i32 [ 0, %{setup_b.name} ], [ %PAR_TNEXT, %{fill_body.name} ]")
+        fill_cond = self.fresh("par.fill.cond")
+        fill_header.emit(f"  {fill_cond} = icmp slt i32 {t}, {nthreads}")
+        fill_header.term = (f"  br i1 {fill_cond}, label %{fill_body.name}, "
+                            f"label %{run_b.name}")
+
+        self.cur = fill_body
+        ctx = self.fresh("par.ctx")
+        fill_body.emit(f"  {ctx} = getelementptr inbounds {ctx_ty}, "
+                       f"ptr {ctxs}, i32 {t}")
+        for i, (_name, ssa, kind, _scope) in enumerate(captures):
+            field = self.fresh("par.field")
+            fill_body.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
+                           f"ptr {ctx}, i32 0, i32 {i}")
+            align = 8 if kind.startswith("ptr") else align_of(kind)
+            fill_body.emit(f"  store {llvm_of_kind(kind)} {ssa}, ptr {field}, "
+                           f"align {align}")
+        start_raw = self.fresh("par.start.raw")
+        off = self.fresh("par.off")
+        fill_body.emit(f"  {off} = mul i32 {t}, {chunk}")
+        fill_body.emit(f"  {start_raw} = add i32 {lo}, {off}")
+        start = self.fresh("par.start")
+        fill_body.emit(f"  {start} = call i32 @llvm.smin.i32"
+                       f"(i32 {start_raw}, i32 {end})")
+        stop_raw = self.fresh("par.stop.raw")
+        fill_body.emit(f"  {stop_raw} = add i32 {start}, {chunk}")
+        stop = self.fresh("par.stop")
+        fill_body.emit(f"  {stop} = call i32 @llvm.smin.i32"
+                       f"(i32 {stop_raw}, i32 {end})")
+        for j, val in enumerate((start, stop)):
+            field = self.fresh("par.field")
+            fill_body.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
+                           f"ptr {ctx}, i32 0, i32 {len(captures) + j}")
+            fill_body.emit(f"  store i32 {val}, ptr {field}, align 4")
+        t_next = self.fresh("par.t.next")
+        fill_body.emit(f"  {t_next} = add i32 {t}, 1")
+        fill_body.term = f"  br label %{fill_header.name}"
+        fill_header.lines = [ln.replace("%PAR_TNEXT", t_next)
+                             for ln in fill_header.lines]
+
+        self.cur = run_b
+        ctx0 = self.fresh("par.ctx0")
+        run_b.emit(f"  {ctx0} = getelementptr inbounds {ctx_ty}, "
+                   f"ptr {ctxs}, i32 0")
+        is_single = self.fresh("par.is.single")
+        run_b.emit(f"  {is_single} = icmp eq i32 {nthreads}, 1")
+        run_b.term = (f"  br i1 {is_single}, label %{single_b.name}, "
+                      f"label %{dispatch_b.name}")
+
+        self.cur = single_b
+        single_b.emit(f"  call void @{worker}(ptr {ctx0})")
+        single_b.term = f"  br label %{join_b.name}"
+
+        self.cur = dispatch_b
+        dispatch_b.emit(
+            f"  call void @dragster.pool.begin(ptr @{worker}, ptr {ctxs}, "
+            f"i64 {ctx_size}, i32 {nthreads})")
+        dispatch_b.emit(f"  call void @{worker}(ptr {ctx0})")
+        dispatch_b.emit("  call void @dragster.pool.end()")
+        dispatch_b.term = f"  br label %{join_b.name}"
+
+        self.cur = join_b
+        join_b.emit(f"  call void @llvm.stackrestore.p0(ptr {sp})")
+        join_b.term = f"  br label %{exit_b.name}"
+        self.cur = exit_b
+
+    def gen_parallel_worker(self, job):
+        saved = (self.fn_name, self.blocks, self.cur, self.counter, self.env,
+                 self.statics, self.static_symbols, self.scope_names,
+                 self.ret_kind, self.fast_math, self.in_parallel_worker)
+        self.fn_name = job["fn_name"]
+        self.blocks = []
+        self.counter = 0
+        self.env = {}
+        self.statics = job["statics"]
+        self.static_symbols = job["static_symbols"]
+        self.scope_names = job["scope_names"]
+        self.ret_kind = "void"
+        self.fast_math = job["fast_math"]
+        self.in_parallel_worker = True
+        try:
+            entry = self.new_block("entry")
+            self.cur = entry
+            ctx_ty = job["ctx_ty"]
+            for i, (name, kind, scope) in enumerate(job["captures"]):
+                field = self.fresh("par.field")
+                entry.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
+                           f"ptr %ctx, i32 0, i32 {i}")
+                align = 8 if kind.startswith("ptr") else align_of(kind)
+                val = self.fresh(name)
+                entry.emit(f"  {val} = load {llvm_of_kind(kind)}, ptr {field}, "
+                           f"align {align}")
+                self.env[name] = (val, kind, scope)
+            for j, key in enumerate(("__par.lo", "__par.hi")):
+                field = self.fresh("par.field")
+                entry.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
+                           f"ptr %ctx, i32 0, i32 {len(job['captures']) + j}")
+                val = self.fresh("par.range")
+                entry.emit(f"  {val} = load i32, ptr {field}, align 4")
+                self.env[key] = (val, "i32", None)
+            loop = Node("for",
+                        [Node("var", [], "__par.lo"),
+                         Node("var", [], "__par.hi"), job["body"]],
+                        (job["var"], job["anns"], False))
+            self.gen_for(loop)
+            if self.cur.term is None:
+                self.cur.term = "  ret void"
+            out = [f"define internal void @{job['name']}(ptr noundef %ctx) "
+                   f"local_unnamed_addr nounwind {{"]
+            for b in self.blocks:
+                out.append(f"{b.name}:")
+                out.extend(b.lines)
+                if b.term:
+                    out.append(b.term)
+            out.append("}")
+            return out
+        finally:
+            (self.fn_name, self.blocks, self.cur, self.counter, self.env,
+             self.statics, self.static_symbols, self.scope_names,
+             self.ret_kind, self.fast_math,
+             self.in_parallel_worker) = saved
+
+    @staticmethod
+    def pool_runtime():
+        # スレッドプール（pthread）。mutex/condはglibc x86_64の
+        # PTHREAD_MUTEX_INITIALIZER / PTHREAD_COND_INITIALIZER（全ゼロ）。
+        return r'''
+@dragster.pool.mutex = internal global [40 x i8] zeroinitializer, align 8
+@dragster.pool.cond.work = internal global [48 x i8] zeroinitializer, align 8
+@dragster.pool.cond.done = internal global [48 x i8] zeroinitializer, align 8
+@dragster.pool.job.fn = internal global ptr null
+@dragster.pool.job.ctx = internal global ptr null
+@dragster.pool.job.ctx.size = internal global i64 0
+@dragster.pool.job.active = internal global i32 0
+@dragster.pool.generation = internal global i64 0
+@dragster.pool.remaining = internal global i32 0
+@dragster.pool.busy = internal global i32 0
+@dragster.pool.threads = internal global i32 0
+@dragster.pool.env.name = private unnamed_addr constant [17 x i8] c"DRAGSTER_THREADS\00"
+
+declare i32 @pthread_mutex_lock(ptr)
+declare i32 @pthread_mutex_unlock(ptr)
+declare i32 @pthread_cond_wait(ptr, ptr)
+declare i32 @pthread_cond_broadcast(ptr)
+declare i32 @pthread_cond_signal(ptr)
+declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @pthread_detach(i64)
+declare ptr @getenv(ptr)
+declare i32 @atoi(ptr)
+declare i64 @sysconf(i64)
+declare void @abort() noreturn
+declare void @llvm.x86.sse2.pause()
+
+; スレッド数を決めてプールを必要分まで拡張し、使う総スレッド数
+; （メイン含む）を返す。優先順位: DRAGSTER_THREADS > hint(@parallel(N))
+; > オンラインCPU数。1..64にクランプ。
+define internal i32 @dragster.pool.ensure(i32 %hint) {
+entry:
+  %th = alloca i64, align 8
+  %lock.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  %env = call ptr @getenv(ptr @dragster.pool.env.name)
+  %has.env = icmp ne ptr %env, null
+  br i1 %has.env, label %from.env, label %from.hint
+from.env:
+  %env.n = call i32 @atoi(ptr %env)
+  br label %clamp
+from.hint:
+  %hint.pos = icmp sgt i32 %hint, 0
+  br i1 %hint.pos, label %use.hint, label %from.sysconf
+use.hint:
+  br label %clamp
+from.sysconf:
+  %sys = call i64 @sysconf(i64 84)
+  %sys.n = trunc i64 %sys to i32
+  br label %clamp
+clamp:
+  %desired.raw = phi i32 [ %env.n, %from.env ], [ %hint, %use.hint ], [ %sys.n, %from.sysconf ]
+  %d1 = call i32 @llvm.smax.i32(i32 %desired.raw, i32 1)
+  %desired = call i32 @llvm.smin.i32(i32 %d1, i32 64)
+  %cur = load i32, ptr @dragster.pool.threads, align 4
+  %need = icmp sgt i32 %desired, %cur
+  br i1 %need, label %expand, label %done
+expand:
+  %start0 = call i32 @llvm.smax.i32(i32 %cur, i32 1)
+  br label %create.header
+create.header:
+  %tid = phi i32 [ %start0, %expand ], [ %tid.next, %create.body ]
+  %more = icmp slt i32 %tid, %desired
+  br i1 %more, label %create.body, label %create.done
+create.body:
+  %tid64 = zext i32 %tid to i64
+  %arg = inttoptr i64 %tid64 to ptr
+  %create.r = call i32 @pthread_create(ptr %th, ptr null, ptr @dragster.pool.worker, ptr %arg)
+  %th.val = load i64, ptr %th, align 8
+  %detach.r = call i32 @pthread_detach(i64 %th.val)
+  %tid.next = add i32 %tid, 1
+  br label %create.header
+create.done:
+  store i32 %desired, ptr @dragster.pool.threads, align 4
+  br label %done
+done:
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret i32 %desired
+}
+
+; プールワーカ: 世代番号の変化でジョブを拾う。担当chunkは tid 番。
+; tid >= active のワーカはそのジョブを飛ばす。
+define internal ptr @dragster.pool.worker(ptr %arg) {
+entry:
+  %tid64 = ptrtoint ptr %arg to i64
+  %tid = trunc i64 %tid64 to i32
+  %lock.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  br label %check
+check:
+  %seen = phi i64 [ 0, %entry ], [ %seen, %wait ], [ %gen, %skip ], [ %gen, %spin.lock ]
+  %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
+  %changed = icmp ne i64 %gen, %seen
+  br i1 %changed, label %maybe.work, label %wait
+wait:
+  %wait.r = call i32 @pthread_cond_wait(ptr @dragster.pool.cond.work, ptr @dragster.pool.mutex)
+  br label %check
+maybe.work:
+  %active = load i32, ptr @dragster.pool.job.active, align 4
+  %mine = icmp slt i32 %tid, %active
+  br i1 %mine, label %grab, label %skip
+skip:
+  br label %check
+grab:
+  %fn = load ptr, ptr @dragster.pool.job.fn, align 8
+  %base = load ptr, ptr @dragster.pool.job.ctx, align 8
+  %size = load i64, ptr @dragster.pool.job.ctx.size, align 8
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  %off = mul i64 %tid64, %size
+  %ctx = getelementptr i8, ptr %base, i64 %off
+  call void %fn(ptr %ctx)
+  %lock2.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  %rem = load atomic i32, ptr @dragster.pool.remaining acquire, align 4
+  %rem2 = sub i32 %rem, 1
+  store atomic i32 %rem2, ptr @dragster.pool.remaining release, align 4
+  %last = icmp eq i32 %rem2, 0
+  br i1 %last, label %signal, label %after
+signal:
+  %signal.r = call i32 @pthread_cond_signal(ptr @dragster.pool.cond.done)
+  br label %after
+after:
+  %unlock2.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  br label %spin
+; 次ジョブがすぐ来る前提で短時間スピンしてから cond 待機に落ちる
+; （連続呼び出し時の起床レイテンシ対策。pause付き）
+spin:
+  %spin.count = phi i32 [ 0, %after ], [ %spin.next, %spin.next.block ]
+  %spin.gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
+  %spin.changed = icmp ne i64 %spin.gen, %gen
+  %spin.timeout = icmp sge i32 %spin.count, 1000
+  %spin.exit = or i1 %spin.changed, %spin.timeout
+  br i1 %spin.exit, label %spin.lock, label %spin.next.block
+spin.next.block:
+  call void @llvm.x86.sse2.pause()
+  %spin.next = add i32 %spin.count, 1
+  br label %spin
+spin.lock:
+  %lock3.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  br label %check
+}
+
+; ジョブ公開。並列ループの再入（ネスト・複数スレッドからの同時呼び出し）は
+; 未対応で abort する。
+define internal void @dragster.pool.begin(ptr %fn, ptr %ctx, i64 %size, i32 %active) {
+entry:
+  %lock.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  %busy = load i32, ptr @dragster.pool.busy, align 4
+  %is.busy = icmp ne i32 %busy, 0
+  br i1 %is.busy, label %trap, label %publish
+trap:
+  call void @abort()
+  unreachable
+publish:
+  store i32 1, ptr @dragster.pool.busy, align 4
+  store ptr %fn, ptr @dragster.pool.job.fn, align 8
+  store ptr %ctx, ptr @dragster.pool.job.ctx, align 8
+  store i64 %size, ptr @dragster.pool.job.ctx.size, align 8
+  store i32 %active, ptr @dragster.pool.job.active, align 4
+  %rem = sub i32 %active, 1
+  store atomic i32 %rem, ptr @dragster.pool.remaining release, align 4
+  %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
+  %gen.next = add i64 %gen, 1
+  store atomic i64 %gen.next, ptr @dragster.pool.generation release, align 8
+  %bcast.r = call i32 @pthread_cond_broadcast(ptr @dragster.pool.cond.work)
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret void
+}
+
+define internal void @dragster.pool.end() {
+entry:
+  br label %spin
+; ワーカ完了が近い前提で短時間スピンしてから cond 待機に落ちる
+spin:
+  %spin.count = phi i32 [ 0, %entry ], [ %spin.next, %spin.next.block ]
+  %spin.rem = load atomic i32, ptr @dragster.pool.remaining acquire, align 4
+  %spin.done = icmp eq i32 %spin.rem, 0
+  %spin.timeout = icmp sge i32 %spin.count, 1000
+  %spin.exit = or i1 %spin.done, %spin.timeout
+  br i1 %spin.exit, label %lock, label %spin.next.block
+spin.next.block:
+  call void @llvm.x86.sse2.pause()
+  %spin.next = add i32 %spin.count, 1
+  br label %spin
+lock:
+  %lock.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
+  br label %check
+check:
+  %rem = load atomic i32, ptr @dragster.pool.remaining acquire, align 4
+  %done = icmp eq i32 %rem, 0
+  br i1 %done, label %finish, label %wait
+wait:
+  %wait.r = call i32 @pthread_cond_wait(ptr @dragster.pool.cond.done, ptr @dragster.pool.mutex)
+  br label %check
+finish:
+  store i32 0, ptr @dragster.pool.busy, align 4
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret void
+}
+'''.strip("\n")
+
 
     # ----- alias scope候補の事前収集 -----
     def collect_scopes(self, params, body):
@@ -1502,6 +1993,9 @@ class Codegen:
 
     def generate(self):
         fn_texts = [self.gen_function(fn) for fn in self.fns]
+        # @parallel のワーカ関数を生成（ジョブは関数生成中に登録される）
+        while self.pending_parallel:
+            fn_texts.append(self.gen_parallel_worker(self.pending_parallel.pop(0)))
         out = []
         out.append('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-'
                    'i64:64-i128:128-f80:128-n8:16:32:64-S128"')
@@ -1521,6 +2015,9 @@ class Codegen:
         for line in sorted(self.declares):
             if line not in out:
                 out.append(line)
+        if self.used_parallel:
+            out.append("")
+            out.extend(self.pool_runtime().splitlines())
         for lines in fn_texts:
             out.append("")
             out.extend(lines)

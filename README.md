@@ -39,6 +39,20 @@
 明示的SIMD型 `vec<f32,16>`（ネイティブ幅 `vec<f32>` は `--simd-bits` で指定）、
 `vload`/`vstore`/`fma`/`hsum` 等の組み込みで書く。
 
+## ベンチマーク（並列ループ、`examples/parallel.dsr`、4スレッド）
+
+| 処理 | 単スレッド | Dragster並列 |
+|---|---|---|
+| 行列ベクトル積+ReLU（2048×2048×50回） | 約17〜19ms | 約5.3〜10ms |
+| 行列ベクトル積+ReLU（512×512×500回） | 約8ms | 約6.5〜7.9ms |
+| saxpy+ReLU（1048576要素×400回） | 約61〜68ms（SIMD） | 約22〜31ms |
+| saxpy+ReLU（65536要素×2000回） | 約9.1ms（SIMD） | 約25〜33ms（起床コストで負け） |
+
+`@parallel for` で依存なしを宣言するだけ。スレッド数は環境変数
+`DRAGSTER_THREADS` > `@parallel(N)` > オンラインCPU数。
+スレッドプールは生成IRに内蔵で、追加リンクフラグは不要。
+小さい仕事では起床コストが支配的なので、並列化は大きめのループに。
+
 ## 構成
 
 - `SPEC.md` — 仕様案
@@ -48,9 +62,11 @@
 - `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
 - `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
 - `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション）
+- `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
-  152件照合＋C++/従来版/intrinsics比較ベンチ）
+  152件照合＋C++/従来版/intrinsics比較ベンチ、`bench_parallel.cpp` が
+  並列版の61件照合＋単スレッド/C++自前プール比較ベンチ）
 
 目指せ、アセンブリ超え。

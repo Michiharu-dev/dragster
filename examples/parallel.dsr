@@ -1,0 +1,105 @@
+// Dragster: @parallel for（マルチスレッド並列実行）の例
+// 前提: イテレーション間に依存がない。チェックはしない。嘘なら未定義動作。
+// スレッド数: 環境変数 DRAGSTER_THREADS > @parallel(N) > オンラインCPU数。
+// 静的分割で、メインスレッドも chunk 0 を実行する。
+// 照合・ベンチは bench_parallel.cpp（許容誤差付き）。
+
+@inline
+fn relu_p(x: f32<fast>) -> f32<fast> {
+    return x > 0.0 ? x : 0.0
+}
+
+// 行列ベクトル積 + bias + ReLU 並列版: 行ごとに独立
+@hot
+fn matvec_relu_par(w: ptr<f32, noalias, nonnull, align=64>,
+                   x: ptr<f32, noalias, nonnull, align=64>,
+                   bias: ptr<f32, noalias, nonnull, align=64>,
+                   y: ptr<f32, noalias, nonnull, align=64, mut>,
+                   rows: int<0..8192>, cols: int<0..8192>) -> void {
+    @parallel
+    for r in 0..rows {
+        sum: f32<fast> = bias[r]
+        wr = w + r * cols
+        @simd
+        for c in 0..cols {
+            sum += wr[c] * x[c]
+        }
+        y[r] = relu_p(sum)
+    }
+}
+
+// 行列ベクトル積 + bias + ReLU 並列+SIMD版。前提: cols は16の倍数
+@hot
+fn matvec_relu_par_simd(w: ptr<f32, noalias, nonnull, align=64>,
+                        x: ptr<f32, noalias, nonnull, align=64>,
+                        bias: ptr<f32, noalias, nonnull, align=64>,
+                        y: ptr<f32, noalias, nonnull, align=64, mut>,
+                        rows: int<0..8192>, cols: int<0..8192>) -> void {
+    n64 = cols / 64
+    n16 = cols / 16
+    @parallel
+    for r in 0..rows {
+        wr = w + r * cols
+        acc0: vec<f32,16> = 0.0
+        acc1: vec<f32,16> = 0.0
+        acc2: vec<f32,16> = 0.0
+        acc3: vec<f32,16> = 0.0
+        for k in 0..n64 {
+            i = k * 64
+            acc0 = fma(vload16(wr, i), vload16(x, i), acc0)
+            acc1 = fma(vload16(wr, i + 16), vload16(x, i + 16), acc1)
+            acc2 = fma(vload16(wr, i + 32), vload16(x, i + 32), acc2)
+            acc3 = fma(vload16(wr, i + 48), vload16(x, i + 48), acc3)
+        }
+        acc: vec<f32,16> = (acc0 + acc1) + (acc2 + acc3)
+        for k in n64 * 4..n16 {
+            acc = fma(vload16(wr, k * 16), vload16(x, k * 16), acc)
+        }
+        sum: f32<fast> = hsum(acc) + bias[r]
+        for i in n16 * 16..cols {
+            sum += wr[i] * x[i]
+        }
+        y[r] = relu_p(sum)
+    }
+}
+
+// saxpy + ReLU 並列版（融合1パス、要素ごとに独立）
+@hot
+fn saxpy_relu_par(alpha: f32<fast>,
+                  x: ptr<f32, noalias, nonnull, align=64>,
+                  y: ptr<f32, noalias, nonnull, align=64, mut>,
+                  n: int<0..16777216>) -> void {
+    @parallel
+    @simd
+    for i in 0..n {
+        y[i] = relu_p(alpha * x[i] + y[i])
+    }
+}
+
+// saxpy + ReLU 並列+SIMD版（16要素ブロック単位で並列分割）
+@hot
+fn saxpy_relu_par_simd(alpha: f32<fast>,
+                       x: ptr<f32, noalias, nonnull, align=64>,
+                       y: ptr<f32, noalias, nonnull, align=64, mut>,
+                       n: int<0..16777216>) -> void {
+    av: vec<f32,16> = alpha
+    @parallel
+    for k in 0..n / 16 {
+        i = k * 16
+        vstore(y, i, max(fma(av, vload16(x, i), vload16(y, i)), 0.0))
+    }
+    for i in (n / 16) * 16..n {
+        y[i] = relu_p(alpha * x[i] + y[i])
+    }
+}
+
+// スレッド数固定指定の例（DRAGSTER_THREADS があればそちらが優先）
+@hot
+fn relu_inplace_par2(y: ptr<f32, noalias, nonnull, align=64, mut>,
+                     n: int<0..16777216>) -> void {
+    @parallel(2)
+    @simd
+    for i in 0..n {
+        y[i] = relu_p(y[i])
+    }
+}
