@@ -1,9 +1,24 @@
 // Dragster版 @parallel の照合 + ベンチ
 // 比較: Dragster単スレッド版（nn.dsr / nn_simd.dsr）、C++単スレッド版、
-// C++自前スレッドプール版（プールありの公平な比較用）。
+// C++自前スレッドプール版、本物のOpenMP版（-fopenmp）。
 // Dragster側は pthread をIR内蔵プールで呼ぶだけなので、追加リンク
 // フラグは不要（glibcでは -pthread なしでもリンクできる）。
-// スレッド数は環境変数 DRAGSTER_THREADS で変えて実行する。
+// スレッド数は環境変数 DRAGSTER_THREADS / OMP_NUM_THREADS で変える。
+//
+// 計測はプロセスを分けること（両プールのスピン待ちがCPUを取り合って
+// 数字が壊れるため）:
+//   ./bench_parallel dragster   # 照合 + Dragster/C++単/C++自前プール
+//   ./bench_parallel openmp     # OpenMPのみ（Dragsterプールは起動しない）
+//   ./bench_parallel verify     # 照合のみ
+// 引数なしは全部入り（同一プロセス。数字は参考値）。
+// OpenMP版のビルド例（libompがある環境）:
+//   clang++ -O3 -march=native -ffast-math -fopenmp bench_parallel.cpp \
+//       parallel.ll nn.ll nn_simd.ll -o bench_parallel
+// libompがない環境では、.ll を clang++ で .o にしてから
+// g++ -fopenmp（libgomp）でリンクする:
+//   clang++ -O3 -march=native -c parallel.ll -o parallel.o （nn等も同様）
+//   g++ -O3 -march=native -ffast-math -fopenmp bench_parallel.cpp \
+//       parallel.o nn.o nn_simd.o -o bench_parallel
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -15,6 +30,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
+#include <cstring>
 
 extern "C" {
 // examples/parallel.dsr
@@ -131,7 +147,7 @@ static void matvec_relu_cpp(const float* __restrict__ w, const float* __restrict
     }
 }
 __attribute__((hot))
-static void matvec_relu_omp(const float* __restrict__ w, const float* __restrict__ x,
+static void matvec_relu_cpp_pool(const float* __restrict__ w, const float* __restrict__ x,
                             const float* __restrict__ bias, float* __restrict__ y,
                             int rows, int cols) {
 parallel_for_cpp(rows, [&](int r) {
@@ -150,12 +166,35 @@ static void saxpy_relu_cpp(float alpha, const float* __restrict__ x,
     }
 }
 __attribute__((hot))
-static void saxpy_relu_omp(float alpha, const float* __restrict__ x,
+static void saxpy_relu_cpp_pool(float alpha, const float* __restrict__ x,
                            float* __restrict__ y, int n) {
 parallel_for_cpp(n, [&](int i) {
         float v = alpha * x[i] + y[i];
         y[i] = v > 0.0f ? v : 0.0f;
     });
+}
+
+// ---- 本物のOpenMP版（比較用。計測は別プロセスで） ----
+__attribute__((hot))
+static void matvec_relu_openmp(const float* __restrict__ w, const float* __restrict__ x,
+                               const float* __restrict__ bias, float* __restrict__ y,
+                               int rows, int cols) {
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; r++) {
+        float sum = bias[r];
+        const float* __restrict__ wr = w + (size_t)r * cols;
+        for (int c = 0; c < cols; c++) sum += wr[c] * x[c];
+        y[r] = sum > 0.0f ? sum : 0.0f;
+    }
+}
+__attribute__((hot))
+static void saxpy_relu_openmp(float alpha, const float* __restrict__ x,
+                              float* __restrict__ y, int n) {
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < n; i++) {
+        float v = alpha * x[i] + y[i];
+        y[i] = v > 0.0f ? v : 0.0f;
+    }
 }
 
 static bool close(double got, double ref, double tol) {
@@ -174,9 +213,29 @@ static double bench_best(F&& f, int rounds = 5) {
     return best;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "all";
+    const bool do_verify = std::strcmp(mode, "openmp") != 0;
+    const bool do_dragster = std::strcmp(mode, "dragster") == 0
+        || std::strcmp(mode, "all") == 0;
+    const bool do_openmp = std::strcmp(mode, "openmp") == 0
+        || std::strcmp(mode, "all") == 0;
+    if (!do_verify && !do_dragster && !do_openmp
+            && std::strcmp(mode, "verify") != 0) {
+        printf("usage: %s [dragster|openmp|verify|all]\n", argv[0]);
+        return 2;
+    }
+#ifndef _OPENMP
+    if (do_openmp && std::strcmp(mode, "all") != 0) {
+        printf("built without -fopenmp; OpenMP bench unavailable\n");
+        return 2;
+    }
+#endif
     const char* env = getenv("DRAGSTER_THREADS");
-    printf("DRAGSTER_THREADS=%s\n", env ? env : "(unset: online CPUs)");
+    const char* omp_env = getenv("OMP_NUM_THREADS");
+    printf("mode=%s DRAGSTER_THREADS=%s OMP_NUM_THREADS=%s\n", mode,
+           env ? env : "(unset: affinity CPUs)",
+           omp_env ? omp_env : "(unset)");
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
     int checked = 0, failed = 0;
@@ -185,6 +244,7 @@ int main() {
         if (!ok) { failed++; printf("FAIL: %s\n", what); }
     };
 
+    if (do_verify) {
     // ---- 照合: matvec（行数がスレッド数で割り切れないケース含む） ----
     for (auto [rows, cols] : std::vector<std::pair<int,int>>{
              {0,16},{1,16},{2,16},{3,16},{5,16},{17,16},{100,64},
@@ -257,6 +317,8 @@ int main() {
     }
     printf("verify: %d checks, %d failed\n", checked, failed);
     if (failed) return 1;
+    if (std::strcmp(mode, "verify") == 0) return 0;
+    }
 
     volatile float sink = 0;
     // ---- ベンチ: matvec 512x512（小さい: 起床コストが見える） ----
@@ -272,16 +334,24 @@ int main() {
                 sink += y[rows / 2];
             });
         };
-        printf("matvec+ReLU %dx%d x%d: C++ %.2fms / Dragster単 %.2fms / "
-               "Dragster単SIMD %.2fms / C++並列 %.2fms / Dragster並列 %.2fms / "
-               "Dragster並列+SIMD %.2fms\n",
-               rows, cols, reps,
-               run([&]{ matvec_relu_cpp(w.p, x.p, bias.p, y.p, rows, cols); }),
-               run([&]{ matvec_relu(w.p, x.p, bias.p, y.p, rows, cols); }),
-               run([&]{ matvec_relu_simd(w.p, x.p, bias.p, y.p, rows, cols); }),
-               run([&]{ matvec_relu_omp(w.p, x.p, bias.p, y.p, rows, cols); }),
-               run([&]{ matvec_relu_par(w.p, x.p, bias.p, y.p, rows, cols); }),
-               run([&]{ matvec_relu_par_simd(w.p, x.p, bias.p, y.p, rows, cols); }));
+        if (do_dragster) {
+            printf("matvec+ReLU %dx%d x%d: C++ %.2fms / Dragster単 %.2fms / "
+                   "Dragster単SIMD %.2fms / C++自前プール %.2fms / "
+                   "Dragster並列 %.2fms / Dragster並列+SIMD %.2fms\n",
+                   rows, cols, reps,
+                   run([&]{ matvec_relu_cpp(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu_simd(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu_cpp_pool(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu_par(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu_par_simd(w.p, x.p, bias.p, y.p, rows, cols); }));
+        }
+        if (do_openmp) {
+            printf("matvec+ReLU %dx%d x%d: C++ %.2fms / OpenMP %.2fms\n",
+                   rows, cols, reps,
+                   run([&]{ matvec_relu_cpp(w.p, x.p, bias.p, y.p, rows, cols); }),
+                   run([&]{ matvec_relu_openmp(w.p, x.p, bias.p, y.p, rows, cols); }));
+        }
     }
     // ---- ベンチ: saxpy ----
     for (auto [n, reps] : std::vector<std::pair<int,int>>{
@@ -294,14 +364,23 @@ int main() {
                 sink += y[n / 2];
             });
         };
-        printf("saxpy+ReLU n=%d x%d: C++ %.2fms / Dragster単SIMD %.2fms / "
-               "C++並列 %.2fms / Dragster並列 %.2fms / Dragster並列+SIMD %.2fms\n",
-               n, reps,
-               run([&]{ saxpy_relu_cpp(0.5f, x.p, y.p, n); }),
-               run([&]{ saxpy_relu_simd(0.5f, x.p, y.p, n); }),
-               run([&]{ saxpy_relu_omp(0.5f, x.p, y.p, n); }),
-               run([&]{ saxpy_relu_par(0.5f, x.p, y.p, n); }),
-               run([&]{ saxpy_relu_par_simd(0.5f, x.p, y.p, n); }));
+        if (do_dragster) {
+            printf("saxpy+ReLU n=%d x%d: C++ %.2fms / Dragster単SIMD %.2fms / "
+                   "C++自前プール %.2fms / Dragster並列 %.2fms / "
+                   "Dragster並列+SIMD %.2fms\n",
+                   n, reps,
+                   run([&]{ saxpy_relu_cpp(0.5f, x.p, y.p, n); }),
+                   run([&]{ saxpy_relu_simd(0.5f, x.p, y.p, n); }),
+                   run([&]{ saxpy_relu_cpp_pool(0.5f, x.p, y.p, n); }),
+                   run([&]{ saxpy_relu_par(0.5f, x.p, y.p, n); }),
+                   run([&]{ saxpy_relu_par_simd(0.5f, x.p, y.p, n); }));
+        }
+        if (do_openmp) {
+            printf("saxpy+ReLU n=%d x%d: C++ %.2fms / OpenMP %.2fms\n",
+                   n, reps,
+                   run([&]{ saxpy_relu_cpp(0.5f, x.p, y.p, n); }),
+                   run([&]{ saxpy_relu_openmp(0.5f, x.p, y.p, n); }));
+        }
     }
     printf("sink=%f\n", (float)sink);
     return 0;

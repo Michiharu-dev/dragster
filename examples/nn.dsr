@@ -37,6 +37,9 @@ fn dot64(a: ptr<f64, noalias, nonnull, align=64>,
 }
 
 // 行列ベクトル積 + bias + ReLU: y[r] = relu(W[r] . x + bias[r])
+// cols は任意（行頭 w + r*cols は align=64 とは限らないので、
+// align前提のある dot は呼ばずにループを直接書く。
+// --check 前提検査モードでこの前提違反が見つかった）
 @hot
 fn matvec_relu(w: ptr<f32, noalias, nonnull, align=64>,
                x: ptr<f32, noalias, nonnull, align=64>,
@@ -44,7 +47,13 @@ fn matvec_relu(w: ptr<f32, noalias, nonnull, align=64>,
                y: ptr<f32, noalias, nonnull, align=64, mut>,
                rows: int<0..4096>, cols: int<0..4096>) -> void {
     for r in 0..rows {
-        y[r] = relu(dot(w + r * cols, x, cols) + bias[r])
+        sum: f32<fast> = bias[r]
+        wr = w + r * cols
+        @simd
+        for c in 0..cols {
+            sum += wr[c] * x[c]
+        }
+        y[r] = relu(sum)
     }
 }
 

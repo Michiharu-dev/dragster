@@ -34,6 +34,11 @@
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
   152件照合＋C++/従来版/intrinsics比較ベンチ、`bench_parallel.cpp` が
-  並列版の61件照合＋単スレッド/C++自前プール比較ベンチ）
+  並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
+  OpenMPとの比較はプロセスを分けて計測する）
+- `test_dragster.py` — 回帰テスト（`@parallel` の書き込み検出、
+  `static` の thread_local 化、前提検査モード、fork後の並列実行）
+- 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で
+  前提を実行時チェックに変えたデバッグ版IRを生成できる（詳細は SPEC.md）
 
 目指せ、アセンブリ超え。
