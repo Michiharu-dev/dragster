@@ -1,0 +1,175 @@
+// Dragster: 明示的SIMD版（nn.dsr の dot/matvec/saxpy を vec で書き直し）
+// 前提: ポインタは64バイト整列、重ならない、入力は有限（NaN/Infなし）。
+// vload/vstore はベクトル幅整列を前提とする（境界・整列チェックなし）。
+// matvec_relu_simd は cols が16の倍数であることを前提とする（行頭整列のため）。
+// 照合・ベンチは bench_simd.cpp（許容誤差付き）。
+
+@inline
+fn relu_s(x: f32<fast>) -> f32<fast> {
+    return x > 0.0 ? x : 0.0
+}
+
+// dot積 SIMD 1アキュムレータ
+@hot
+fn dot_simd1(a: ptr<f32, noalias, nonnull, align=64>,
+             b: ptr<f32, noalias, nonnull, align=64>,
+             n: int<0..65536>) -> f32<fast> {
+    acc: vec<f32,16> = 0.0
+    for k in 0..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    sum: f32<fast> = hsum(acc)
+    for i in (n / 16) * 16..n {
+        sum += a[i] * b[i]
+    }
+    return sum
+}
+
+// dot積 SIMD 4アキュムレータ（FMAレイテンシ隠蔽）
+@hot
+fn dot_simd(a: ptr<f32, noalias, nonnull, align=64>,
+            b: ptr<f32, noalias, nonnull, align=64>,
+            n: int<0..65536>) -> f32<fast> {
+    acc0: vec<f32,16> = 0.0
+    acc1: vec<f32,16> = 0.0
+    acc2: vec<f32,16> = 0.0
+    acc3: vec<f32,16> = 0.0
+    for k in 0..n / 64 {
+        i = k * 64
+        acc0 = fma(vload16(a, i), vload16(b, i), acc0)
+        acc1 = fma(vload16(a, i + 16), vload16(b, i + 16), acc1)
+        acc2 = fma(vload16(a, i + 32), vload16(b, i + 32), acc2)
+        acc3 = fma(vload16(a, i + 48), vload16(b, i + 48), acc3)
+    }
+    acc: vec<f32,16> = (acc0 + acc1) + (acc2 + acc3)
+    for k in (n / 64) * 4..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    sum: f32<fast> = hsum(acc)
+    for i in (n / 16) * 16..n {
+        sum += a[i] * b[i]
+    }
+    return sum
+}
+
+// dot積 SIMD 4アキュムレータ + prefetch（1024要素先読み）
+@hot
+fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
+               b: ptr<f32, noalias, nonnull, align=64>,
+               n: int<0..65536>) -> f32<fast> {
+    acc0: vec<f32,16> = 0.0
+    acc1: vec<f32,16> = 0.0
+    acc2: vec<f32,16> = 0.0
+    acc3: vec<f32,16> = 0.0
+    for k in 0..n / 64 {
+        i = k * 64
+        prefetch(a, i + 1024)
+        prefetch(b, i + 1024)
+        acc0 = fma(vload16(a, i), vload16(b, i), acc0)
+        acc1 = fma(vload16(a, i + 16), vload16(b, i + 16), acc1)
+        acc2 = fma(vload16(a, i + 32), vload16(b, i + 32), acc2)
+        acc3 = fma(vload16(a, i + 48), vload16(b, i + 48), acc3)
+    }
+    acc: vec<f32,16> = (acc0 + acc1) + (acc2 + acc3)
+    for k in (n / 64) * 4..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    sum: f32<fast> = hsum(acc)
+    for i in (n / 16) * 16..n {
+        sum += a[i] * b[i]
+    }
+    return sum
+}
+
+// dot積 vec<f32,8>版（AVX-512なし環境向け幅。256bit幅でも動くことの確認用）
+@hot
+fn dot_simd8(a: ptr<f32, noalias, nonnull, align=64>,
+             b: ptr<f32, noalias, nonnull, align=64>,
+             n: int<0..65536>) -> f32<fast> {
+    acc0: vec<f32,8> = 0.0
+    acc1: vec<f32,8> = 0.0
+    acc2: vec<f32,8> = 0.0
+    acc3: vec<f32,8> = 0.0
+    for k in 0..n / 32 {
+        i = k * 32
+        acc0 = fma(vload8(a, i), vload8(b, i), acc0)
+        acc1 = fma(vload8(a, i + 8), vload8(b, i + 8), acc1)
+        acc2 = fma(vload8(a, i + 16), vload8(b, i + 16), acc2)
+        acc3 = fma(vload8(a, i + 24), vload8(b, i + 24), acc3)
+    }
+    acc: vec<f32,8> = (acc0 + acc1) + (acc2 + acc3)
+    for k in (n / 32) * 4..n / 8 {
+        acc = fma(vload8(a, k * 8), vload8(b, k * 8), acc)
+    }
+    sum: f32<fast> = hsum(acc)
+    for i in (n / 8) * 8..n {
+        sum += a[i] * b[i]
+    }
+    return sum
+}
+
+// 行列ベクトル積 + bias + ReLU SIMD版。前提: cols は16の倍数
+@hot
+fn matvec_relu_simd(w: ptr<f32, noalias, nonnull, align=64>,
+                    x: ptr<f32, noalias, nonnull, align=64>,
+                    bias: ptr<f32, noalias, nonnull, align=64>,
+                    y: ptr<f32, noalias, nonnull, align=64, mut>,
+                    rows: int<0..4096>, cols: int<0..4096>) -> void {
+    n64 = cols / 64
+    n16 = cols / 16
+    for r in 0..rows {
+        wr = w + r * cols
+        acc0: vec<f32,16> = 0.0
+        acc1: vec<f32,16> = 0.0
+        acc2: vec<f32,16> = 0.0
+        acc3: vec<f32,16> = 0.0
+        for k in 0..n64 {
+            i = k * 64
+            acc0 = fma(vload16(wr, i), vload16(x, i), acc0)
+            acc1 = fma(vload16(wr, i + 16), vload16(x, i + 16), acc1)
+            acc2 = fma(vload16(wr, i + 32), vload16(x, i + 32), acc2)
+            acc3 = fma(vload16(wr, i + 48), vload16(x, i + 48), acc3)
+        }
+        acc: vec<f32,16> = (acc0 + acc1) + (acc2 + acc3)
+        for k in n64 * 4..n16 {
+            acc = fma(vload16(wr, k * 16), vload16(x, k * 16), acc)
+        }
+        sum: f32<fast> = hsum(acc) + bias[r]
+        for i in n16 * 16..cols {
+            sum += wr[i] * x[i]
+        }
+        y[r] = relu_s(sum)
+    }
+}
+
+// saxpy + ReLU SIMD版（融合1パス）
+@hot
+fn saxpy_relu_simd(alpha: f32<fast>,
+                   x: ptr<f32, noalias, nonnull, align=64>,
+                   y: ptr<f32, noalias, nonnull, align=64, mut>,
+                   n: int<0..1048576>) -> void {
+    av: vec<f32,16> = alpha
+    for k in 0..n / 16 {
+        i = k * 16
+        vstore(y, i, max(fma(av, vload16(x, i), vload16(y, i)), 0.0))
+    }
+    for i in (n / 16) * 16..n {
+        y[i] = relu_s(alpha * x[i] + y[i])
+    }
+}
+
+// saxpy + ReLU SIMD版 ノンテンポラルストア（ストリーミング前提）
+@hot
+fn saxpy_relu_simd_nt(alpha: f32<fast>,
+                      x: ptr<f32, noalias, nonnull, align=64>,
+                      y: ptr<f32, noalias, nonnull, align=64, mut>,
+                      n: int<0..1048576>) -> void {
+    av: vec<f32,16> = alpha
+    for k in 0..n / 16 {
+        i = k * 16
+        vstore_nt(y, i, max(fma(av, vload16(x, i), vload16(y, i)), 0.0))
+    }
+    for i in (n / 16) * 16..n {
+        y[i] = relu_s(alpha * x[i] + y[i])
+    }
+}

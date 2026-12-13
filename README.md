@@ -16,9 +16,9 @@
 | 素朴DP (Clang) | 約323ms |
 | 前提宣言DP (Clang) | 約94ms |
 | ビット並列 C++版 (Myers/Hyyrö) | 約4.65ms |
-| ビット並列 Dragster版 (`lev2.dsr`) | 約4.75ms |
+| ビット並列 Dragster版 (`examples/lev2.dsr`) | 約4.75ms |
 
-## ベンチマーク（浮動小数点、`nn.dsr` vs C++ -O3 -ffast-math）
+## ベンチマーク（浮動小数点、`examples/nn.dsr` vs C++ -O3 -ffast-math）
 
 | 処理 | C++版 | Dragster版 |
 |---|---|---|
@@ -28,16 +28,29 @@
 
 `align=64` / `noalias` / fast-math の前提宣言が効く分、C++版と同等〜やや高速。
 
+## ベンチマーク（明示的SIMD、`examples/nn_simd.dsr`）
+
+| 処理 | C++版 | Dragster従来版 | Dragster SIMD版 |
+|---|---|---|---|
+| dot積 f32（8192要素×5000回） | 約3.8ms | 約3.5ms | 約3.1ms（`vec<f32,8>`×4acc） |
+| 行列ベクトル積+ReLU（512×512×200回） | 約3.6ms | 約3.2ms | 約3.5ms |
+| saxpy+ReLU（65536要素×2000回） | 約14.8ms | 約14.8ms | 約9.2ms（融合1パス） |
+
+明示的SIMD型 `vec<f32,16>`（ネイティブ幅 `vec<f32>` は `--simd-bits` で指定）、
+`vload`/`vstore`/`fma`/`hsum` 等の組み込みで書く。
+
 ## 構成
 
 - `SPEC.md` — 仕様案
 - `dragster.py` — コンパイラ（パーサー→LLVM IR生成。複数関数・前方参照・再帰、
   u64・ビット演算・キャリー付き加算 `addcarry`、f32/f64・fast-math前提、
   if/for・2次元静的バッファ対応）
-- `lev.dsr` — 前提宣言DP版 / `lev2.dsr` — ビット並列版
-- `nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
+- `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
+- `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
+- `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション）
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
-  102件照合（許容誤差付き）＋ベンチ）
+  102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
+  152件照合＋C++/従来版/intrinsics比較ベンチ）
 
 目指せ、アセンブリ超え。
