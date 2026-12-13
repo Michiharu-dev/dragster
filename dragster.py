@@ -16,6 +16,11 @@ vload・vload16・vstore・vstore_nt・hsum・hmax・fma・prefetch 組み込み
 --check で前提検査モード（範囲・align・nonnull・noalias基底相異・
 静的バッファ境界・ループ範囲・fast前提の有限性を実行時チェックに変えた
 デバッグ版IRを生成。本番出力にはチェックを付けない）。
+@tune(name=[候補,...]) で候補つまみを宣言し、本体では tune_<name> 定数として
+参照できる。選択は --tune name=value（候補に無い値はエラー、未指定は先頭）。
+--list-tunes はつまみ一覧をJSONで出す。実測選択は tune.py 担当。
+--target-cpu / --target-features / --prefer-vector-width で対象CPUを
+IRの関数属性に明示できる（既定は付けない＝現状維持）。
 
 前提は !range / noalias / nonnull / range属性 / llvm.loop メタデータ /
 fast-math フラグとして IRに直接付ける（C++では表現しにくい部分）。
@@ -25,6 +30,7 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 型の暗黙変換: i8->i32->i64 はゼロ拡張（範囲付き整数は非負前提）。
 整数->浮動小数点、f32<->f64 も暗黙変換する。
 """
+import json
 import re
 import struct
 import sys
@@ -87,6 +93,44 @@ def is_builtin(name):
     return name in BUILTINS or re.fullmatch(r"vload\d+", name) is not None
 
 
+def collect_tunes(fns):
+    """全関数の注釈と for ループ注釈から @tune つまみを集める。
+
+    つまみはモジュール全体で共有。同名で候補リストが食い違えばエラー。
+    戻り値: {knob_name: [候補,...]}（宣言順）
+    """
+    knobs = {}
+
+    def add(anns):
+        for name, arg in anns or []:
+            if name != "tune":
+                continue
+            if not isinstance(arg, dict) or not arg:
+                raise ValueError("@tune needs knobs: @tune(name=[v,...])")
+            for k, vals in arg.items():
+                if k in knobs and knobs[k] != vals:
+                    raise ValueError(
+                        f"conflicting @tune candidates for {k}: "
+                        f"{knobs[k]} vs {vals}")
+                knobs[k] = list(vals)
+
+    def walk(stmts):
+        for s in stmts or []:
+            if not isinstance(s, Node):
+                continue
+            if s.op == "for":
+                add(s.value[1])
+                walk(s.args[2])
+            elif s.op == "if":
+                walk(s.args[1])
+                walk(s.args[2])
+
+    for fn in fns:
+        add(fn.value[1])
+        walk(fn.args[2])
+    return knobs
+
+
 class Parser:
     def __init__(self, toks):
         self.toks = toks
@@ -126,12 +170,46 @@ class Parser:
             name = self.next().text
             arg = None
             if self.accept("("):
-                arg = self.next().text
-                if self.accept("="):
+                if name == "tune":
+                    arg = self.parse_tune_arg()
+                else:
                     arg = self.next().text
-                self.expect(")")
+                    if self.accept("="):
+                        arg = self.next().text
+                    self.expect(")")
             anns.append((name, arg))
         return anns
+
+    def parse_tune_arg(self):
+        # @tune(block=[64,128,256], unroll=[2,4]) -> {"block": [64,128,256], ...}
+        # つまみの値は当面整数のみ。候補は開発側が書いたものだけが正。
+        knobs = {}
+        while True:
+            kname = self.next().text
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kname):
+                raise SyntaxError(f"bad @tune knob name {kname!r}")
+            self.expect("=")
+            self.expect("[")
+            vals = []
+            while True:
+                sign = -1 if self.accept("-") else 1
+                tok = self.next()
+                if tok.kind != "num":
+                    raise SyntaxError(
+                        f"@tune values must be integers, got {tok.text!r}")
+                vals.append(sign * int(tok.text))
+                if not self.accept(","):
+                    break
+            self.expect("]")
+            if not vals:
+                raise SyntaxError(f"@tune {kname} has no candidates")
+            if kname in knobs:
+                raise SyntaxError(f"duplicate @tune knob {kname}")
+            knobs[kname] = vals
+            if not self.accept(","):
+                break
+        self.expect(")")
+        return knobs
 
     def parse_type(self):
         t = self.next()
@@ -484,10 +562,44 @@ class Block:
 
 
 class Codegen:
-    def __init__(self, fns, simd_bits=512, check=False):
+    def __init__(self, fns, simd_bits=512, check=False,
+                 target_cpu=None, target_features=None,
+                 prefer_vector_width=None, tune_values=None):
         self.fns = fns
         self.simd_bits = simd_bits
         self.check = check
+        # 対象CPUの明示（既定None＝属性を付けない現状維持）。
+        # フラグ無しで黙ってSSEに落ちる事故を防ぐための明示用。
+        for label, val, pat in (
+                ("target-cpu", target_cpu, r"[A-Za-z0-9_.\-]+"),
+                ("target-features", target_features,
+                 r"[+\-][A-Za-z0-9_.\-]+(,[+\-][A-Za-z0-9_.\-]+)*")):
+            if val is not None and not re.fullmatch(pat, val):
+                raise ValueError(f"bad --{label} value {val!r}")
+        if prefer_vector_width is not None and (
+                not isinstance(prefer_vector_width, int)
+                or prefer_vector_width <= 0
+                or prefer_vector_width % 32 != 0):
+            raise ValueError(
+                f"bad --prefer-vector-width {prefer_vector_width!r}")
+        self.target_cpu = target_cpu
+        self.target_features = target_features
+        self.prefer_vector_width = prefer_vector_width
+        # @tune つまみ: 宣言を集め、選択値を解決する（未指定は候補の先頭）。
+        # 候補リストに無い値・未宣言のつまみはエラー。
+        self.tune_knobs = collect_tunes(fns)
+        self.tune_values = {}
+        for k, vals in self.tune_knobs.items():
+            self.tune_values[k] = vals[0]
+        for k, v in (tune_values or {}).items():
+            if k not in self.tune_knobs:
+                raise ValueError(f"unknown @tune knob {k!r} "
+                                 f"(declared: {sorted(self.tune_knobs)})")
+            if v not in self.tune_knobs[k]:
+                raise ValueError(
+                    f"@tune {k}={v} is not in candidates "
+                    f"{self.tune_knobs[k]}")
+            self.tune_values[k] = v
         self.check_counter = 0
         self.var_types = {}      # name -> Type（--check の範囲検査用）
         self.declares = set()    # 使ったintrinsicのdeclare行
@@ -526,6 +638,24 @@ class Codegen:
         self.parallel_counter = 0
         self.used_parallel = False
         self.in_parallel_worker = False
+
+    def target_attrs(self):
+        """関数属性としての target-cpu 等（未指定なら空リスト）。"""
+        attrs = []
+        if self.target_cpu:
+            attrs.append(f'"target-cpu"="{self.target_cpu}"')
+        if self.target_features:
+            attrs.append(f'"target-features"="{self.target_features}"')
+        if self.prefer_vector_width:
+            attrs.append(
+                f'"prefer-vector-width"="{self.prefer_vector_width}"')
+        return attrs
+
+    def inject_tunes(self):
+        # tune_<name> を i32 定数として環境に入れる（定数焼き込み。
+        # 実行時の分岐・読み出しは残らない）
+        for k, v in self.tune_values.items():
+            self.env[f"tune_{k}"] = (str(v), "const", None)
 
     def kind_of(self, ty):
         return kind_of_type(ty, self.simd_bits)
@@ -1229,6 +1359,19 @@ class Codegen:
             self.gen_stmt(s)
 
     def gen_stmt(self, s):
+        # tune_<name> は焼き込み定数。書き込みは全てエラー
+        written = []
+        if s.op in ("decl", "assign"):
+            written = [s.value]
+        elif s.op == "tuple_assign" or s.op == "swap":
+            written = list(s.value)
+        elif s.op == "compound" and s.args[0].op == "var":
+            written = [s.args[0].value]
+        for w in written:
+            if w.startswith("tune_") and w[5:] in self.tune_knobs:
+                raise ValueError(
+                    f"cannot write to @tune constant {w} "
+                    f"(selected at compile time)")
         if s.op == "static":
             # グローバルは gen_function 冒頭で宣言済み（関数名で名前空間を分ける）
             return
@@ -1487,6 +1630,24 @@ class Codegen:
         # ループメタデータ（@unroll等）
         loop_props = [f"!{{!\"llvm.loop.mustprogress\"}}"]
         for name, arg in ([] if self.check else anns):
+            if name == "tune" and isinstance(arg, dict):
+                # @tune(unroll=[...]) 等は選択値をメタデータに焼き込む
+                if "unroll" in arg:
+                    loop_props.append(f"!{{!\"llvm.loop.unroll.enable\"}}")
+                    loop_props.append(
+                        f"!{{!\"llvm.loop.unroll.count\", "
+                        f"i32 {self.tune_values['unroll']}}}")
+                if "simd" in arg:
+                    loop_props.append(
+                        f"!{{!\"llvm.loop.vectorize.enable\", i1 true}}")
+                    loop_props.append(
+                        f"!{{!\"llvm.loop.vectorize.width\", "
+                        f"i32 {self.tune_values['simd']}}}")
+                if "interleave" in arg:
+                    loop_props.append(
+                        f"!{{!\"llvm.loop.interleave.count\", "
+                        f"i32 {self.tune_values['interleave']}}}")
+                continue
             if name == "unroll":
                 loop_props.append(f"!{{!\"llvm.loop.unroll.enable\"}}")
                 if arg and arg != "full":
@@ -1495,10 +1656,10 @@ class Codegen:
                     loop_props.append(f"!{{!\"llvm.loop.unroll.full\"}}")
             if name == "simd":
                 loop_props.append(f"!{{!\"llvm.loop.vectorize.enable\", i1 true}}")
-                if arg and arg.isdigit():
+                if arg and isinstance(arg, str) and arg.isdigit():
                     loop_props.append(
                         f"!{{!\"llvm.loop.vectorize.width\", i32 {arg}}}")
-            if name == "interleave" and arg and arg.isdigit():
+            if name == "interleave" and isinstance(arg, str) and arg.isdigit():
                 loop_props.append(f"!{{!\"llvm.loop.interleave.count\", i32 {arg}}}")
             if name == "ivdep":
                 # ivdep相当: 依存なし前提（parallel accessは付けず、
@@ -1822,6 +1983,7 @@ class Codegen:
         self.blocks = []
         self.counter = 0
         self.env = {}
+        self.inject_tunes()
         self.statics = job["statics"]
         self.static_symbols = job["static_symbols"]
         self.scope_names = job["scope_names"]
@@ -1857,8 +2019,10 @@ class Codegen:
             self.gen_for(loop)
             if self.cur.term is None:
                 self.cur.term = "  ret void"
+            tattrs = " ".join(self.target_attrs())
             out = [f"define internal void @{job['name']}(ptr noundef %ctx) "
-                   f"local_unnamed_addr nounwind {{"]
+                   f"local_unnamed_addr nounwind"
+                   f"{' ' + tattrs if tattrs else ''} {{"]
             for b in self.blocks:
                 out.append(f"{b.name}:")
                 out.extend(b.lines)
@@ -2245,6 +2409,7 @@ finish:
         self.blocks = []
         self.counter = 0
         self.env = {}
+        self.inject_tunes()
         self.var_types = {}
         self.statics = {}
         self.static_symbols = {}
@@ -2369,6 +2534,7 @@ finish:
             fn_attrs.append("hot")
         if any(a == "inline" for a, _ in anns):
             fn_attrs.append("alwaysinline")
+        fn_attrs.extend(self.target_attrs())
         if self.check or ret.kind == "void":
             ret_attr = ""
         elif ret.kind == "int":
@@ -2418,8 +2584,10 @@ finish:
                 # プールランタイム側でも宣言するため重複させない
                 out.append("declare void @abort() noreturn")
             out.append("")
+            tattrs = " ".join(self.target_attrs())
             out.append("define internal void @dragster.check.fail"
-                       "(ptr %msg, i64 %len) {")
+                       "(ptr %msg, i64 %len)"
+                       + (f" {tattrs}" if tattrs else "") + " {")
             out.append("entry:")
             out.append("  %r = call i64 @write(i32 2, ptr %msg, i64 %len)")
             out.append("  call void @abort()")
@@ -2427,7 +2595,14 @@ finish:
             out.append("}")
         if self.used_parallel:
             out.append("")
-            out.extend(self.pool_runtime().splitlines())
+            pool = self.pool_runtime()
+            tattrs = " ".join(self.target_attrs())
+            if tattrs:
+                # プール関数の define 行末 " {" の前に属性を挿入
+                pool = re.sub(r"(?m)^(define internal [^\n]*?) \{$",
+                              r"\1 " + tattrs.replace("\\", "\\\\") + " {",
+                              pool)
+            out.extend(pool.splitlines())
         for lines in fn_texts:
             out.append("")
             out.extend(lines)
@@ -2441,20 +2616,48 @@ def main():
     args = sys.argv[1:]
     simd_bits = 512
     check = False
+    list_tunes = False
+    target_cpu = None
+    target_features = None
+    prefer_vector_width = None
+    tune_values = {}
     rest = []
     for a in args:
         if a.startswith("--simd-bits="):
             simd_bits = int(a.split("=", 1)[1])
         elif a == "--check":
             check = True
+        elif a == "--list-tunes":
+            list_tunes = True
+        elif a.startswith("--target-cpu="):
+            target_cpu = a.split("=", 1)[1]
+        elif a.startswith("--target-features="):
+            target_features = a.split("=", 1)[1]
+        elif a.startswith("--prefer-vector-width="):
+            prefer_vector_width = int(a.split("=", 1)[1])
+        elif a.startswith("--tune=") or a.startswith("--tune"):
+            # --tune name=value / --tune=name=value の両形式
+            kv = a[len("--tune"):].lstrip("=")
+            if "=" not in kv:
+                raise SystemExit(f"bad --tune {a!r} (want --tune name=value)")
+            k, v = kv.split("=", 1)
+            tune_values[k] = int(v)
+        elif a.startswith("--"):
+            raise SystemExit(f"unknown option {a!r}")
         else:
             rest.append(a)
     src_path = rest[0] if len(rest) > 0 else "lev.dsr"
-    out_path = rest[1] if len(rest) > 1 else "lev.ll"
     with open(src_path) as f:
         src = f.read()
     fns = Parser(tokenize(src)).parse_program()
-    ir = Codegen(fns, simd_bits=simd_bits, check=check).generate()
+    if list_tunes:
+        print(json.dumps(collect_tunes(fns), ensure_ascii=False))
+        return
+    out_path = rest[1] if len(rest) > 1 else "lev.ll"
+    ir = Codegen(fns, simd_bits=simd_bits, check=check,
+                 target_cpu=target_cpu, target_features=target_features,
+                 prefer_vector_width=prefer_vector_width,
+                 tune_values=tune_values).generate()
     with open(out_path, "w") as f:
         f.write(ir)
     print(f"{src_path} -> {out_path}")

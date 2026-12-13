@@ -7,6 +7,8 @@
 - @parallel から呼ばれる関数の static が thread_local になること
 - --check 前提検査モードが違反で abort し、正常系を通すこと
 - fork 後も @parallel が動くこと（プール初期化リセット）
+- @tune つまみ（定数焼き込み・候補外/未宣言/書き込み/候補衝突のエラー）
+- target-cpu 等の関数属性（指定時のみ付く）
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -18,20 +20,20 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dragster import Codegen, Parser, tokenize  # noqa: E402
+from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
 
 
-def compile_src(src, check=False):
+def compile_src(src, check=False, **kw):
     fns = Parser(tokenize(src)).parse_program()
-    return Codegen(fns, check=check).generate()
+    return Codegen(fns, check=check, **kw).generate()
 
 
 FAILED = []
 
 
-def expect_error(name, src):
+def expect_error(name, src, **kw):
     try:
-        compile_src(src)
+        compile_src(src, **kw)
     except ValueError as e:
         print(f"ok (error as expected): {name}: {e}")
         return
@@ -39,9 +41,9 @@ def expect_error(name, src):
     print(f"FAIL (compiled but should error): {name}")
 
 
-def expect_ok(name, src, check=False):
+def expect_ok(name, src, check=False, **kw):
     try:
-        ir = compile_src(src, check=check)
+        ir = compile_src(src, check=check, **kw)
     except Exception as e:  # noqa: BLE001
         FAILED.append(name)
         print(f"FAIL (error but should compile): {name}: {e}")
@@ -141,6 +143,58 @@ if "@seq_static.buf = internal global" in ir:
 else:
     FAILED.append("shared static")
     print("FAIL: seq_static.buf should stay shared global")
+
+# --- @tune つまみと target 属性 ---
+TUNE_SRC = """
+@tune(block=[64, 128], prefetch=[1024, 4096])
+@hot
+fn kern(a: ptr<f32, noalias, nonnull, align=64, mut>,
+        n: int<0..65536>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    @tune(unroll=[2, 4])
+    for i in 0..n / tune_block {
+        prefetch(a, i * tune_block + tune_prefetch)
+        sum += a[i * tune_block]
+    }
+    return sum
+}
+"""
+knobs = collect_tunes(Parser(tokenize(TUNE_SRC)).parse_program())
+if knobs == {"block": [64, 128], "prefetch": [1024, 4096],
+             "unroll": [2, 4]}:
+    print("ok: collect_tunes")
+else:
+    FAILED.append("collect_tunes")
+    print(f"FAIL collect_tunes: {knobs}")
+ir = expect_ok("tune default (first candidate)", TUNE_SRC)
+if "llvm.loop.unroll.count\", i32 2" in ir and "target-cpu" not in ir:
+    print("ok: tune default baked, no target attrs by default")
+else:
+    FAILED.append("tune default")
+    print("FAIL tune default / target attrs")
+ir = expect_ok("tune selected + target attrs", TUNE_SRC,
+               tune_values={"block": 128, "unroll": 4},
+               target_cpu="znver5", target_features="+avx512f,+avx512bw",
+               prefer_vector_width=512)
+if ('"target-cpu"="znver5"' in ir
+        and '"target-features"="+avx512f,+avx512bw"' in ir
+        and '"prefer-vector-width"="512"' in ir
+        and "llvm.loop.unroll.count\", i32 4" in ir):
+    print("ok: tune selection + target attrs in IR")
+else:
+    FAILED.append("tune selected")
+    print("FAIL tune selection / target attrs")
+expect_error("tune value not in candidates", TUNE_SRC,
+             tune_values={"block": 999})
+expect_error("tune unknown knob", TUNE_SRC, tune_values={"nope": 1})
+expect_error("write to tune constant", TUNE_SRC.replace(
+    "sum += a[i * tune_block]", "tune_block = 1"))
+expect_error("conflicting tune candidates", TUNE_SRC + """
+@tune(block=[32, 64])
+fn other(x: f32<fast>) -> f32<fast> { return x }
+""")
+expect_error("bad target-cpu", TUNE_SRC, target_cpu='x" evil')
+expect_error("bad prefer-vector-width", TUNE_SRC, prefer_vector_width=100)
 
 # --- 実行時テスト（clang++ があれば） ---
 CLANG = shutil.which("clang++") or "/usr/lib/llvm-23/bin/clang++"

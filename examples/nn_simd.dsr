@@ -52,7 +52,9 @@ fn dot_simd(a: ptr<f32, noalias, nonnull, align=64>,
     return sum
 }
 
-// dot積 SIMD 4アキュムレータ + prefetch（1024要素先読み）
+// dot積 SIMD 4アキュムレータ + prefetch（先読み距離は @tune 候補。
+// 既定は先頭の1024。実測選択は tune.py、設計は DESIGN_TUNING.md）
+@tune(prefetch=[1024, 256, 512, 2048, 4096])
 @hot
 fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
                b: ptr<f32, noalias, nonnull, align=64>,
@@ -63,8 +65,8 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
     acc3: vec<f32,16> = 0.0
     for k in 0..n / 64 {
         i = k * 64
-        prefetch(a, i + 1024)
-        prefetch(b, i + 1024)
+        prefetch(a, i + tune_prefetch)
+        prefetch(b, i + tune_prefetch)
         acc0 = fma(vload16(a, i), vload16(b, i), acc0)
         acc1 = fma(vload16(a, i + 16), vload16(b, i + 16), acc1)
         acc2 = fma(vload16(a, i + 32), vload16(b, i + 32), acc2)

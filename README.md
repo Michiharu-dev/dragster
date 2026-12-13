@@ -23,12 +23,18 @@
 ## 構成
 
 - `SPEC.md` — 仕様案
+- `DESIGN_TUNING.md` — 配布・コンパイル方式の設計（候補実測・そのPC専用
+  ビルド・Pコア狙い撃ちの段階計画）
+- `tune.py` — CPU情報取得（`tune.py cpu`）と `@tune` 候補の実測選択
+  （`tune.py run nn_simd`。照合を通った候補から最速を選び、CPU別に
+  `~/.cache/dragster/` へキャッシュ）
 - `dragster.py` — コンパイラ（パーサー→LLVM IR生成。複数関数・前方参照・再帰、
   u64・ビット演算・キャリー付き加算 `addcarry`、f32/f64・fast-math前提、
   if/for・2次元静的バッファ対応）
 - `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
 - `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
-- `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション）
+- `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション。
+  prefetch距離は `@tune(prefetch=[1024, 256, 512, 2048, 4096])` 候補）
 - `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
@@ -40,5 +46,7 @@
   `static` の thread_local 化、前提検査モード、fork後の並列実行）
 - 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で
   前提を実行時チェックに変えたデバッグ版IRを生成できる（詳細は SPEC.md）
+- 対象CPU明示: `--target-cpu` / `--target-features` /
+  `--prefer-vector-width` でIRに関数属性を付ける（既定は付けない）
 
 目指せ、アセンブリ超え。
