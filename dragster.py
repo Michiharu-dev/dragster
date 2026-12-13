@@ -15,6 +15,7 @@ int8積和 maddubs(u8×i8→i16、飽和)・maddwd(i16×i16→i32)・
 vpdpbusd(acc,u8,i8→i32、VNNI。--target-features に VNNI が無ければ
 汎用IRの厳密フォールバック。_fallback 明示版もある）/
 飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
+比較マスク vmask(vec<i1,N>)->u64・末尾ゼロ cttz(u64)->i32（SIMD探索用）/
 複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
 キャスト u64(x), i32(x), f32(x), f64(x) /
 @parallel for のマルチスレッド並列実行（スレッドプール内蔵、
@@ -109,7 +110,7 @@ BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
             "vpdpbusd", "vpdpbusd_fallback",
-            "clamp_i8", "clamp_u8", "clamp_i16")
+            "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz")
 
 
 def is_builtin(name):
@@ -1893,6 +1894,34 @@ class Codegen:
         if name in ("maddubs", "maddubs_fallback", "maddwd",
                     "vpdpbusd", "vpdpbusd_fallback"):
             return self.gen_int_dot(name, node)
+        if name == "vmask":
+            # vmask(cond: vec<i1,N>) -> u64: 比較結果ベクトルを
+            # ビットマスク化する（レーンiがビットi）。N<=64。
+            # SIMD線形探索で一致位置を取り出すための組み込み。
+            v = self.gen_expr(node.args[0])
+            if not is_vec(v[1]) or vec_parts(v[1])[0] != "i1":
+                raise ValueError(f"vmask needs vec comparison result, got {v[1]}")
+            n = vec_parts(v[1])[1]
+            if n > 64:
+                raise ValueError("vmask supports at most 64 lanes")
+            r = self.fresh("vmask")
+            self.cur.emit(f"  {r} = bitcast <{n} x i1> {v[0]} to i{n}")
+            if n == 64:
+                return (r, "i64", None)
+            r2 = self.fresh("vmask.ext")
+            self.cur.emit(f"  {r2} = zext i{n} {r} to i64")
+            return (r2, "i64", None)
+        if name == "cttz":
+            # cttz(x: u64) -> i32: 末尾ゼロの個数。x=0 なら64
+            # （is_zero_poison=false。前提で x!=0 と分かっていれば
+            #   LLVMが tzcnt に落とす）。
+            v = self.coerce(self.gen_expr(node.args[0]), "i64")
+            self.declare("declare i64 @llvm.cttz.i64(i64, i1 immarg)")
+            r = self.fresh("cttz")
+            self.cur.emit(f"  {r} = call i64 @llvm.cttz.i64(i64 {v[0]}, i1 false)")
+            r2 = self.fresh("cttz.trunc")
+            self.cur.emit(f"  {r2} = trunc i64 {r} to i32")
+            return (r2, "i32", None)
         if name in ("clamp_i8", "clamp_u8", "clamp_i16"):
             target = name[len("clamp_"):]
             v = self.gen_expr(node.args[0])

@@ -19,6 +19,8 @@
 | saxpy+ReLU（融合1パス、明示SIMD vs C++自動ベクトル化） | 約8.96〜9.11ms | 約9.12〜9.40ms |
 | 行列ベクトル積+ReLU 2048×2048（並列4スレッド） | 約16.7〜17.8ms（単） | 約4.49〜4.85ms |
 | int8第1層風（u8[1024]×i8[16][1024]、512bit VNNI） | 約338ns/call（256bit maddubs） | 約140ns/call |
+| lower_bound（n=100000、分岐なしcmov型） | 約139〜149ns/query（std::lower_bound） | 約40ns/query |
+| ソート（n=100000、LSD基数ソート） | 約10.2ms（std::sort） | 約0.53〜0.58ms |
 
 2026-12-13測り直し、各5回実行のbest〜中央値。VMノイズあり。
 浮動小数点系はC++側も別TUの外部関数呼び出しに揃えた値で、
@@ -49,6 +51,9 @@
 - `examples/nn_int8.dsr` — int8積和の第1層風カーネル（合成データ。
   maddubs/VNNI 256/512bit比較、整数完全一致照合）
 - `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
+- `examples/stdlib_search_sort.dsr` — 標準ライブラリ（SIMD線形探索、
+  分岐なしlower_bound、Eytzinger配置、固定ソートネットワーク、
+  LSD基数ソート、イントロソート。おまけにスターリンソート）
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
@@ -56,6 +61,7 @@
   int8積和の1600件完全一致照合＋ベンチ、`bench_parallel.cpp` が
   並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
   OpenMPとの比較はプロセスを分けて計測する。
+  `bench_stdlib.cpp` がサーチ/ソートの12085件完全一致照合＋ベンチ、
   `bench_premise.cpp` + `bench_premise_kernels.cpp` が
   「同じ前提を書いたC++」との比較とキャッシュサイズ別dot
   （256bit自動ベクトル化 vs 明示512bit SIMD）。C++カーネルは

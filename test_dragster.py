@@ -455,6 +455,25 @@ fn f(acc: ptr<i32, noalias, nonnull, align=64>,
 }
 """)
 
+# --- vmask / cttz（SIMD探索用） ---
+ir = expect_ok("vmask/cttz source", """
+fn find16(a: ptr<i32, noalias, nonnull, align=64>, key: i32) -> i32 {
+    kv: vec<i32,16> = key
+    m: u64 = vmask(vload16(a, 0) == kv)
+    return m == 0 ? -1 : cttz(m)
+}
+""")
+if "bitcast <16 x i1>" in ir and "llvm.cttz.i64" in ir:
+    print("ok: vmask bitcast + cttz intrinsic")
+else:
+    FAILED.append("vmask/cttz IR")
+    print("FAIL: vmask/cttz IR missing bitcast/cttz")
+expect_error("vmask non-compare", """
+fn f(a: ptr<i32, noalias, nonnull, align=64>) -> u64 {
+    return vmask(vload16(a, 0))
+}
+""")
+
 # --- tune.py 組探索 / prefetchなし ---
 combos = make_combos(
     {"simd_bits": [512, 256], "acc": [4, 8],
