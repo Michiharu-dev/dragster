@@ -1,0 +1,40 @@
+// Dragster形式: ビット並列Levenshtein (Myers/Hyyro法, マルチワード)
+// 注意: 現行 fastcode.py は u64ビット演算・キャリー付き加算・2次元静的バッファに
+// 未対応のため、これは仕様記述。実測は bench_bit.cpp (C++実装) で行った。
+// fastcode.py 拡張時の入力形式として残す。
+
+@hot
+fn lev_bit(a: ptr<noalias, nonnull>, n: int<0..4096>,
+           b: ptr<noalias, nonnull>, m: int<0..4096>) -> int<0..4096> {
+    // pattern = 短い方, W = ceil(plen/64) ワード
+    static Peq: array<array<u64, 64>, 256>
+    static Pv: array<u64, 64>
+    static Mv: array<u64, 64>
+    // Peq[c][w]: pattern の w*64+i 文字目が c なら bit i = 1
+    // Pv = 全1 (最終ワードは lastMask), Mv = 0, score = plen
+    for i in 0..tlen {
+        Eq = Peq[txt[i]]
+        carry = 0        // 加算キャリー (ワード間)
+        phCarry = 1      // Ph 左シフト注入ビット
+        mhCarry = 0
+        @unroll(4)
+        for w in 0..W {
+            xv = Eq[w] | Mv[w]
+            sum = (Eq[w] & Pv[w]) + Pv[w] + carry   // u128加算でキャリー取得
+            carry = sum >> 64
+            xh = (sum ^ Pv[w]) | Eq[w]
+            ph = Mv[w] | ~(xh | Pv[w])
+            mh = Pv[w] & xh
+            // scoreWord では ph/mh の scoreBit で score を増減
+            phShifted = (ph << 1) | phCarry
+            mhShifted = (mh << 1) | mhCarry
+            phCarry = ph >> 63
+            mhCarry = mh >> 63
+            Pv[w] = mhShifted | ~(xv | phShifted)
+            Mv[w] = phShifted & xv
+        }
+        Pv[W-1] &= lastMask
+        Mv[W-1] &= lastMask
+    }
+    return score
+}
