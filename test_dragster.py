@@ -15,6 +15,8 @@
 - 整数SIMD（vec<i8/u8/i16/i32>・maddubs/maddwd/vpdpbusd・飽和変換。
   VNNIなし target-features では汎用IRフォールバックに切り替わる）
 - tune.py の組探索（paired_knobs）と prefetch「なし」候補0
+- @assume/@pure/@cold・未知注釈エラー・狭い型への暗黙切り捨て禁止・
+  フォールバック警告・size=式・読み取り同士のnoalias許容
 - const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
   完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
 
@@ -684,6 +686,225 @@ int main(int argc, char** argv) {
                     else:
                         print(f"ok: --check aborts on {mode}: "
                               f"{(r.stdout + r.stderr).strip()}")
+
+
+# --- GUIDE検証で見つかった問題の回帰 ---
+# 1. @assume(式) / @pure / @cold が実装されている
+ir = expect_ok("assume/pure/cold", """
+@pure
+@cold
+fn f(n: int<0..1024>) -> i32 {
+    @assume(n % 64 == 0)
+    return n % 7
+}
+@assume(1 == 1)
+fn g(n: i32) -> i32 {
+    @assume(n > 0)
+    @simd
+    for i in 0..n {
+    }
+    return n
+}
+""")
+if "llvm.assume" in ir and "memory(read)" in ir and " cold" in ir:
+    print("ok: assume/pure/cold in IR")
+else:
+    FAILED.append("assume/pure/cold IR")
+    print("FAIL assume/pure/cold IR")
+ir = expect_ok("assume check mode", """
+fn f(n: i32) -> i32 {
+    @assume(n % 64 == 0)
+    return n
+}
+""", check=True)
+if "@assume premise" in ir:
+    print("ok: --check verifies @assume")
+else:
+    FAILED.append("assume check")
+    print("FAIL --check @assume")
+
+# 2. 未知注釈・配置違いは行番号付きエラー
+expect_error("unknown annotation typo", """
+fn f(n: i32) -> i32 {
+    @paralel
+    for i in 0..n {
+    }
+    return n
+}
+""")
+expect_error("annotation wrong placement", """
+@simd
+fn f(n: i32) -> i32 { return n }
+""")
+expect_error("annotation bad arg", """
+fn f(n: i32) -> i32 {
+    @parallel(x)
+    for i in 0..n {
+    }
+    return n
+}
+""")
+try:
+    compile_src("\n\n@paralel\nfn f(n: i32) -> i32 { return n }")
+    FAILED.append("error line number")
+    print("FAIL error line number (compiled)")
+except (ValueError, SyntaxError) as e:
+    if "line 3" in str(e):
+        print(f"ok: error has line number: {e}")
+    else:
+        FAILED.append("error line number")
+        print(f"FAIL error line number: {e}")
+
+# 3. 狭い型への暗黙切り捨て禁止（明示キャスト・clamp・範囲内は可）
+expect_error("narrowing store int range to u8", """
+fn f(x: int<0..1000>, out: ptr<u8, mut>) -> void { out[0] = x }
+""")
+expect_error("narrowing store i32 to u8 (clamp forgotten)", """
+fn f(x: i32, out: ptr<u8, mut>) -> void { out[0] = x }
+""")
+expect_error("narrowing decl", "fn f(x: i32) -> u8 { y: u8 = x return y }")
+expect_error("narrowing literal", """
+fn f(out: ptr<u8, mut>) -> void { out[0] = 256 }
+""")
+expect_error("narrowing return", "fn f(x: i32) -> u8 { return x }")
+expect_error("narrowing argument", """
+fn g(y: u8) -> u8 { return y }
+fn f(x: i32) -> u8 { return g(x) }
+""")
+expect_error("narrowing in check mode too", """
+fn f(x: int<0..1000>, out: ptr<u8, mut>) -> void { out[0] = x }
+""", check=True)
+expect_ok("narrowing fits declared range", """
+fn f(x: int<0..100>, out: ptr<u8, mut>) -> void { out[0] = x }
+""")
+expect_ok("explicit cast truncates", """
+fn f(x: int<0..1000>, out: ptr<u8, mut>) -> void { out[0] = u8(x) }
+""")
+expect_ok("clamp saturates", """
+fn f(x: i32, out: ptr<u8, mut>) -> void { out[0] = clamp_u8(x) }
+""")
+expect_ok("min/max bounded fits", """
+fn f(x: i32, out: ptr<u8, mut>) -> void {
+    out[0] = min(max(x, 0), 127)
+}
+""")
+
+# 4. フォールバック: target-features 明示時のみ自動切替、
+#    未指定時は警告付きで intrinsic（ビルド機ネイティブ前提）
+VNNI_SRC = """
+fn f(acc: vec<i32,16>, a: vec<u8,64>, b: vec<i8,64>) -> vec<i32,16> {
+    return vpdpbusd(acc, a, b)
+}
+"""
+fns = Parser(tokenize(VNNI_SRC)).parse_program()
+cg = Codegen(fns)
+ir = cg.generate()
+if "llvm.x86.avx512.vpdpbusd.512" in ir and cg.warnings:
+    print("ok: unspecified target-features warns + intrinsic")
+else:
+    FAILED.append("vnni unspecified warning")
+    print("FAIL vnni unspecified warning")
+ir = expect_ok("vnni fallback with explicit features", VNNI_SRC,
+               target_features="+avx2")
+if "vpdpbusd" not in ir:
+    print("ok: explicit features without VNNI falls back")
+else:
+    FAILED.append("vnni fallback")
+    print("FAIL vnni fallback")
+
+# 6. size= の式、読み取り同士の noalias 重なり許容
+expect_ok("size= expression", """
+const MR = 4
+const MC = 8
+fn f(a: ptr<f32, noalias, nonnull, size=MR * MC, padded=MC>) -> f32 {
+    return a[0]
+}
+""")
+ir = expect_ok("read-read noalias check", """
+fn dot(x: ptr<f32, noalias, nonnull>,
+       y: ptr<f32, noalias, nonnull>) -> f32 {
+    return x[0] * y[0]
+}
+""", check=True)
+if "alias (noalias)" not in ir:
+    print("ok: read-read overlap allowed in --check")
+else:
+    FAILED.append("read-read noalias")
+    print("FAIL read-read noalias")
+ir = expect_ok("read-write noalias check", """
+fn f(x: ptr<f32, noalias, nonnull>,
+     y: ptr<f32, noalias, nonnull, mut>) -> void {
+    y[0] = x[0]
+}
+""", check=True)
+if "alias (noalias)" in ir:
+    print("ok: read-write overlap still checked")
+else:
+    FAILED.append("read-write noalias")
+    print("FAIL read-write noalias")
+
+# 実行時: @assume 違反で --check が abort し、dot(x,x) は通る
+if os.path.exists(CLANG):
+    harness = r"""
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+extern "C" {
+int32_t assume_f(int);
+float dot2(const float*, const float*);
+}
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "good";
+    alignas(64) float x[4] = {2.0f, 0, 0, 0};
+    if (std::strcmp(mode, "badassume") == 0) {
+        printf("%d\n", assume_f(3));
+        return 0;
+    }
+    if (dot2(x, x) != 4.0f) { printf("FAIL dot(x,x)\n"); return 1; }
+    if (assume_f(128) != 128) { printf("FAIL assume good\n"); return 1; }
+    printf("ok: assume/dot runtime\n");
+    return 0;
+}
+"""
+    src = """
+fn assume_f(n: i32) -> i32 {
+    @assume(n % 64 == 0)
+    return n
+}
+fn dot2(x: ptr<f32, noalias, nonnull, align=64>,
+        y: ptr<f32, noalias, nonnull, align=64>) -> f32 {
+    return x[0] * y[0]
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "h.cpp"), "w") as f:
+            f.write(harness)
+        ir_path = os.path.join(td, "h.ll")
+        with open(ir_path, "w") as f:
+            f.write(compile_src(src, check=True))
+        exe = os.path.join(td, "h")
+        r = subprocess.run([CLANG, "-O2", "-march=native",
+                            os.path.join(td, "h.cpp"), ir_path,
+                            "-o", exe], capture_output=True, text=True)
+        if r.returncode != 0:
+            FAILED.append("assume runtime build")
+            print(f"FAIL assume runtime build:\n{r.stderr}")
+        else:
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            print(r.stdout, end="")
+            if r.returncode != 0:
+                FAILED.append("assume runtime good")
+                print(f"FAIL assume runtime good rc={r.returncode}")
+            r = subprocess.run([exe, "badassume"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 or "dragster check failed" not in (
+                    r.stdout + r.stderr):
+                FAILED.append("assume runtime bad")
+                print(f"FAIL assume runtime bad rc={r.returncode} "
+                      f"out={r.stdout} err={r.stderr}")
+            else:
+                print("ok: --check aborts on false @assume")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

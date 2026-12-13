@@ -12,8 +12,11 @@ Dragsterソースを読んで LLVM IR を生成する。
 スカラー i8/u8/i16/u16/i32/u32（符号付きは符号拡張、符号なしはゼロ拡張）/
 vload・vload16・vstore・vstore_nt・hsum・hmin・hmax・fma・prefetch 組み込み /
 int8積和 maddubs(u8×i8→i16、飽和)・maddwd(i16×i16→i32)・
-vpdpbusd(acc,u8,i8→i32、VNNI。--target-features に VNNI が無ければ
-汎用IRの厳密フォールバック。_fallback 明示版もある）/
+vpdpbusd(acc,u8,i8→i32、VNNI。--target-features を明示して VNNI が
+無ければ汎用IRの厳密フォールバック。_fallback 明示版もある。
+--target-features 未指定時はビルド機ネイティブ前提で intrinsic を出し、
+IRは -march=native（同一マシン）か --target-features 明示でコンパイルする
+こと。未指定のまま対象機能なしで clang に通すと clang が落ちうる）/
 飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
 比較マスク vmask(vec<i1,N>)->u64・末尾ゼロ cttz(u64)->i32（SIMD探索用）/
 複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
@@ -49,7 +52,12 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 @fastmath 注釈がある関数全体に付く。前提: NaN/Infなし、結合則・再結合OK。
 正しさは見ない。前提が嘘なら未定義動作。検証は照合テスト担当。
 型の暗黙変換: 符号付き小整数は符号拡張、符号なし小整数と範囲付き整数はゼロ拡張。
-整数->浮動小数点、f32<->f64 も暗黙変換する。
+整数->浮動小数点、f32<->f64 も暗黙変換する。ただし範囲が収まらない
+整数の暗黙代入（宣言・代入・配列/ポインタへの格納・戻り値・引数）は
+コンパイルエラー。切り捨てたい場合は明示キャスト u8(x) 等を書く
+（キャストは切り捨て、飽和は clamp_*）。複合代入は対象型の幅で回る。
+注釈は既知の一覧のみ（未知・配置違いは行番号付きエラー）。
+@assume(式) は llvm.assume になり、--check では実行時検査になる。
 """
 import json
 import re
@@ -73,16 +81,21 @@ TOKEN_RE = re.compile(r"""
 class Tok:
     kind: str
     text: str
+    line: int = 1
 
 
 def tokenize(src):
     toks = []
+    line = 1
     for m in TOKEN_RE.finditer(src):
         kind = m.lastgroup
+        text = m.group()
+        tok_line = line
+        line += text.count("\n")
         if kind in ("comment", "ws"):
             continue
-        toks.append(Tok(kind, m.group()))
-    toks.append(Tok("eof", ""))
+        toks.append(Tok(kind, text, tok_line))
+    toks.append(Tok("eof", "", line))
     return toks
 
 
@@ -102,6 +115,7 @@ class Node:
     op: str
     args: list = field(default_factory=list)
     value: object = None
+    line: int = 0
 
 
 # ---------- パーサー ----------
@@ -188,7 +202,7 @@ def collect_tunes(fns):
     knobs = {}
 
     def add(anns):
-        for name, arg in anns or []:
+        for name, arg, *_ in anns or []:
             if name != "tune":
                 continue
             if not isinstance(arg, dict) or not arg:
@@ -210,11 +224,28 @@ def collect_tunes(fns):
             elif s.op == "if":
                 walk(s.args[1])
                 walk(s.args[2])
+            elif s.op == "seq":
+                walk(s.args[0])
 
     for fn in fns:
         add(fn.value[1])
         walk(fn.args[2])
     return knobs
+
+
+# 使える注釈の一覧（未知の注釈はタイポとしてコンパイルエラー）。
+# 配置: fn = 関数、for = forループ、stmt = 文（@assume のみ）。
+ANNOTATIONS = {
+    "hot": ("fn",), "cold": ("fn",), "pure": ("fn",),
+    "inline": ("fn",), "fastmath": ("fn",),
+    "simd": ("for",), "unroll": ("for",), "interleave": ("for",),
+    "ivdep": ("for",), "parallel": ("for",),
+    "tune": ("fn", "for"),
+    "assume": ("fn", "for", "stmt"),
+}
+# 引数を取らない注釈 / 数値引数を取れる注釈
+ANN_NO_ARG = ("hot", "cold", "pure", "inline", "fastmath", "ivdep")
+ANN_NUM_ARG = ("simd", "parallel", "interleave")   # simd/parallelは省略可
 
 
 class Parser:
@@ -241,8 +272,13 @@ class Parser:
     def expect(self, text):
         t = self.next()
         if t.text != text:
-            raise SyntaxError(f"expected {text!r}, got {t.text!r}")
+            raise SyntaxError(
+                f"line {t.line}: expected {text!r}, got {t.text!r}")
         return t
+
+    def error(self, msg, tok=None):
+        tok = tok or self.peek()
+        return SyntaxError(f"line {tok.line}: {msg}")
 
     def accept(self, text):
         if self.peek().text == text:
@@ -253,19 +289,53 @@ class Parser:
     def parse_annotations(self):
         anns = []
         while self.peek().text == "@":
-            self.next()
-            name = self.next().text
+            at = self.next()
+            name_tok = self.next()
+            name = name_tok.text
+            if name not in ANNOTATIONS:
+                raise self.error(
+                    f"unknown annotation @{name} "
+                    f"(known: {', '.join('@' + a for a in sorted(ANNOTATIONS))})",
+                    name_tok)
             arg = None
-            if self.accept("("):
+            if name == "assume":
+                # @assume(式): 複数トークンの式をそのまま読む
+                self.expect("(")
+                arg = self.parse_expr()
+                self.expect(")")
+            elif self.accept("("):
                 if name == "tune":
                     arg = self.parse_tune_arg()
+                elif name in ANN_NO_ARG:
+                    raise self.error(
+                        f"@{name} takes no argument", name_tok)
                 else:
                     arg = self.next().text
                     if self.accept("="):
                         arg = self.next().text
                     self.expect(")")
-            anns.append((name, arg))
+                    if name in ANN_NUM_ARG and not arg.isdigit():
+                        raise self.error(
+                            f"@{name} argument must be a number, "
+                            f"got {arg!r}", name_tok)
+                    if name == "unroll" and arg != "full" \
+                            and not arg.isdigit():
+                        raise self.error(
+                            f"@unroll argument must be a number or "
+                            f"'full', got {arg!r}", name_tok)
+            elif name == "tune":
+                raise self.error(
+                    "@tune needs knobs: @tune(name=[v,...])", name_tok)
+            anns.append((name, arg, at.line))
         return anns
+
+    def check_annotation_placement(self, anns, where):
+        for name, _arg, line in anns:
+            if where not in ANNOTATIONS[name]:
+                allowed = "/".join(ANNOTATIONS[name])
+                raise SyntaxError(
+                    f"line {line}: @{name} cannot be used on {where} "
+                    f"(allowed: {allowed})")
 
     def parse_tune_arg(self):
         # @tune(block=[64,128,256], unroll=[2,4]) -> {"block": [64,128,256], ...}
@@ -312,6 +382,31 @@ class Parser:
             f"bad int range bound {tok.text!r} "
             "(literal or previously declared const)")
 
+    def parse_size_expr(self, terminators):
+        """サイズ式のトークン列を集める（size=MR*MC 等）。
+
+        terminators（, や >）で止まる。括弧の入れ子は数える。
+        単一の数値なら int、それ以外は式文字列（生成側で解決）。
+        """
+        toks = []
+        depth = 0
+        while True:
+            t = self.peek()
+            if t.kind == "eof":
+                raise self.error("unterminated size expression", t)
+            if depth == 0 and t.text in terminators:
+                break
+            if t.text == "(":
+                depth += 1
+            elif t.text == ")":
+                depth -= 1
+            toks.append(self.next().text)
+        if not toks:
+            raise self.error("empty size expression")
+        if len(toks) == 1 and toks[0].isdigit():
+            return int(toks[0])
+        return "".join(toks)
+
     def parse_type(self):
         t = self.next()
         if t.text == "int":
@@ -340,12 +435,9 @@ class Parser:
             elem = self.parse_type()
             size = 0
             if self.accept(","):
-                tok = self.next()
                 # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅 /
-                # vec<f32,LANES> const幅（コード生成側で解決）
-                size = int(tok.text) if tok.kind == "num" else tok.text
-                if isinstance(size, str) and tok.kind != "ident":
-                    raise SyntaxError(f"bad vec size {size!r}")
+                # vec<f32,LANES> const幅 / vec<f32,LANES*2> 式幅
+                size = self.parse_size_expr((">",))
             self.expect(">")
             return Type("vec", elem=elem, size=size)
         if t.text == "void":
@@ -367,7 +459,9 @@ class Parser:
                 while True:
                     a = self.next().text
                     if self.accept("="):
-                        a = f"{a}={self.next().text}"
+                        # align=64 / size=MR*MC（式可）
+                        v = self.parse_size_expr((",", ">"))
+                        a = f"{a}={v}"
                     attrs.append(a)
                     if not self.accept(","):
                         break
@@ -378,16 +472,10 @@ class Parser:
             self.expect("<")
             elem = self.parse_type()
             self.expect(",")
-            tok = self.next()
-            if tok.kind == "num":
-                size = int(tok.text)
-            elif tok.kind == "ident":
-                size = tok.text
-            else:
-                raise SyntaxError(f"bad array size {tok.text!r}")
+            size = self.parse_size_expr((">",))
             self.expect(">")
             return Type("array", elem=elem, size=size)
-        raise SyntaxError(f"unknown type {t.text!r}")
+        raise self.error(f"unknown type {t.text!r}", t)
 
     def parse_program(self):
         fns = []
@@ -429,7 +517,8 @@ class Parser:
 
     def parse_function(self):
         anns = self.parse_annotations()
-        self.expect("fn")
+        self.check_annotation_placement(anns, "fn")
+        fn_tok = self.expect("fn")
         name = self.next().text
         self.expect("(")
         params = []
@@ -445,7 +534,8 @@ class Parser:
         self.expect("{")
         body = self.parse_block()
         self.expect("}")
-        return Node("fn", [params, ret, body], (name, anns))
+        return Node("fn", [params, ret, body], (name, anns),
+                    line=fn_tok.line)
 
     def parse_block(self):
         stmts = []
@@ -455,6 +545,22 @@ class Parser:
 
     def parse_stmt(self):
         anns = self.parse_annotations()
+        start = self.peek()
+        stmt = self._parse_stmt_inner(anns)
+        stmt.line = anns[0][2] if anns else start.line
+        if anns and stmt.op != "for":
+            # for 以外の文に付けられるのは @assume のみ。
+            # @assume(cond) 文; の形で、前提を文の前に置く。
+            self.check_annotation_placement(anns, "stmt")
+            seq = [Node("assume", [arg], line=ln)
+                   for _n, arg, ln in anns]
+            seq.append(stmt)
+            return Node("seq", [seq], line=stmt.line)
+        if stmt.op == "for":
+            self.check_annotation_placement(anns, "for")
+        return stmt
+
+    def _parse_stmt_inner(self, anns):
         t = self.peek()
         if t.text == "static":
             self.next()
@@ -544,7 +650,8 @@ class Parser:
             return Node("compound", [lhs, Node("num", [], 1)], "+")
         if self.accept("--"):
             return Node("compound", [lhs, Node("num", [], 1)], "-")
-        raise SyntaxError(f"cannot parse statement at {self.peek().text!r}")
+        raise self.error(
+            f"cannot parse statement at {self.peek().text!r}")
 
     # 式: 優先順位はC準拠（?: < | < ^ < & < == < 比較 < シフト < 加減 < 乗除 < 単項）
     def parse_expr(self):
@@ -650,16 +757,33 @@ def is_signed(kind):
 
 
 def resolve_size(size, tune_values=None, consts=None):
-    """型のサイズ指定（数値 / tune_<knob> / const名）を整数に解決する。"""
+    """型のサイズ指定（数値 / tune_<knob> / const名 / 定数式）を解決する。
+
+    size=MR*MC のような式も可（const と tune_<knob> と整数リテラルの
+    四則・ビット演算のみ）。
+    """
     if isinstance(size, str):
-        if size.startswith("tune_"):
+        if size.startswith("tune_") and size.isidentifier():
             knob = size[len("tune_"):]
             if not tune_values or knob not in tune_values:
                 raise ValueError(f"size {size} needs @tune({knob}=[...])")
             return tune_values[knob]
         if consts and size in consts:
             return consts[size]
-        raise ValueError(f"unknown const {size!r} used as a size")
+        # 定数式として評価を試みる
+        env = dict(consts or {})
+        for k, v in (tune_values or {}).items():
+            env[f"tune_{k}"] = v
+        try:
+            expr = Parser(tokenize(size)).parse_expr()
+            value = eval_const_expr(expr, env)
+        except (SyntaxError, ValueError):
+            value = None
+        if value is None:
+            raise ValueError(
+                f"unknown const {size!r} used as a size "
+                "(literal, const, tune_<knob>, or constant expression)")
+        return value
     return size
 
 
@@ -798,6 +922,7 @@ class Codegen:
         # モジュール定数（const NAME = 式）。Program が運んでくる。
         self.consts = dict(getattr(fns, "consts", {}) or {})
         self.check_counter = 0
+        self.warnings = set()   # ビルド機前提などの注意（mainがstderrへ）
         self.var_types = {}      # name -> Type（--check の範囲検査用）
         self.declares = set()    # 使ったintrinsicのdeclare行
         # 関数シグネチャ登録（前方参照・再帰のため先に全部集める）
@@ -930,6 +1055,198 @@ class Codegen:
         return self.meta(f"!{{i32 {lo}, i32 {hi_inclusive + 1}}}")
 
     # ----- 型変換 -----
+    @staticmethod
+    def kind_range(kind):
+        if kind == "i1":
+            return (0, 1)
+        if kind in INT_KINDS:
+            bits, signed = INT_KINDS[kind]
+            if signed:
+                return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+            return (0, (1 << bits) - 1)
+        return None
+
+    def type_range(self, ty):
+        """Type の値域（整数のみ）。vec は要素の値域。"""
+        if ty is None:
+            return None
+        if ty.kind == "int":
+            return (ty.lo, ty.hi)
+        if ty.kind == "vec":
+            return self.type_range(ty.elem)
+        return self.kind_range(self.kind_of(ty))
+
+    def infer_range(self, node):
+        """式ノードの値域を静的に見積もる（分からなければ None）。
+
+        狭い型への暗黙代入の可否判定用。宣言された範囲
+        （int<lo..hi>・clamp_*・キャスト・リテラル）を信頼する。
+        """
+        if not isinstance(node, Node):
+            return None
+        op = node.op
+        if op == "num":
+            return (node.value, node.value)
+        if op == "unary" and node.value == "-":
+            r = self.infer_range(node.args[0])
+            return (-r[1], -r[0]) if r else None
+        if op == "var":
+            if node.value in self.consts:
+                v = self.consts[node.value]
+                return (v, v)
+            if node.value.startswith("tune_") \
+                    and node.value[5:] in self.tune_values:
+                v = self.tune_values[node.value[5:]]
+                return (v, v)
+            ty = self.var_types.get(node.value)
+            if ty is not None:
+                return self.type_range(ty)
+            v = self.env.get(node.value)
+            return self.kind_range(v[1]) if v else None
+        if op == "index":
+            base = node.args[0]
+            if base.op == "var":
+                if base.value in self.statics:
+                    return self.type_range(
+                        leaf_type(self.statics[base.value]))
+                ty = self.var_types.get(base.value)
+                if ty is not None and ty.kind == "ptr" and ty.elem:
+                    return self.type_range(ty.elem)
+            return None
+        if op == "call":
+            name = node.value
+            if name in ("clamp_i8", "clamp_u8", "clamp_i16"):
+                return self.kind_range(name[len("clamp_"):])
+            if name in ("i8", "u8", "i16", "u16", "i32", "u32"):
+                return self.kind_range(name)
+            if name == "u64":
+                return self.kind_range("i64")
+            if name == "cttz":
+                return (0, 64)
+            if name in ("min", "max") and node.args:
+                rs = [self.infer_range(a) for a in node.args]
+                if all(rs):
+                    if name == "min":
+                        return (min(r[0] for r in rs),
+                                min(r[1] for r in rs))
+                    return (max(r[0] for r in rs),
+                            max(r[1] for r in rs))
+                # 片側だけでも上限/下限が決まる場合
+                if name == "min":
+                    his = [r[1] for r in rs if r]
+                    return (None, min(his)) if his else None
+                los = [r[0] for r in rs if r]
+                return (max(los), None) if los else None
+            if name in self.signatures:
+                return self.type_range(self.signatures[name][1])
+            return None
+        if op == "ternary":
+            ra = self.infer_range(node.args[1])
+            rb = self.infer_range(node.args[2])
+            if ra and rb and None not in ra + rb:
+                return (min(ra[0], rb[0]), max(ra[1], rb[1]))
+            return None
+        if op == "binop":
+            oper = node.value
+            ra = self.infer_range(node.args[0])
+            rb = self.infer_range(node.args[1])
+            if oper == "&":
+                for r in (ra, rb):
+                    if r and r[0] == r[1] and r[0] >= 0:
+                        return (0, r[0])
+                return None
+            if not (ra and rb) or None in ra + rb:
+                return None
+            if oper == "+":
+                return (ra[0] + rb[0], ra[1] + rb[1])
+            if oper == "-":
+                return (ra[0] - rb[1], ra[1] - rb[0])
+            if oper == "*":
+                vals = [ra[0] * rb[0], ra[0] * rb[1],
+                        ra[1] * rb[0], ra[1] * rb[1]]
+                return (min(vals), max(vals))
+            if oper == "%" and rb[0] == rb[1] and rb[0] > 0:
+                return (0, rb[0] - 1) if ra[0] >= 0 else \
+                    (-(rb[0] - 1), rb[0] - 1)
+            if oper == ">>" and rb[0] == rb[1] and 0 <= rb[0] < 63:
+                return (ra[0] >> rb[0], ra[1] >> rb[0])
+            if oper == "<<" and rb[0] == rb[1] and 0 <= rb[0] < 63:
+                return (ra[0] << rb[0], ra[1] << rb[0])
+            return None
+        return None
+
+    def coerce_checked(self, val, target_kind, node=None,
+                       target_ty=None, what="assignment"):
+        """暗黙変換。範囲が収まらない整数の切り捨てはエラー。
+
+        明示キャスト u8(x) は coerce を直接使うので切り捨て可。
+        宣言範囲で収まる場合は許可し、--check では実行時にも確かめる。
+        """
+        kind = val[1]
+        # vec: 要素同士で判定
+        if is_vec(target_kind) and is_vec(kind):
+            te, _ = vec_parts(target_kind)
+            se, _ = vec_parts(kind)
+            if te in INT_KINDS and se in INT_KINDS and te != se:
+                tr = self.type_range(target_ty) or self.kind_range(te)
+                sr = self.infer_range(node) or self.kind_range(se)
+                kr, trk = self.kind_range(se), self.kind_range(te)
+                kind_fits = trk[0] <= kr[0] and kr[1] <= trk[1]
+                if not kind_fits and not (
+                        sr and tr and sr[0] is not None
+                        and sr[1] is not None
+                        and tr[0] <= sr[0] and sr[1] <= tr[1]):
+                    raise ValueError(
+                        f"implicit narrowing {kind} -> {target_kind} "
+                        f"in {what} may truncate; use an explicit cast "
+                        f"or clamp_* (saturating)")
+            return self.coerce(val, target_kind)
+        if is_vec(target_kind):
+            # スカラーのスプラット: 要素型に対して判定
+            te, _ = vec_parts(target_kind)
+            return self.coerce(
+                self.coerce_checked(val, te, node, target_ty, what),
+                target_kind)
+        if target_kind in INT_KINDS:
+            if kind in ("float", "double", "fconst"):
+                raise ValueError(
+                    f"implicit float -> {target_kind} conversion in "
+                    f"{what}; use an explicit cast i32(x) etc.")
+            if kind in INT_KINDS or kind == "const" or kind == "i1":
+                tr = self.type_range(target_ty) \
+                    or self.kind_range(target_kind)
+                sr = self.infer_range(node)
+                if sr is None and kind == "const":
+                    sr = (int(val[0]), int(val[0]))
+                if sr is None:
+                    sr = self.kind_range(kind)
+                # 同幅・拡幅でビットが失われない変換は範囲型の前提
+                # （int<lo..hi> への代入等）として許可し、--check の
+                # 範囲検査に任せる。切り捨てが起きる場合だけ、
+                # 宣言範囲で収まることを要求する。
+                kr = self.kind_range(kind) if kind != "const" else sr
+                trk = self.kind_range(target_kind)
+                kind_fits = kr and trk and trk[0] <= kr[0] \
+                    and kr[1] <= trk[1]
+                fits = kind_fits or (sr and tr and sr[0] is not None
+                    and sr[1] is not None
+                    and tr[0] <= sr[0] and sr[1] <= tr[1])
+                if not fits:
+                    src_desc = (f"range {sr[0]}..{sr[1]}"
+                                if sr and None not in sr else kind)
+                    raise ValueError(
+                        f"implicit narrowing ({src_desc}) -> "
+                        f"{target_kind} (range {tr[0]}..{tr[1]}) in "
+                        f"{what} may truncate; use an explicit cast "
+                        f"u8(x)/i8(x) etc. (truncating) or clamp_* "
+                        f"(saturating)")
+                # 宣言範囲に依存して収まる場合は --check で実値も見る
+                if self.check and kind == "i32" and tr \
+                        and not kind_fits:
+                    self.check_range(val[0], tr[0], tr[1],
+                                     f"{what} value")
+        return self.coerce(val, target_kind)
+
     def coerce(self, val, target):
         ssa, kind, scope = val
         if kind == target:
@@ -1095,7 +1412,7 @@ class Codegen:
 
         def find_parallel(x):
             if isinstance(x, Node):
-                if x.op == "for" and any(a == "parallel" for a, _ in x.value[1]):
+                if x.op == "for" and any(a == "parallel" for a, *_ in x.value[1]):
                     calls_in(x.args[2], seeds)
                 for a in x.args:
                     find_parallel(a)
@@ -1184,6 +1501,16 @@ class Codegen:
         self.cur.emit(f"  {ok} = fcmp olt {kind} {r}, {inf}")
         self.gen_check(ok, f"{what} is NaN or Inf (fast premise)")
 
+    def gen_assume(self, expr):
+        """@assume(式): 本番は llvm.assume、--check では実行時検査。"""
+        cond = self.to_bool(self.gen_expr(expr))
+        if self.check:
+            self.gen_check(cond[0],
+                           f"@assume premise in {self.fn_name} is false")
+        else:
+            self.declare("declare void @llvm.assume(i1 noundef)")
+            self.cur.emit(f"  call void @llvm.assume(i1 {cond[0]})")
+
     # ----- ptr の形前提 size=N / padded=P -----
     # size: 実長（要素数）。padded: 実長の先にある確保済みゼロ詰め物の
     # 要素数。読み取りは size+padded 未満まで、書き込みは size 未満まで
@@ -1207,15 +1534,13 @@ class Codegen:
                     raise ValueError(f"duplicate ptr attribute {key}=")
                 seen.add(key)
                 if key == "align":
-                    if not val.isdigit() or int(val) < 1 \
-                            or int(val) & (int(val) - 1):
+                    n = resolve_size(val, self.tune_values, self.consts) \
+                        if not val.isdigit() else int(val)
+                    if n < 1 or n & (n - 1):
                         raise ValueError(
                             f"align must be a power of two, got {val!r}")
                 elif key in ("size", "padded"):
-                    n = int(val) if val.isdigit() else self.consts.get(val)
-                    if n is None:
-                        raise ValueError(
-                            f"ptr {key}={val} is not a literal or const")
+                    n = resolve_size(val, self.tune_values, self.consts)
                     if n < 0:
                         raise ValueError(f"ptr {key} must be >= 0, got {n}")
                     if key == "size":
@@ -1307,9 +1632,10 @@ class Codegen:
     def gen_addr(self, node, write=False):
         """indexノードのアドレスを返す: (ptr_ssa, elem_kind, scope)"""
         base, idx_node = node.args
-        idx = self.coerce(self.gen_expr(idx_node), "i32")[0]
+        idx = self.coerce_checked(self.gen_expr(idx_node), "i32", idx_node, None, "index")[0]
         if base.op == "var" and base.value in self.statics:
             ty = self.statics[base.value]
+            self._addr_elem_ty = ty.elem
             self.check_index(idx, self.type_size(ty),
                              f"static {base.value}")
             gep = self.fresh("gep")
@@ -1325,6 +1651,17 @@ class Codegen:
             self.check_index(idx, self.type_size(inner),
                              f"static {base.args[0].value} row")
         base_val = self.gen_expr(base)
+        self._addr_elem_ty = None
+        if base.op == "var":
+            bty = self.var_types.get(base.value)
+            if bty is not None and bty.kind == "ptr":
+                self._addr_elem_ty = bty.elem
+            elif base.op == "index":
+                pass
+        if base.op == "index" and base.args[0].op == "var" \
+                and base.args[0].value in self.statics:
+            self._addr_elem_ty = leaf_type(
+                self.statics[base.args[0].value])
         self.check_ptr_index(base_val[0], idx, 1, write,
                              "ptr" if not write else "ptr write")
         elem = base_val[1].removeprefix("ptr_")
@@ -1375,7 +1712,7 @@ class Codegen:
             if base.op == "var" and base.value in self.statics \
                     and self.statics[base.value].elem.kind == "array":
                 ty = self.statics[base.value]
-                idx = self.coerce(self.gen_expr(idx_node), "i32")[0]
+                idx = self.coerce_checked(self.gen_expr(idx_node), "i32", idx_node, None, "index")[0]
                 self.check_index(idx, self.type_size(ty), f"static {base.value}")
                 r = self.fresh("row")
                 self.cur.emit(
@@ -1577,6 +1914,18 @@ class Codegen:
     # -march=native 運用）として intrinsic を出す。
     def _has_feature(self, *names):
         if self.target_features is None:
+            # 未指定 = ビルド機ネイティブ前提。intrinsic をそのまま
+            # 出すので、IRは -march=native（同一マシン）か
+            # --target-features 明示でコンパイルすること。対象機能の
+            # ない環境で clang に通すと clang 自体が落ちうる。
+            # フォールバックに切り替わるのは --target-features を
+            # 明示して機能が無い場合（または _fallback 明示版）だけ。
+            self.warnings.add(
+                "--target-features unspecified: emitting x86 intrinsics "
+                f"({', '.join(names)}) assuming the build machine has "
+                "them; compile the IR with -march=native on the same "
+                "machine, or pass --target-features=+... explicitly "
+                "(without the feature it falls back to generic IR)")
             return True
         feats = set(self.target_features.split(","))
         return any(f"+{n}" in feats for n in names)
@@ -1842,7 +2191,7 @@ class Codegen:
                 n = max(1, self.simd_bits // elem_bits(elem))
             else:
                 n = int(name[5:])
-            idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
+            idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             # 詰め物前提があれば実長をはみ出す読み取りもここで許される
             self.check_ptr_index(p[0], idx, n, False, name)
             gep = self.fresh("vgep")
@@ -1860,13 +2209,15 @@ class Codegen:
             # vstore(p, i, v) / vstore_nt: ノンテンポラル（ストリーミング）ストア
             p = self.gen_expr(node.args[0])
             elem = p[1].removeprefix("ptr_")
-            idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
+            idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             v = self.gen_expr(node.args[2])
             if not is_vec(v[1]):
                 raise ValueError("vstore needs vec value")
-            if elem_bits(vec_parts(v[1])[0]) != elem_bits(elem):
+            if vec_parts(v[1])[0] != elem:
                 raise ValueError(
-                    f"vstore element mismatch: ptr elem {elem} vs {v[1]}")
+                    f"vstore element mismatch: ptr elem {elem} vs {v[1]} "
+                    f"(implicit narrowing/sign change is not allowed; "
+                    f"convert the vector explicitly first)")
             # 書き込みは実長内のみ（詰め物への書き込みは前提違反）
             self.check_ptr_index(p[0], idx, vec_parts(v[1])[1], True, name)
             gep = self.fresh("vgep")
@@ -1883,7 +2234,7 @@ class Codegen:
             # prefetch(p, i): 読み取り用・最高局所性ヒント
             p = self.gen_expr(node.args[0])
             elem = p[1].removeprefix("ptr_")
-            idx = self.coerce(self.gen_expr(node.args[1]), "i32")[0]
+            idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             gep = self.fresh("pfgep")
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
@@ -1983,7 +2334,9 @@ class Codegen:
                                 f"padded={have_padded}")
                     arg_strs.append(f"ptr {v[0]}")
                 else:
-                    v = self.coerce(v, self.kind_of(pty))
+                    v = self.coerce_checked(
+                        v, self.kind_of(pty), arg_node, pty,
+                        f"argument {_pname} of {name}")
                     arg_strs.append(f"{llvm_of_kind(self.kind_of(pty))} {v[0]}")
             ret_kind = self.kind_of(ret)
             if ret_kind == "void":
@@ -2009,6 +2362,8 @@ class Codegen:
                 out.add(s.args[0].value)
             elif s.op == "swap":
                 out.update(s.value)
+            elif s.op == "seq":
+                out |= self.assigned_vars(s.args[0])
             elif s.op == "for":
                 out |= self.assigned_vars(s.args[2])
             elif s.op == "if":
@@ -2020,7 +2375,12 @@ class Codegen:
         for s in stmts:
             if self.cur.term is not None:
                 self.cur = self.new_block("dead")
-            self.gen_stmt(s)
+            try:
+                self.gen_stmt(s)
+            except (ValueError, SyntaxError) as e:
+                if getattr(s, "line", 0) and "line " not in str(e):
+                    raise type(e)(f"line {s.line}: {e}") from e
+                raise
 
     def gen_stmt(self, s):
         # tune_<name> は焼き込み定数。書き込みは全てエラー
@@ -2042,12 +2402,20 @@ class Codegen:
         if s.op == "static":
             # グローバルは gen_function 冒頭で宣言済み（関数名で名前空間を分ける）
             return
+        if s.op == "seq":
+            self.gen_block(s.args[0])
+            return
+        if s.op == "assume":
+            self.gen_assume(s.args[0])
+            return
         if s.op == "expr_stmt":
             self.gen_expr(s.args[0])
             return
         if s.op == "decl":
             ty, expr = s.args
-            val = self.coerce(self.gen_expr(expr), self.kind_of(ty))
+            val = self.coerce_checked(
+                self.gen_expr(expr), self.kind_of(ty), expr, ty,
+                f"declaration of {s.value}")
             if ty.kind == "int":
                 self.check_range(val[0], ty.lo, ty.hi,
                                  f"decl {s.value} in {self.fn_name}")
@@ -2071,10 +2439,19 @@ class Codegen:
                             and elem_bits(val[1]) <= elem_bits(old[1])):
                     val = self.coerce(val, old[1])
             ty = self.var_types.get(s.value)
-            if ty is not None and ty.kind == "int":
-                val = self.coerce(val, "i32")
-                self.check_range(val[0], ty.lo, ty.hi,
-                                 f"assign {s.value} in {self.fn_name}")
+            if ty is not None and ty.kind != "ptr":
+                # 型注釈付き変数への代入は宣言型に収まること
+                # （int<lo..hi> は範囲検査、u8 等は切り捨て禁止）
+                if ty.kind == "int":
+                    val = self.coerce_checked(
+                        val, "i32", s.args[0], ty,
+                        f"assignment to {s.value}")
+                    self.check_range(val[0], ty.lo, ty.hi,
+                                     f"assign {s.value} in {self.fn_name}")
+                else:
+                    val = self.coerce_checked(
+                        val, self.kind_of(ty), s.args[0], ty,
+                        f"assignment to {s.value}")
             self.env[s.value] = val
             return
         if s.op == "tuple_assign":
@@ -2086,7 +2463,10 @@ class Codegen:
             return
         if s.op == "store":
             addr, elem, scope = self.gen_addr(s.args[0], write=True)
-            val = self.coerce(self.gen_expr(s.args[1]), elem)
+            elem_ty = getattr(self, "_addr_elem_ty", None)
+            val = self.coerce_checked(
+                self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
+                "store to array/pointer element")
             align = align_of(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
@@ -2130,7 +2510,10 @@ class Codegen:
                     self.gen_expr(s.args[0])
                 self.cur.term = "  ret void"
                 return
-            val = self.coerce(self.gen_expr(s.args[0]), self.ret_kind)
+            val = self.coerce_checked(
+                self.gen_expr(s.args[0]), self.ret_kind, s.args[0],
+                getattr(self, "ret_type", None),
+                f"return from {self.fn_name}")
             if getattr(self, "ret_type", None) is not None \
                     and self.ret_type.kind == "int":
                 self.check_range(val[0], self.ret_type.lo, self.ret_type.hi,
@@ -2222,10 +2605,13 @@ class Codegen:
 
     def gen_for(self, s):
         var, anns, inclusive = s.value
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
         if var in self.consts:
             raise ValueError(
                 f"loop variable {var} collides with const {var}")
-        if any(a == "parallel" for a, _ in anns):
+        if any(a == "parallel" for a, *_ in anns):
             self.gen_parallel_for(s)
             return
         lo_node, hi_node, body = s.args
@@ -2235,7 +2621,7 @@ class Codegen:
         # @unroll 明示時はそちらを優先。入れ子の積で膨張を抑える。
         auto_unroll = False
         if not self.check and not any(
-                a in ("simd", "unroll") for a, _ in anns) \
+                a in ("simd", "unroll") for a, *_ in anns) \
                 and (mentions_const(lo_node, self.consts)
                      or mentions_const(hi_node, self.consts)):
             merged = dict(self.consts)
@@ -2249,8 +2635,8 @@ class Codegen:
                     and self._unroll_factor * trip <= 512
                 if auto_unroll:
                     auto_unroll = trip
-        lo = self.coerce(self.gen_expr(lo_node), "i32")[0]
-        hi = self.coerce(self.gen_expr(hi_node), "i32")[0]
+        lo = self.coerce_checked(self.gen_expr(lo_node), "i32", lo_node, None, "loop bound")[0]
+        hi = self.coerce_checked(self.gen_expr(hi_node), "i32", hi_node, None, "loop bound")[0]
         if self.check:
             # ループ範囲前提: 回数が負にならないこと
             end = hi
@@ -2333,7 +2719,7 @@ class Codegen:
             # const 決め打ちの定数回数ループは完全展開
             loop_props.append(f"!{{!\"llvm.loop.unroll.enable\"}}")
             loop_props.append(f"!{{!\"llvm.loop.unroll.full\"}}")
-        for name, arg in ([] if self.check else anns):
+        for name, arg, *_ in ([] if self.check else anns):
             if name == "tune" and isinstance(arg, dict):
                 # @tune(unroll=[...]) 等は選択値をメタデータに焼き込む
                 if "unroll" in arg:
@@ -2480,6 +2866,10 @@ class Codegen:
                         if n not in locals_:
                             raise ValueError(
                                 "unknown variable(s) in @parallel loop: " + n)
+                elif s.op == "seq":
+                    locals_ = walk_block(s.args[0], locals_)
+                elif s.op == "assume":
+                    walk_expr(s.args[0], locals_)
                 elif s.op == "store":
                     walk_expr(s.args[0], locals_)
                     walk_expr(s.args[1], locals_)
@@ -2489,7 +2879,7 @@ class Codegen:
                     raise ValueError(
                         "return inside @parallel loop is not supported")
                 elif s.op == "for":
-                    if any(a == "parallel" for a, _ in s.value[1]):
+                    if any(a == "parallel" for a, *_ in s.value[1]):
                         raise ValueError(
                             "nested @parallel is not supported")
                     walk_expr(s.args[0], locals_)
@@ -2550,9 +2940,12 @@ class Codegen:
         var, anns, inclusive = s.value
         lo_node, hi_node, body = s.args
         hint = 0
-        for a, arg in anns:
+        for a, arg, *_ in anns:
             if a == "parallel" and arg and arg.isdigit():
                 hint = int(arg)
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
         captures = self._parallel_captures(var, body)
         ctx_ty, ctx_size = self._ctx_layout(captures)
         self.parallel_counter += 1
@@ -2560,7 +2953,7 @@ class Codegen:
         self.used_parallel = True
         self.pending_parallel.append({
             "name": worker, "var": var, "body": body,
-            "anns": [(a, arg) for a, arg in anns if a != "parallel"],
+            "anns": [(a, arg, ln) for a, arg, ln in anns if a not in ("parallel", "assume")],
             "captures": [(n, kind, scope, ext)
                          for n, _ssa, kind, scope, ext in captures],
             "ctx_ty": ctx_ty, "statics": dict(self.statics),
@@ -2571,8 +2964,8 @@ class Codegen:
         self.declare("declare ptr @llvm.stacksave.p0()")
         self.declare("declare void @llvm.stackrestore.p0(ptr)")
 
-        lo = self.coerce(self.gen_expr(lo_node), "i32")[0]
-        hi = self.coerce(self.gen_expr(hi_node), "i32")[0]
+        lo = self.coerce_checked(self.gen_expr(lo_node), "i32", lo_node, None, "loop bound")[0]
+        hi = self.coerce_checked(self.gen_expr(hi_node), "i32", hi_node, None, "loop bound")[0]
         end = hi
         if inclusive:
             end = self.fresh("par.end")
@@ -3142,7 +3535,7 @@ finish:
         self.static_symbols = {}
         self.ret_kind = self.kind_of(ret)
         self.ret_type = ret
-        self.fast_math = any(a == "fastmath" for a, _ in anns) \
+        self.fast_math = any(a == "fastmath" for a, *_ in anns) \
             or any(self._type_has_fast(pty) for _n, pty in params) \
             or self._type_has_fast(ret) or self._body_has_fast(body)
         for s in body:
@@ -3188,7 +3581,9 @@ finish:
                                for a in pty.attrs)
                 for a in pty.attrs:
                     if a.startswith("align="):
-                        attrs.append(f"align {a.split('=')[1]}")
+                        av = a.split("=", 1)[1]
+                        attrs.append(
+                            f"align {resolve_size(av, self.tune_values, self.consts) if not av.isdigit() else av}")
                     elif a in ("mut", "write", "fast") \
                             or a.startswith(("size=", "padded=")):
                         pass   # Dragster側の前提。LLVM属性に変換する
@@ -3243,8 +3638,11 @@ finish:
                             ok, f"param {pname} of {name} is null")
                     for a in pty.attrs:
                         if a.startswith("align="):
+                            av = a.split("=", 1)[1]
                             self.check_align(
-                                f"%{pname}", int(a.split("=")[1]),
+                                f"%{pname}",
+                                resolve_size(av, self.tune_values,
+                                             self.consts),
                                 f"param {pname} of {name}")
                     if "noalias" in pty.attrs:
                         noalias_ptrs.append(pname)
@@ -3252,9 +3650,17 @@ finish:
                     self.check_finite(self.env[pname],
                                       f"param {pname} of {name}")
             # noalias は範囲（extent）が分からないため基底ポインタの
-            # 相異だけ検査する（部分的な検査。重なり全体は見られない）
+            # 相異だけ検査する（部分的な検査。重なり全体は見られない）。
+            # ただし両方とも読み取り専用（mut/write なし）同士の重なりは
+            # 害がないので許す（dot(x, x) のような使い方）。
+            writable = {pname: any(a in ("mut", "write", "writeonly")
+                                    for a in pty.attrs)
+                        for pname, pty in params if pty.kind == "ptr"}
             for i in range(len(noalias_ptrs)):
                 for j in range(i + 1, len(noalias_ptrs)):
+                    if not writable.get(noalias_ptrs[i]) \
+                            and not writable.get(noalias_ptrs[j]):
+                        continue
                     ok = self.fresh("check.noalias")
                     self.cur.emit(
                         f"  {ok} = icmp ne ptr %{noalias_ptrs[i]}, "
@@ -3269,6 +3675,11 @@ finish:
                     size, padded = self.ptr_premise(pty)
                     if size is not None:
                         self.check_padding_zero(pname, pty, size, padded)
+        # @assume(式)（関数注釈）: 入口で前提を宣言する。
+        # --check では実行時検査になる。
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
         # 前提宣言: 範囲をllvm.assumeでも明示（range属性の二重化）。
         # checkモードでは検査を最適化で消させないため付けない。
         for pname, pty in ([] if self.check else params):
@@ -3283,9 +3694,15 @@ finish:
                 else "  unreachable"
 
         fn_attrs = ["nounwind", "willreturn", "mustprogress"]
-        if any(a == "hot" for a, _ in anns):
+        if any(a == "hot" for a, *_ in anns):
             fn_attrs.append("hot")
-        if any(a == "inline" for a, _ in anns):
+        if any(a == "cold" for a, *_ in anns):
+            fn_attrs.append("cold")
+        if any(a == "pure" for a, *_ in anns):
+            # 副作用なし前提。メモリ読みはありうるので memory(read)。
+            # 書き込み・static更新・並列実行をする関数に付けたら嘘になる。
+            fn_attrs.append("memory(read)")
+        if any(a == "inline" for a, *_ in anns):
             fn_attrs.append("alwaysinline")
         fn_attrs.extend(self.target_attrs())
         if self.check or ret.kind == "void":
@@ -3313,6 +3730,8 @@ finish:
         while self.pending_parallel:
             fn_texts.append(self.gen_parallel_worker(self.pending_parallel.pop(0)))
         out = []
+        for w in sorted(self.warnings):
+            out.append(f"; dragster warning: {w}")
         out.append('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-'
                    'i64:64-i128:128-f80:128-n8:16:32:64-S128"')
         out.append('target triple = "x86_64-pc-linux-gnu"')
@@ -3403,15 +3822,25 @@ def main():
     src_path = rest[0] if len(rest) > 0 else "lev.dsr"
     with open(src_path) as f:
         src = f.read()
-    fns = Parser(tokenize(src)).parse_program()
+    try:
+        fns = Parser(tokenize(src)).parse_program()
+    except (SyntaxError, ValueError) as e:
+        raise SystemExit(f"{src_path}: error: {e}") from e
     if list_tunes:
         print(json.dumps(collect_tunes(fns), ensure_ascii=False))
         return
     out_path = rest[1] if len(rest) > 1 else "lev.ll"
-    ir = Codegen(fns, simd_bits=simd_bits, check=check,
-                 target_cpu=target_cpu, target_features=target_features,
-                 prefer_vector_width=prefer_vector_width,
-                 tune_values=tune_values).generate()
+    try:
+        cg = Codegen(fns, simd_bits=simd_bits, check=check,
+                     target_cpu=target_cpu,
+                     target_features=target_features,
+                     prefer_vector_width=prefer_vector_width,
+                     tune_values=tune_values)
+        ir = cg.generate()
+    except (SyntaxError, ValueError) as e:
+        raise SystemExit(f"{src_path}: error: {e}") from e
+    for w in sorted(getattr(cg, "warnings", ())):
+        print(f"warning: {w}", file=sys.stderr)
     with open(out_path, "w") as f:
         f.write(ir)
     print(f"{src_path} -> {out_path}")
