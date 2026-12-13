@@ -23,7 +23,9 @@
   またがず、かつ平均改善率が最小効果（既定1%）以上のときだけ採用。
 - 有意に速い候補が無ければ既定のまま（速いふりをしない）。
 - 判定が付いた候補から順に打ち切る（逐次判定。SPRTと同じ考え方で、
-  無駄な計測をしない）。
+  無駄な計測をしない）。ただし毎ラウンド判定すると誤採用率が名目
+  水準を超えるため、判定回数（looks = max_rounds-min_rounds+1）で
+  alphaを割る alpha spending（Bonferroni型）で補正する。
 - 意味のない候補（対象配列より大きいprefetch距離等）は対象登録簿の
   knob_limits で最初から除外する。
 """
@@ -367,6 +369,18 @@ def paired_decision(diffs, default_mean, alpha=0.05, min_effect=0.01):
             "ci": [lo, hi], "improvement": improvement}
 
 
+def alpha_per_look(alpha, min_rounds, max_rounds):
+    """逐次判定の alpha spending（Bonferroni型）。
+
+    min_rounds..max_rounds の各ラウンドで判定する（最大 looks 回）と、
+    毎回水準 alpha で判定した場合の誤採用率は名目水準を超える。
+    1回あたり alpha/looks に割ることで、全体の誤採用率を alpha 以下に
+    抑える（保守的だが単純で、候補数分のBonferroniと併用できる）。
+    """
+    looks = max(1, max_rounds - min_rounds + 1)
+    return alpha / looks
+
+
 def filter_knobs(knobs, spec):
     """knob_limits で意味のない候補を除外する。(絞ったknobs, 除外記録)"""
     limits = spec.get("knob_limits", {})
@@ -534,8 +548,11 @@ def run_target(args):
             raise SystemExit("default candidate failed verification")
         challengers = [b for b in built
                        if b["tune"] != default_combo and b["verified"]]
-        # 多候補の同時判定は Bonferroni 補正で水準を分ける
-        alpha_each = args.alpha / max(1, len(challengers))
+        # 多候補の同時判定は Bonferroni 補正で水準を分ける。
+        # さらに逐次判定の回数分 alpha spending で割る（誤採用率抑制）。
+        alpha_each = alpha_per_look(
+            args.alpha / max(1, len(challengers)),
+            args.min_rounds, args.max_rounds)
 
         # 交互計測: ラウンドごとに既定と候補を対で測り、順序も入れ替える。
         # 判定が付いた候補は打ち切る（逐次判定）。

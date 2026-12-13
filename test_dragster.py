@@ -24,7 +24,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
-from tune import filter_knobs, paired_decision, t_quantile  # noqa: E402
+from tune import alpha_per_look, filter_knobs, paired_decision, t_quantile  # noqa: E402
 
 
 def compile_src(src, check=False, **kw):
@@ -226,6 +226,16 @@ if d["decision"] != "reject":
     FAILED.append("paired tiny effect")
 # 遅い候補 -> 棄却
 d = paired_decision([0.5, 0.4, 0.6, 0.5, 0.45, 0.55], 10.0)
+
+# alpha spending: 判定回数で割る（looks=10で alpha/10）
+assert abs(alpha_per_look(0.05, 6, 15) - 0.005) < 1e-12
+assert alpha_per_look(0.05, 6, 6) == 0.05
+# 補正後は同じ差でも採用されにくくなる（境界ケース）
+border = [-0.30, -0.05, -0.28, -0.02, -0.25, -0.08]
+d_loose = paired_decision(border, 10.0, alpha=0.05)
+d_strict = paired_decision(border, 10.0, alpha=alpha_per_look(0.05, 6, 15))
+assert d_strict["ci"][1] > d_loose["ci"][1]  # 区間が広がる
+print("alpha spending ok")
 if d["decision"] != "reject":
     FAILED.append("paired slower")
 else:

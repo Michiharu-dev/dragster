@@ -16,6 +16,11 @@
 //   __attribute__((hot))              … @hot
 // 並列版は OpenMP にも同じ前提を書く（assume_aligned + omp simd）。
 //
+// 単スレッドC++関数は noinline にする。staticのままだと計測ループに
+// インライン展開され、外部関数呼び出しのDragster側と条件が揃わず
+// C++側が約1割遅く見える（2026-12-13検証: clang前提dotは
+// インライン時約3.73ms、別TU/noinlineで約3.34ms、Dragsterと同等）。
+//
 // 計測はプロセスを分ける（DragsterプールとOpenMPプールのスピン待ちが
 // CPUを取り合うため）:
 //   ./bench_premise dragster   # Dragster + 前提なしC++
@@ -94,14 +99,14 @@ struct Aligned {
 #endif
 
 // ---- 前提なしC++（既存ベンチ相当: __restrict__ のみ） ----
-__attribute__((hot))
+__attribute__((hot,noinline))
 static float dot_cpp(const float* __restrict__ a,
                      const float* __restrict__ b, int n) {
     float sum = 0.0f;
     for (int i = 0; i < n; i++) sum += a[i] * b[i];
     return sum;
 }
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void matvec_cpp(const float* __restrict__ w,
                        const float* __restrict__ x,
                        const float* __restrict__ bias,
@@ -113,7 +118,7 @@ static void matvec_cpp(const float* __restrict__ w,
         y[r] = sum > 0.0f ? sum : 0.0f;
     }
 }
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void saxpy_cpp(float alpha, const float* __restrict__ x,
                       float* __restrict__ y, int n) {
     for (int i = 0; i < n; i++) {
@@ -123,7 +128,7 @@ static void saxpy_cpp(float alpha, const float* __restrict__ x,
 }
 
 // ---- 前提C++（Dragsterと同じ前提を全部書く） ----
-__attribute__((hot))
+__attribute__((hot,noinline))
 static float dot_premise(const float* __restrict__ a0,
                          const float* __restrict__ b0, int n) {
     const float* __restrict__ a =
@@ -136,7 +141,7 @@ static float dot_premise(const float* __restrict__ a0,
     for (int i = 0; i < n; i++) sum += a[i] * b[i];
     return sum;
 }
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void matvec_premise(const float* __restrict__ w0,
                            const float* __restrict__ x0,
                            const float* __restrict__ bias0,
@@ -159,7 +164,7 @@ static void matvec_premise(const float* __restrict__ w0,
         y[r] = sum > 0.0f ? sum : 0.0f;
     }
 }
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void saxpy_premise(float alpha, const float* __restrict__ x0,
                           float* __restrict__ y0, int n) {
     const float* __restrict__ x =
@@ -174,7 +179,7 @@ static void saxpy_premise(float alpha, const float* __restrict__ x0,
 }
 
 // ---- 前提C++ + OpenMP並列（@parallel + 前提 相当） ----
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void matvec_premise_omp(const float* __restrict__ w0,
                                const float* __restrict__ x0,
                                const float* __restrict__ bias0,
@@ -198,7 +203,7 @@ static void matvec_premise_omp(const float* __restrict__ w0,
         y[r] = sum > 0.0f ? sum : 0.0f;
     }
 }
-__attribute__((hot))
+__attribute__((hot,noinline))
 static void saxpy_premise_omp(float alpha, const float* __restrict__ x0,
                               float* __restrict__ y0, int n) {
     const float* __restrict__ x =
@@ -347,16 +352,16 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; i++) { a[i] = uf(rng); b[i] = uf(rng); }
         if (do_dragster) {
             bench("dot cpp (no premise)", reps, [&](int r) {
-                double s = 0; for (int i = 0; i < r; i++) s += dot_cpp(a.p, b.p, n); return s; });
+                double s = 0; for (int i = 0; i < r; i++) { const float* p=a.p; asm volatile("" : "+r"(p)); s += dot_cpp(p, b.p, n); } return s; });
             bench("dot dragster", reps, [&](int r) {
-                double s = 0; for (int i = 0; i < r; i++) s += dot(a.p, b.p, n); return s; });
+                double s = 0; for (int i = 0; i < r; i++) { const float* p=a.p; asm volatile("" : "+r"(p)); s += dot(p, b.p, n); } return s; });
             bench("dot dragster simd", reps, [&](int r) {
-                double s = 0; for (int i = 0; i < r; i++) s += dot_simd(a.p, b.p, n); return s; });
+                double s = 0; for (int i = 0; i < r; i++) { const float* p=a.p; asm volatile("" : "+r"(p)); s += dot_simd(p, b.p, n); } return s; });
         } else {
             bench("dot cpp (no premise)", reps, [&](int r) {
-                double s = 0; for (int i = 0; i < r; i++) s += dot_cpp(a.p, b.p, n); return s; });
+                double s = 0; for (int i = 0; i < r; i++) { const float* p=a.p; asm volatile("" : "+r"(p)); s += dot_cpp(p, b.p, n); } return s; });
             bench("dot cpp premise", reps, [&](int r) {
-                double s = 0; for (int i = 0; i < r; i++) s += dot_premise(a.p, b.p, n); return s; });
+                double s = 0; for (int i = 0; i < r; i++) { const float* p=a.p; asm volatile("" : "+r"(p)); s += dot_premise(p, b.p, n); } return s; });
         }
     }
     // ---- ベンチ: matvec 512x512x200（単）/ x500（並列） ----
