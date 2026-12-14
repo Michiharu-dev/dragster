@@ -6,7 +6,7 @@ AMD EPYC 9D25）、clang++ `-O3 -march=native -ffast-math`
 各ベンチを5回実行し、**best〜中央値**の幅で書く（各実行の内部でも
 bestを取るものはその値）。浮動小数点・明示SIMD・前提比較・
 キャッシュサイズ別の各セクションは、C++側を別TU
-（`bench_premise_kernels.cpp`）に分離してDragster側と外部関数
+（`bench/bench_premise_kernels.cpp`）に分離してDragster側と外部関数
 呼び出しの条件を揃え、プロセス分離・tasksetで1CPU固定・
 ウォームアップ1回 + 各7試行で測り直した値
 （best最小値〜median中央値）。VMのCPUクォータ・ノイズで回ごとの振れが
@@ -30,7 +30,7 @@ bestを取るものはその値）。浮動小数点・明示SIMD・前提比較
 ## ベンチマーク（浮動小数点、`examples/nn.dsr` vs C++ -O3 -ffast-math）
 
 C++側も別TUの外部関数呼び出しに揃えて測り直した
-（`bench_premise.cpp` + `bench_premise_kernels.cpp`、下記前提比較と
+（`bench/bench_premise.cpp` + `bench/bench_premise_kernels.cpp`、下記前提比較と
 同じ計測。tasksetで1CPUに固定、プロセス分離、5回実行の
 best最小値〜median中央値）。
 
@@ -62,7 +62,7 @@ saxpyは構造の差で、融合1パスで書いたC++は自動ベクトル化�
 
 参考: dot積の C++ AVX-512 intrinsics版は約3.28〜3.32ms、
 行列ベクトル積の intrinsics版は約3.74〜4.00ms
-（`bench_simd.cpp` 内、3回実行のbest。同一TU内のため
+（`bench/bench_simd.cpp` 内、3回実行のbest。同一TU内のため
 コード配置の影響を含む参考値）。
 saxpy+ReLU 1048576要素×200回はSIMD版 約30.4〜30.7ms、
 ノンテンポラルストア版は約51.5〜52.3msで大幅に逆効果（65536要素でも
@@ -177,7 +177,7 @@ C++自前プール（スピン待ちなし）版は小さい仕事で極端に�
 見られるタイムアウトが数回あり、再実行では完走したため、
 確定値としては載せない。
 
-## ベンチマーク（同じ前提を書いたC++との比較、`bench_premise.cpp`）
+## ベンチマーク（同じ前提を書いたC++との比較、`bench/bench_premise.cpp`）
 
 既存ベンチのC++側は `__restrict__` 程度しか前提を書いていないため、
 Dragsterと同じ前提（`__builtin_assume_aligned(p,64)` / `__restrict__` /
@@ -187,11 +187,11 @@ C++版を用意して比べた。
 
 **訂正（2026-12-13検証）**: 以前ここに書いていた「dot/matvecで
 Dragsterが前提C++より約1割速い」は計測条件の差だった。
-`bench_premise.cpp` のC++関数が `static` で計測ループにインライン
+`bench/bench_premise.cpp` のC++関数が `static` で計測ループにインライン
 展開される一方、Dragster側は外部関数呼び出しで、インライン展開
 されたC++側が約1割遅く見えていた。条件を揃えると差は消える。
 
-その後、C++カーネルを `bench_premise_kernels.cpp`（別TU）に分離し、
+その後、C++カーネルを `bench/bench_premise_kernels.cpp`（別TU）に分離し、
 両側とも外部関数呼び出し・LTOなしで完全に条件を揃えて測り直した
 （この環境: AMD EPYC 9D25、L1d 48KiB / L2 1MiB / L3 32MiB、
 g++ 13.3.0、clang++ 23.1.8。プロセス分離、tasksetで1CPUに固定、
@@ -246,7 +246,7 @@ prefer-vector-width=256）で明示512bit SIMDがどれだけ効くかを、
 明示512bit SIMD（`dot_simd` = `vec<f32,16>`×4acc、`zmm`）の比較。
 参考列に前提C++ネイティブ幅（この環境では512bit）・Dragster自動
 ベクトル化・明示256bit（`dot_simd8` = `vec<f32,8>`×4acc）も並べる。
-全実装とも別TU・外部関数呼び出し（`bench_premise.cpp cache`、
+全実装とも別TU・外部関数呼び出し（`bench/bench_premise.cpp cache`、
 clang++ビルド、プロセス分離、tasksetで1CPUに固定、
 ウォームアップ1回 + 各7試行、5回実行のbest最小値〜median中央値。
 照合は各サイズ・全実装通過）。
@@ -358,7 +358,7 @@ Eytzinger配置（大サイズ）、SIMD線形探索（小〜中サイズ、std:
 基数16bit版はcnt（65536要素）のゼロ初期化が支配的で
 小サイズでは桁違いに遅い（n=16で約77us）。大サイズ専用。
 
-## ベンチマーク（if文: `@likely` / `@branchless`、`bench_if.dsr`）
+## ベンチマーク（if文: `@likely` / `@branchless`、`bench/bench_if.dsr`）
 
 n=65536、best値（ns/要素）、VM実測（2026-12-14）。小さい両辺は
 `s = a[i]>0 ? s*3+a[i] : s*5-a[i]` 型の依存チェーン、重い両辺は

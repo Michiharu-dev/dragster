@@ -1,5 +1,5 @@
 // Dragster: サイズ決め打ち（const）+ 詰め物前提（padded）の第1層風カーネル
-// 合成データ専用ベンチ。照合・計測は bench_nn_int8_const.cpp。
+// 合成データ専用ベンチ。照合・計測は bench/bench_nn_int8_const.cpp。
 //
 // 形は const で決め打ちする: 入力 u8[IN] × 重み i8[OUT][IN] + bias -> i32[OUT]。
 //   - const 参照の定数回数ループは完全展開メタデータが付き、

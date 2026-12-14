@@ -2,7 +2,7 @@
 // 前提: ポインタは64バイト整列、重ならない、入力は有限（NaN/Infなし）。
 // vload/vstore はベクトル幅整列を前提とする（境界・整列チェックなし）。
 // matvec_relu_simd は cols が16の倍数であることを前提とする（行頭整列のため）。
-// 照合・ベンチは bench_simd.cpp（許容誤差付き）。
+// 照合・ベンチは bench/bench_simd.cpp（許容誤差付き）。
 
 @inline
 fn relu_s(x: f32<fast>) -> f32<fast> {

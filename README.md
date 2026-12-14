@@ -60,15 +60,15 @@
 - `examples/stdlib_import.dsr` — import の使用例（標準ライブラリを
   読み込んでソート+探索）。`examples/stdlib_search_sort.dsr` は
   照合・ベンチ用の import シム
-- `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
-  Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
-  102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の
-  176件照合＋C++/従来版/intrinsics比較ベンチ、`bench_nn_int8.cpp` が
-  int8積和の1600件完全一致照合＋ベンチ、`bench_parallel.cpp` が
+- `bench/bench*.cpp` — ベンチマーク・照合テスト（`bench/bench_dragster.cpp` が
+  Dragster版 vs C++版の2044件照合＋ベンチ、`bench/bench_nn.cpp` が浮動小数点の
+  102件照合（許容誤差付き）＋ベンチ、`bench/bench_simd.cpp` がSIMD版の
+  176件照合＋C++/従来版/intrinsics比較ベンチ、`bench/bench_nn_int8.cpp` が
+  int8積和の1600件完全一致照合＋ベンチ、`bench/bench_parallel.cpp` が
   並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
   OpenMPとの比較はプロセスを分けて計測する。
-  `bench_stdlib.cpp` がサーチ/ソートの12085件完全一致照合＋ベンチ、
-  `bench_premise.cpp` + `bench_premise_kernels.cpp` が
+  `bench/bench_stdlib.cpp` がサーチ/ソートの12085件完全一致照合＋ベンチ、
+  `bench/bench_premise.cpp` + `bench/bench_premise_kernels.cpp` が
   「同じ前提を書いたC++」との比較とキャッシュサイズ別dot
   （256bit自動ベクトル化 vs 明示512bit SIMD）。C++カーネルは
   別TUに置き、Dragster側と外部関数呼び出しの条件を揃える）

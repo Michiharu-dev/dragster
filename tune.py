@@ -74,7 +74,7 @@ TARGETS = {
     "nn_simd": {
         "src": "examples/nn_simd.dsr",
         "extra_srcs": ["examples/nn.dsr"],
-        "harness": "bench_simd.cpp",
+        "harness": "bench/bench_simd.cpp",
         "score_label": "dot dragster tuned",
         "verify": r"verify: 176 cases OK",
         # ベクトル幅と足し込み本数は組で探索する（対だけ測る）

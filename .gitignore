@@ -1,2 +1,51 @@
 # ローカル専用の実データ照合データ（実重み由来の中間値）。コミット禁止。
 golden-local/
+
+# ローカル専用（公開しない）
+INTERNAL_SPEC.md
+NITRO_MEMO.md
+banner.jpg
+apps/
+examples/nitro_bench.dsr
+bench_nitro.cpp
+
+# 生成物
+*.ll
+*.o
+*.exe
+__pycache__/
+*.pyc
+
+# bench実行ファイル（ルート／bench/ のどちらでビルドしても除外。
+# ソース bench/*.cpp・bench/*.dsr は対象外）
+/bench_bit
+/bench_fc
+/bench_ir
+/bench_dragster
+/bench_nn
+/bench_nn_check
+/bench_simd
+/bench_nn_int8
+/bench_nn_int8_const
+/bench_parallel
+/bench_premise_clang
+/bench_premise_gcc
+/bench_stdlib
+/bench_if
+/bench_nitro
+/bench/bench
+/bench/bench_bit
+/bench/bench_fc
+/bench/bench_ir
+/bench/bench_dragster
+/bench/bench_nn
+/bench/bench_nn_check
+/bench/bench_simd
+/bench/bench_nn_int8
+/bench/bench_nn_int8_const
+/bench/bench_parallel
+/bench/bench_premise_clang
+/bench/bench_premise_gcc
+/bench/bench_stdlib
+/bench/bench_if
+/bench/bench_nitro

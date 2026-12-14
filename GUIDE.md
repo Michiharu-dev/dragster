@@ -81,12 +81,12 @@ fn sort_and_find(a: ptr<i32, noalias, nonnull, align=64, mut>,
 python3 dragster.py examples/nn.dsr nn.ll
 
 # リンクして実行（C++側の照合・ベンチと一緒に）
-clang++ -O3 -march=native bench_nn.cpp nn.ll -o bench_nn
+clang++ -O3 -march=native bench/bench_nn.cpp nn.ll -o bench_nn
 ./bench_nn
 
 # 前提検査版（デバッグ用。前提を実行時チェックに変えたIR）
 python3 dragster.py --check examples/nn.dsr nn_check.ll
-clang++ -O3 -march=native bench_nn.cpp nn_check.ll -o bench_nn_check
+clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 ./bench_nn_check
 ```
 
@@ -543,7 +543,7 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
 
 ```sh
 python3 dragster.py --check examples/nn.dsr nn_check.ll
-clang++ -O3 -march=native bench_nn.cpp nn_check.ll -o bench_nn_check
+clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 ./bench_nn_check
 ```
 

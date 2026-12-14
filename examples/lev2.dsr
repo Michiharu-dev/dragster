@@ -1,6 +1,6 @@
 // Dragster: ビット並列Levenshtein (Myers/Hyyro法, マルチワード)
 // 前提: n, m in [0, 4096]。前提が嘘なら未定義動作。
-// 標準ライブラリ最速実装の初期装備候補。照合は bench_dragster.cpp。
+// 標準ライブラリ最速実装の初期装備候補。照合は bench/bench_dragster.cpp。
 
 @hot
 fn lev_bit(a: ptr<noalias, nonnull>, n: int<0..4096>,

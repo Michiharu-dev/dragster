@@ -1,5 +1,5 @@
 // Dragster形式の例: Levenshtein距離
-// これがトランスパイルされて bench.cpp の lev_fast になる
+// これがトランスパイルされて bench/bench.cpp の lev_fast になる
 
 @hot
 fn lev(a: ptr<noalias, nonnull>, n: int<0..4096>,

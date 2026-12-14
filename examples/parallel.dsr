@@ -2,7 +2,7 @@
 // 前提: イテレーション間に依存がない。チェックはしない。嘘なら未定義動作。
 // スレッド数: 環境変数 DRAGSTER_THREADS > @parallel(N) > オンラインCPU数。
 // 静的分割で、メインスレッドも chunk 0 を実行する。
-// 照合・ベンチは bench_parallel.cpp（許容誤差付き）。
+// 照合・ベンチは bench/bench_parallel.cpp（許容誤差付き）。
 
 @inline
 fn relu_p(x: f32<fast>) -> f32<fast> {
