@@ -39,6 +39,9 @@
   fn main の2形と末尾returnなし=0、文字列リテラルの静的定数・
   共有・readonly・--check 境界、examples/hello.dsr を
   dragster.py -> clang でリンクして実行）
+- コンパイラドライバー（-o OUT FILE... で実行ファイルまで。
+  hello単体 / lev+bench_fc / g++版、#include <x.dsr> と生成
+  ヘッダー、clang無し・18未満エラー、--tune 実測選択とキャッシュ）
 - 対象LLVM版 --llvm-version（既定は clang --version から判定。
   captures(none) は21以降・20以下は nocapture、range 属性は
   19以降・18は llvm.assume 代替、17以下はエラー。
@@ -56,7 +59,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dragster import (Codegen, Parser, collect_tunes,  # noqa: E402
-                      load_program, parse_clang_version, tokenize)
+                      dsr_header_text, load_program,
+                      parse_clang_version, tokenize)
 from tune import (alpha_per_look, filter_knobs, make_combos,  # noqa: E402
                   paired_decision, t_quantile)
 
@@ -2162,6 +2166,196 @@ with tempfile.TemporaryDirectory() as td:
         else:
             FAILED.append(f"CLI {_bad}")
             print(f"FAIL CLI {_bad} rc={_r.returncode} err={_r.stderr}")
+
+
+# --- コンパイラドライバー（-o OUT FILE...） ---
+# hello.dsr 単体 / lev.dsr+bench_fc.cpp / g++ 版の3通りと、
+# #include <x.dsr> 経由（生成ヘッダー）、clang 無し・18未満の
+# エラー、--tune 実測選択とキャッシュを回す。
+_lev_fns = load_program(os.path.join(_here, "examples", "lev.dsr"))
+_header = dsr_header_text(_lev_fns, "lev.dsr")
+if 'extern "C" {' in _header and "#ifdef __cplusplus" in _header \
+        and "int lev(const char* __restrict__ a, int n, " \
+            "const char* __restrict__ b, int m);" in _header:
+    print("ok: driver header text for lev.dsr")
+else:
+    FAILED.append("driver header text")
+    print(f"FAIL driver header text:\n{_header}")
+if os.path.exists(_CLANG_C):
+    with tempfile.TemporaryDirectory() as td:
+        def _driver(name, args, env=None):
+            cmd = [sys.executable, os.path.join(_here, "dragster.py")] \
+                + args
+            full_env = dict(os.environ)
+            if env:
+                full_env.update(env)
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=300, env=full_env)
+
+        # 1. hello.dsr 単体
+        _exe = os.path.join(td, "hello")
+        _r = _driver("hello", ["-o", _exe,
+                               os.path.join(_here, "examples",
+                                            "hello.dsr")])
+        _run = subprocess.run([_exe, "a"], capture_output=True,
+                              text=True, timeout=60) \
+            if _r.returncode == 0 else None
+        if _run and _run.returncode == 0 \
+                and "hello, Dragster" in _run.stdout \
+                and "argc=2" in _run.stdout:
+            print("ok: driver hello.dsr standalone")
+        else:
+            FAILED.append("driver hello")
+            print(f"FAIL driver hello rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # 2. lev.dsr + bench_fc.cpp（明示入力）
+        _exe = os.path.join(td, "bench_fc")
+        _r = _driver("lev+bench_fc",
+                     ["-o", _exe,
+                      os.path.join(_here, "examples", "lev.dsr"),
+                      os.path.join(_here, "bench", "bench_fc.cpp")])
+        _run = subprocess.run([_exe], capture_output=True, text=True,
+                              timeout=120) if _r.returncode == 0 else None
+        if _run and _run.returncode == 0 \
+                and "verify: 500 cases OK" in _run.stdout:
+            print("ok: driver lev.dsr + bench_fc.cpp")
+        else:
+            FAILED.append("driver lev+bench_fc")
+            print(f"FAIL driver lev+bench_fc rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # 3. g++ 版（.ll は clang -c で .o、リンクは g++）
+        if shutil.which("g++"):
+            _exe = os.path.join(td, "bench_gcc")
+            _r = _driver("g++", ["--cxx=g++", "-v", "-o", _exe,
+                                 os.path.join(_here, "examples",
+                                              "lev.dsr"),
+                                 os.path.join(_here, "bench",
+                                              "bench_fc.cpp")])
+            _run = subprocess.run([_exe], capture_output=True,
+                                  text=True, timeout=120) \
+                if _r.returncode == 0 else None
+            if _run and _run.returncode == 0 \
+                    and "verify: 500 cases OK" in _run.stdout \
+                    and "clang" in _r.stderr and " -c " in _r.stderr \
+                    and "g++" in _r.stderr:
+                print("ok: driver lev.dsr + bench_fc.cpp with g++")
+            else:
+                FAILED.append("driver g++")
+                print(f"FAIL driver g++ rc={_r.returncode} "
+                      f"err={_r.stderr}")
+        # #include <lev.dsr> 経由（生成ヘッダーを -I で通す）
+        _main_cpp = os.path.join(td, "main.cpp")
+        with open(_main_cpp, "w") as _f:
+            _f.write('#include <lev.dsr>\n#include <cstdio>\n'
+                     '#include <cstring>\n'
+                     'int main() { const char* a = "kitten";\n'
+                     '  const char* b = "sitting";\n'
+                     '  std::printf("lev=%d\\n", lev(a, '
+                     '(int)std::strlen(a), b, '
+                     '(int)std::strlen(b)));\n  return 0; }\n')
+        _exe = os.path.join(td, "inc")
+        _r = _driver("include", ["-o", _exe, _main_cpp,
+                                 "-I" + os.path.join(_here,
+                                                     "examples")])
+        _run = subprocess.run([_exe], capture_output=True, text=True,
+                              timeout=60) if _r.returncode == 0 else None
+        if _run and _run.returncode == 0 \
+                and _run.stdout.strip() == "lev=3":
+            print("ok: driver #include <lev.dsr>")
+        else:
+            FAILED.append("driver include")
+            print(f"FAIL driver include rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # include 先が無ければ分かるエラー
+        _r = _driver("include missing", ["-o", os.path.join(td, "x"),
+                                         _main_cpp])
+        if _r.returncode != 0 and "#include <lev.dsr> not found" \
+                in _r.stderr:
+            print("ok: driver include-not-found error")
+        else:
+            FAILED.append("driver include missing")
+            print(f"FAIL driver include missing rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # clang が無い / 18未満は分かるエラー
+        _hello = os.path.join(_here, "examples", "hello.dsr")
+        _r = _driver("no clang",
+                     ["-o", os.path.join(td, "x"), _hello],
+                     env={"DRAGSTER_CLANG": "/nonexistent/clang"})
+        if _r.returncode != 0 and "clang not found" in _r.stderr \
+                and ">= 18" in _r.stderr:
+            print("ok: driver clang-not-found error")
+        else:
+            FAILED.append("driver no clang")
+            print(f"FAIL driver no clang rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        _fake = os.path.join(td, "fake-clang")
+        with open(_fake, "w") as _f:
+            _f.write('#!/bin/sh\necho "clang version 17.0.0"\n')
+        os.chmod(_fake, 0o755)
+        _r = _driver("old clang",
+                     ["-o", os.path.join(td, "x"), _hello],
+                     env={"DRAGSTER_CLANG": _fake})
+        if _r.returncode != 0 and "LLVM 17, too old" in _r.stderr:
+            print("ok: driver old-clang error")
+        else:
+            FAILED.append("driver old clang")
+            print(f"FAIL driver old clang rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # --tune: 実測選択 + キャッシュ（2回目はキャッシュ）
+        _k_dsr = os.path.join(td, "k.dsr")
+        with open(_k_dsr, "w") as _f:
+            _f.write(
+                'extern fn printf(fmt: ptr<u8>, ...) -> i32\n'
+                '@tune(block=[1, 4])\n'
+                'fn work(n: int<0..1048576>) -> f32 {\n'
+                '    static buf: array<f32, 65536>\n'
+                '    s: f32 = 0.0\n'
+                '    for i in 0..n {\n'
+                '        buf[i] = buf[i] + 1.0\n'
+                '        s += buf[i] * tune_block\n'
+                '    }\n'
+                '    return s\n'
+                '}\n'
+                'fn main() -> i32 {\n'
+                '    total: f32 = 0.0\n'
+                '    for r in 0..200 { total += work(65536) }\n'
+                '    printf("total=%f\\n", total)\n'
+                '    return 0\n'
+                '}\n')
+        _cache = os.path.join(td, "cache")
+        _exe = os.path.join(td, "k")
+        _r1 = _driver("tune", ["--tune", "--cache-dir", _cache,
+                               "-o", _exe, _k_dsr])
+        _run = subprocess.run([_exe], capture_output=True, text=True,
+                              timeout=60) if _r1.returncode == 0 else None
+        _r2 = _driver("tune cached",
+                      ["--tune", "--cache-dir", _cache,
+                       "-o", os.path.join(td, "k2"), _k_dsr])
+        if _run and _run.returncode == 0 \
+                and "total=" in _run.stdout \
+                and "--tune: selected" in _r1.stderr \
+                and os.path.isdir(_cache) \
+                and any(n.startswith("driver-tune-")
+                        for n in os.listdir(_cache)) \
+                and _r2.returncode == 0 \
+                and "cached selection" in _r2.stderr:
+            print("ok: driver --tune measure + cache")
+        else:
+            FAILED.append("driver --tune")
+            print(f"FAIL driver --tune rc1={_r1.returncode} "
+                  f"rc2={_r2.returncode} err1={_r1.stderr} "
+                  f"err2={_r2.stderr}")
+        # --tune でつまみが無ければ既定でビルド
+        _r = _driver("tune no knobs",
+                     ["--tune", "-o", os.path.join(td, "hello2"),
+                      _hello])
+        if _r.returncode == 0 and "no @tune knobs" in _r.stderr:
+            print("ok: driver --tune with no knobs")
+        else:
+            FAILED.append("driver --tune no knobs")
+            print(f"FAIL driver --tune no knobs rc={_r.returncode} "
+                  f"err={_r.stderr}")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

@@ -102,6 +102,14 @@ fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 が
 使える）。実行時の肉抜きは保つ: GC・例外・実行時型情報・境界
 チェックは入れず、文字列は静的定数、extern 呼び出しは素の call
 （可変長の昇格は C の規則通り: f32->f64、小整数->i32）。
+コンパイラドライバー: -o OUT FILE... で実行ファイルまで作る
+（.dsr / .cpp / .c 混在可。.cpp/.c の #include <x.dsr> は x.dsr を
+変換し、extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で
+書き出して -I で渡す。既定は clang/clang++ -O3 -march=native -flto、
+--cxx=g++ では .ll だけ clang -c で .o にして残りは g++。
+--tune（値なし）は @tune 候補を実測選択してからビルドし、選択を
+~/.cache/dragster/ にキャッシュする。clang が無い・18未満はエラー。
+-o 無しの in.dsr out.ll 形式は従来通り）。
 出力IRの対象LLVM版は --llvm-version=N で指定できる（既定は手元の
 clang --version から判定。clang が見つからなければ対応下限の18互換）。
 対応は clang/LLVM 18 以上。版で書き方が変わるものは切り替える:
@@ -114,6 +122,7 @@ captures(none) は LLVM 21 以降のみ（20以下は nocapture）、
 intrinsic）は LLVM 18 で読める形だけを使っている。
 """
 import copy
+import hashlib
 import json
 import os
 import re
@@ -121,6 +130,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 
 # ---------- 対象LLVM版 ----------
@@ -5246,8 +5257,713 @@ finish:
         return "\n".join(out) + "\n"
 
 
+# ---------- コンパイラドライバー ----------
+# `dragster -o OUT FILE...` で実行ファイルまで作る。FILE は .dsr /
+# .cpp/.cc/.cxx/.c / .ll / .o / .a / .so を混ぜられる。.cpp/.c の中の
+# `#include <x.dsr>`（"x.dsr" も可）は x.dsr を探して変換し、
+# extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で書き出して
+# -I で渡すので、C/C++ 側は .dsr を直接 include する形で書ける。
+# 既定は clang/clang++ に -O3 -march=native -flto でまとめて渡す。
+# --cxx=g++ のような非 clang の C++ コンパイラ指定時は、.ll だけ
+# clang -c で .o にし（LTO ビットコードは g++ が読めないため -flto
+# なし）、残りのコンパイルとリンクは指定コンパイラで行う。
+# --tune（値なし）は @tune 候補を tune.py の統計判定で実測選択して
+# からビルドする（選択は ~/.cache/dragster/ にCPUキー付きで保存）。
+# 計測は候補ごとの実行ファイルを繰り返し実行して時間を測る形なので、
+# --tune はベンチマーク的なプログラム向け（実行の副作用も繰り返される）。
+# 従来の `dragster in.dsr out.ll`（-o なし）はそのまま動く。
+
+
+class DriverError(Exception):
+    """ドライバーの利用者向けエラー（分かる言葉で出す）。"""
+
+
+_DRIVER_CXX_EXTS = (".cpp", ".cc", ".cxx", ".c++", ".C")
+_DRIVER_C_EXTS = (".c",)
+_DRIVER_PASS_EXTS = (".ll", ".o", ".a", ".so", ".dylib")
+_INCLUDE_DSR_RE = re.compile(
+    r'^\s*#\s*include\s*[<"]([^>"]+\.dsr)[>"]', re.M)
+
+
+def _resolve_tool(name):
+    """コマンド名/パスを実在する実行ファイルパスに解決する。"""
+    if not name:
+        return None
+    if os.sep in name:
+        return name if os.path.exists(name) else None
+    return shutil.which(name)
+
+
+def _find_clang(cxx=False):
+    """ドライバー用 clang/clang++ を探し (path, version) を返す。
+
+    環境変数 DRAGSTER_CLANG / DRAGSTER_CLANGXX が設定されていれば
+    それだけを使う（見つからなければ黙って代替せずエラー）。
+    無い・18未満は分かる言葉でエラーにする。
+    """
+    env = os.environ.get("DRAGSTER_CLANGXX" if cxx else "DRAGSTER_CLANG")
+    label = "clang++" if cxx else "clang"
+    if env:
+        path = _resolve_tool(env)
+        if path is None:
+            raise DriverError(
+                f"{label} not found: DRAGSTER_{'CLANGXX' if cxx else 'CLANG'}"
+                f"={env!r} does not exist. Dragster needs "
+                f"clang/LLVM >= {MIN_LLVM_VERSION} to build executables; "
+                f"install clang or point the variable at it")
+        candidates = [path]
+    else:
+        candidates = [shutil.which(label),
+                      f"/usr/lib/llvm-23/bin/{label}"]
+        candidates = [c for c in candidates if c and os.path.exists(c)]
+        if not candidates:
+            raise DriverError(
+                f"{label} not found in PATH. Dragster needs "
+                f"clang/LLVM >= {MIN_LLVM_VERSION} to build executables "
+                f"(the .ll-only mode `dragster in.dsr out.ll` works "
+                f"without it). Install clang, or set "
+                f"DRAGSTER_{'CLANGXX' if cxx else 'CLANG'}=/path/to/{label}")
+    path = candidates[0]
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True,
+                           text=True, timeout=10)
+        version = parse_clang_version(r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    if version is None:
+        raise DriverError(
+            f"cannot tell the LLVM version of {path} "
+            f"(`{label} --version` gave no version). Dragster needs "
+            f"clang/LLVM >= {MIN_LLVM_VERSION}")
+    if version < MIN_LLVM_VERSION:
+        raise DriverError(
+            f"{label} at {path} is LLVM {version}, too old: Dragster "
+            f"needs clang/LLVM >= {MIN_LLVM_VERSION}. Install a newer "
+            f"clang, or point DRAGSTER_{'CLANGXX' if cxx else 'CLANG'} "
+            f"at one")
+    return path, version
+
+
+def _check_clang_tool(path, label):
+    """明示指定された clang 系コンパイラの版を確認する。"""
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True,
+                           text=True, timeout=10)
+        version = parse_clang_version(r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    if version is None:
+        raise DriverError(
+            f"cannot tell the LLVM version of {label}={path!r}. "
+            f"Dragster needs clang/LLVM >= {MIN_LLVM_VERSION}")
+    if version < MIN_LLVM_VERSION:
+        raise DriverError(
+            f"{label}={path} is LLVM {version}, too old: Dragster "
+            f"needs clang/LLVM >= {MIN_LLVM_VERSION}")
+    return version
+
+
+_C_SCALAR = {"int": "int", "i8": "int8_t", "u8": "uint8_t",
+             "i16": "int16_t", "u16": "uint16_t", "i32": "int32_t",
+             "u32": "uint32_t", "u64": "uint64_t", "f32": "float",
+             "f64": "double", "void": "void"}
+
+
+def _c_type(ty):
+    """Dragster 型 -> C 型文字列。C で書けない型は None。
+
+    ptr は mut が無ければ const、noalias は __restrict__。
+    要素型なし ptr<...> はバイト列として char* にする（lev の
+    const char* 慣習に合わせる）。vec/array は C 宣言できない。
+    """
+    if ty.kind in _C_SCALAR:
+        return _C_SCALAR[ty.kind]
+    if ty.kind == "ptr":
+        attrs = ty.attrs or []
+        restrict = " __restrict__" if "noalias" in attrs else ""
+        if ty.elem is None:
+            base = "char"
+            const = "" if "mut" in attrs else "const "
+            return f"{const}{base}*{restrict}"
+        inner = _c_type(ty.elem)
+        if inner is None:
+            return None
+        if ty.elem.kind == "ptr":
+            const = "" if "mut" in attrs else "const "
+            return f"{inner} {const}*{restrict}"
+        const = "" if "mut" in attrs else "const "
+        return f"{const}{inner}*{restrict}"
+    return None
+
+
+def dsr_header_text(fns, src_name):
+    """変換した .dsr の extern "C" 宣言ヘッダーを作る。
+
+    定義済み関数だけを宣言する（extern fn は C 側の関数なので出さない。
+    main は入口なので出さない）。vec/array を境界に持つ関数は
+    C で宣言できないので、コメントで理由を残して飛ばす。
+    """
+    lines = [
+        "#pragma once",
+        f"/* generated by dragster from {src_name}; do not edit */",
+        "#include <stdint.h>",
+        "",
+        "#ifdef __cplusplus",
+        'extern "C" {',
+        "#endif",
+        "",
+    ]
+    for fn in fns:
+        params, ret, _body = fn.args
+        name, _anns = fn.value
+        if name == "main":
+            lines.append("/* main: entry point, not declared here */")
+            continue
+        ret_c = _c_type(ret)
+        param_cs = []
+        ok = ret_c is not None
+        for pname, pty in params:
+            pc = _c_type(pty)
+            if pc is None:
+                ok = False
+                break
+            param_cs.append(f"{pc} {pname}")
+        if not ok:
+            lines.append(
+                f"/* {name}: skipped (vec/array at the boundary "
+                f"cannot be declared in C) */")
+            continue
+        lines.append(
+            f"{ret_c} {name}({', '.join(param_cs) or 'void'});")
+    lines += ["", "#ifdef __cplusplus", "}", "#endif", ""]
+    return "\n".join(lines)
+
+
+def _scan_dsr_includes(path):
+    try:
+        with open(path, errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        raise DriverError(f"{path}: error: {e}") from e
+    return _INCLUDE_DSR_RE.findall(text)
+
+
+def _driver_prepare(inputs, extra_flags):
+    """入力を分類し、#include <x.dsr> 先を集めて .dsr を読み込む。"""
+    search_dirs = []
+    it = iter(extra_flags)
+    for flag in it:
+        if flag.startswith("-I") and len(flag) > 2:
+            search_dirs.append(flag[2:])
+        elif flag == "-I":
+            nxt = next(it, None)
+            if nxt:
+                search_dirs.append(nxt)
+    dsr_paths = []          # 実パス重複なし、順序保持
+    dsr_seen = set()
+    native_paths = []       # .cpp/.c/.ll/.o/.a/.so（入力順）
+
+    def add_dsr(path):
+        real = os.path.realpath(path)
+        if real not in dsr_seen:
+            dsr_seen.add(real)
+            dsr_paths.append(path)
+
+    for path in inputs:
+        if not os.path.exists(path):
+            raise DriverError(f"input file not found: {path}")
+        ext = os.path.splitext(path)[1]
+        if ext == ".dsr":
+            add_dsr(path)
+        elif ext in _DRIVER_CXX_EXTS + _DRIVER_C_EXTS + _DRIVER_PASS_EXTS:
+            native_paths.append(path)
+        else:
+            raise DriverError(
+                f"unknown input type {path!r} (want .dsr, .cpp, .c, "
+                f".ll, .o, .a or .so)")
+    # .cpp/.c の #include <x.dsr> を探して変換対象に足す。
+    # 探索順: include するファイルの場所 > カレント > -I 指定 >
+    # 明示入力 .dsr のある場所。
+    explicit_dirs = [os.path.dirname(os.path.abspath(p))
+                     for p in dsr_paths]
+    for path in native_paths:
+        if os.path.splitext(path)[1] not in \
+                _DRIVER_CXX_EXTS + _DRIVER_C_EXTS:
+            continue
+        for inc in _scan_dsr_includes(path):
+            if os.path.isabs(inc):
+                candidates = [inc]
+            else:
+                candidates = [
+                    os.path.join(os.path.dirname(
+                        os.path.abspath(path)), inc),
+                    os.path.join(os.getcwd(), inc)]
+                candidates += [os.path.join(d, inc)
+                               for d in search_dirs + explicit_dirs]
+            found = next((c for c in candidates
+                          if os.path.exists(c)), None)
+            if found is None:
+                raise DriverError(
+                    f"{path}: #include <{inc}> not found "
+                    f"(searched: {', '.join(candidates)}). "
+                    f"Pass the .dsr file explicitly or add -I<dir>")
+            add_dsr(found)
+    # ヘッダーは x.dsr の名前で書き出すので、同名衝突は止める
+    by_base = {}
+    for path in dsr_paths:
+        base = os.path.basename(path)
+        if base in by_base:
+            raise DriverError(
+                f"two .dsr inputs share the name {base!r} "
+                f"({by_base[base]} and {path}); the generated "
+                f"header would collide. Rename one of them")
+        by_base[base] = path
+    programs = {}
+    knobs = {}
+    for path in dsr_paths:
+        try:
+            fns = load_program(path)
+            declared = collect_tunes(fns)
+        except OSError as e:
+            raise DriverError(f"{path}: error: {e}") from e
+        except (SyntaxError, ValueError) as e:
+            raise DriverError(f"{path}: error: {e}") from e
+        programs[path] = (fns, declared)
+        for k, vals in declared.items():
+            if k in knobs and knobs[k] != vals:
+                raise DriverError(
+                    f"conflicting @tune candidates for {k}: "
+                    f"{knobs[k]} vs {vals} (in {path})")
+            knobs[k] = list(vals)
+    return {"inputs": inputs, "dsr_paths": dsr_paths,
+            "native_paths": native_paths, "programs": programs,
+            "knobs": knobs}
+
+
+def _driver_compilers(plan, opts):
+    """使うコンパイラを決める。
+
+    戻り値 dict: clang（.ll 用）, clang_version, link（リンク用）,
+    link_is_clang。--cxx/--cc 明示時はそれを優先する。
+    """
+    has_cxx = any(os.path.splitext(p)[1] in _DRIVER_CXX_EXTS
+                  for p in plan["native_paths"])
+    cxx_opt, cc_opt = opts.get("cxx"), opts.get("cc")
+    link = None
+    link_is_clang = True
+    for label, opt in (("--cxx", cxx_opt), ("--cc", cc_opt)):
+        if opt and _resolve_tool(opt) is None:
+            raise DriverError(
+                f"{label} compiler not found: {opt!r} "
+                f"(not in PATH and not an existing file)")
+    if cxx_opt:
+        link = _resolve_tool(cxx_opt)
+        link_is_clang = "clang" in os.path.basename(link)
+        if link_is_clang:
+            clang, version = link, _check_clang_tool(link, "--cxx")
+            return {"clang": clang, "clang_version": version,
+                    "link": link, "link_is_clang": True}
+    elif has_cxx:
+        link, version = _find_clang(cxx=True)
+        return {"clang": link, "clang_version": version,
+                "link": link, "link_is_clang": True}
+    if cc_opt and not cxx_opt:
+        link = _resolve_tool(cc_opt)
+        link_is_clang = "clang" in os.path.basename(link)
+        if link_is_clang:
+            return {"clang": link,
+                    "clang_version": _check_clang_tool(link, "--cc"),
+                    "link": link, "link_is_clang": True}
+    # 非 clang リンク（g++ 等）か、.dsr/.c のみ: .ll 用 clang が要る
+    clang, version = _find_clang(cxx=False)
+    if link is None:
+        link, link_is_clang = clang, True
+    return {"clang": clang, "clang_version": version,
+            "link": link, "link_is_clang": link_is_clang}
+
+
+def _run_driver_cmd(cmd, verbose):
+    if verbose:
+        print("+ " + " ".join(cmd), file=sys.stderr)
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        raise DriverError(
+            f"compiler failed (exit {r.returncode}): "
+            f"{' '.join(cmd)}")
+
+
+def _driver_build(plan, out, opts, tune_values, compilers=None):
+    """plan を実行ファイル out にビルドする。"""
+    if compilers is None:
+        compilers = _driver_compilers(plan, opts)
+    llvm_version = opts.get("llvm_version")
+    if llvm_version is not None \
+            and llvm_version > compilers["clang_version"]:
+        raise DriverError(
+            f"--llvm-version={llvm_version} is newer than the clang "
+            f"used for building (LLVM {compilers['clang_version']} "
+            f"at {compilers['clang']}); the generated IR might not "
+            f"compile. Drop --llvm-version or use a newer clang")
+    if llvm_version is None:
+        llvm_version = compilers["clang_version"]
+    with tempfile.TemporaryDirectory(prefix="dragster-") as work:
+        ll_paths = []
+        for i, path in enumerate(plan["dsr_paths"]):
+            fns, declared = plan["programs"][path]
+            values = {k: v for k, v in tune_values.items()
+                      if k in declared}
+            simd_bits = opts.get("simd_bits") \
+                or tune_values.get("simd_bits") or 512
+            try:
+                cg = Codegen(
+                    fns, simd_bits=simd_bits, check=opts["check"],
+                    target_cpu=opts.get("target_cpu"),
+                    target_features=opts.get("target_features"),
+                    prefer_vector_width=opts.get(
+                        "prefer_vector_width"),
+                    tune_values=values, llvm_version=llvm_version)
+                ir = cg.generate()
+            except (SyntaxError, ValueError) as e:
+                raise DriverError(f"{path}: error: {e}") from e
+            for w in sorted(getattr(cg, "warnings", ())):
+                print(f"warning: {w}", file=sys.stderr)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            ll_path = os.path.join(work, f"{i}-{stem}.ll")
+            with open(ll_path, "w") as f:
+                f.write(ir)
+            ll_paths.append(ll_path)
+            header_path = os.path.join(work, os.path.basename(path))
+            with open(header_path, "w") as f:
+                f.write(dsr_header_text(fns, os.path.basename(path)))
+        native = plan["native_paths"]
+        extra = opts.get("extra_flags") or []
+        verbose = opts.get("verbose")
+        # 生成ヘッダーの -I は C/C++ 入力があるときだけ付ける
+        # （.dsr 単体だと clang が未使用引数警告を出す）
+        include_flag = [f"-I{work}"] if any(
+            os.path.splitext(p)[1] in _DRIVER_CXX_EXTS + _DRIVER_C_EXTS
+            for p in native) else []
+        if compilers["link_is_clang"]:
+            cmd = [compilers["link"], "-O3", "-march=native", "-flto",
+                   "-pthread"] + include_flag + ll_paths + native \
+                + extra + ["-o", out]
+            _run_driver_cmd(cmd, verbose)
+        else:
+            # g++ 等: .ll は clang -c で .o にし、残りは指定
+            # コンパイラ。-flto のビットコード .o は g++ が読めない
+            # ので .ll 側には付けない。
+            obj_paths = []
+            for ll_path in ll_paths:
+                obj = ll_path[:-3] + ".o"
+                _run_driver_cmd(
+                    [compilers["clang"], "-O3", "-march=native",
+                     "-c", ll_path, "-o", obj], verbose)
+                obj_paths.append(obj)
+            cmd = [compilers["link"], "-O3", "-march=native",
+                   "-pthread"] + include_flag + native + obj_paths \
+                + extra + ["-o", out]
+            _run_driver_cmd(cmd, verbose)
+
+
+def _driver_tune(plan, opts, base_values, compilers):
+    """--tune: @tune 候補を tune.py の統計判定で実測選択する。
+
+    候補ごとの実行ファイルを作って繰り返し実行し、既定候補との
+    対差が有意に速い候補だけ採用する（tune.py の paired_decision）。
+    選択は ~/.cache/dragster/driver-tune-<hash>.json にCPUキー付きで
+    保存し、同じ入力・同じCPUでは再実測しない。
+    戻り値: (tune_values, opts)（target 属性を補った opts）。
+    """
+    knobs = {k: v for k, v in plan["knobs"].items()
+             if k not in base_values}
+    if not knobs:
+        print("--tune: no @tune knobs to measure "
+              "(building the default)", file=sys.stderr)
+        return dict(base_values), opts
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import tune as tune_mod
+    except ImportError as e:
+        raise DriverError(
+            f"--tune needs tune.py next to dragster.py ({e})") from e
+    info = tune_mod.cpu_info()
+    opts = dict(opts)
+    target = tune_mod.target_options(info)
+    for key in ("target_cpu", "target_features",
+                "prefer_vector_width"):
+        if opts.get(key) is None:
+            opts[key] = target.get(key)
+    combos = tune_mod.make_combos(knobs) or [{}]
+    if len(combos) > 64:
+        raise DriverError(
+            f"--tune: {len(combos)} candidates is too many "
+            f"(limit 64; trim @tune candidates)")
+    # キャッシュキー: CPU + 入力内容 + つまみ + ビルド条件
+    digest = hashlib.sha256()
+    digest.update(info["cpu_key"].encode())
+    digest.update(json.dumps(
+        {"knobs": knobs, "base": base_values,
+         "check": opts["check"], "simd_bits": opts.get("simd_bits"),
+         "cxx": opts.get("cxx"), "cc": opts.get("cc"),
+         "extra": opts.get("extra_flags") or [],
+         "target": [opts.get("target_cpu"),
+                    opts.get("target_features"),
+                    opts.get("prefer_vector_width")]},
+        sort_keys=True).encode())
+    for path in plan["dsr_paths"] + plan["native_paths"]:
+        digest.update(os.path.basename(path).encode())
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    cache_dir = opts.get("cache_dir") or os.path.expanduser(
+        "~/.cache/dragster")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(
+        cache_dir, f"driver-tune-{digest.hexdigest()[:16]}.json")
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path) as f:
+                cached = json.load(f)
+            sel = cached.get("selected", {})
+            if cached.get("cpu_key") == info["cpu_key"] and all(
+                    sel.get(k) in vals for k, vals in knobs.items()):
+                print(f"--tune: cached selection {sel} "
+                      f"({cache_path})", file=sys.stderr)
+                return {**base_values, **sel}, opts
+        except (OSError, ValueError):
+            pass    # 壊れたキャッシュは実測し直す
+    default_combo = {k: vals[0] for k, vals in knobs.items()}
+    print(f"--tune: {len(combos)} candidates, knobs={knobs}, "
+          f"default={default_combo} (measuring by running the "
+          f"program repeatedly)", file=sys.stderr)
+    min_rounds, max_rounds = 3, 7
+    with tempfile.TemporaryDirectory(prefix="dragster-tune-") as tmp:
+        built = []
+        for i, combo in enumerate(combos):
+            exe = os.path.join(tmp, f"cand{i}")
+            entry = {"tune": combo, "exe": exe, "scores": [],
+                     "diffs": [], "decision": None, "verified": False}
+            try:
+                _driver_build(plan, exe, opts,
+                              {**base_values, **combo}, compilers)
+            except DriverError as e:
+                print(f"  {combo}: build failed: {e}",
+                      file=sys.stderr)
+                built.append(entry)
+                continue
+            ok, _ms = _time_driver_exe(exe)
+            entry["verified"] = ok
+            if not ok:
+                print(f"  {combo}: run failed verification",
+                      file=sys.stderr)
+            built.append(entry)
+        default_entry = next(
+            (b for b in built if b["tune"] == default_combo), None)
+        if default_entry is None or not default_entry["verified"]:
+            raise DriverError(
+                "--tune: the default candidate failed to build or "
+                "run; fix the program first, then tune")
+        challengers = [b for b in built
+                       if b["tune"] != default_combo and b["verified"]]
+        alpha_each = tune_mod.alpha_per_look(
+            0.05 / max(1, len(challengers)), min_rounds, max_rounds)
+        pending = list(challengers)
+        default_scores = []
+        for rnd in range(max_rounds):
+            if not pending and rnd >= min_rounds:
+                break
+            for cand in list(pending):
+                pair = [(default_entry, "d"), (cand, "c")] \
+                    if rnd % 2 == 0 else [(cand, "c"),
+                                          (default_entry, "d")]
+                times = {}
+                for entry, tag in pair:
+                    ok, ms = _time_driver_exe(entry["exe"])
+                    times[tag] = ms if ok else None
+                if times["d"] is None or times["c"] is None:
+                    cand["verified"] = False
+                    pending.remove(cand)
+                    continue
+                default_scores.append(times["d"])
+                cand["scores"].append(times["c"])
+                cand["diffs"].append(times["c"] - times["d"])
+                if len(cand["diffs"]) >= min_rounds:
+                    d = tune_mod.paired_decision(
+                        cand["diffs"],
+                        sum(default_scores) / len(default_scores),
+                        alpha=alpha_each, min_effect=0.01)
+                    cand["decision"] = d
+                    if d["decision"] != "continue":
+                        pending.remove(cand)
+        for cand in challengers:
+            if cand["decision"] is None and cand["diffs"]:
+                cand["decision"] = tune_mod.paired_decision(
+                    cand["diffs"],
+                    sum(default_scores) / max(1, len(default_scores)),
+                    alpha=alpha_each, min_effect=0.01)
+            d = cand["decision"] or {}
+            print(f"  {cand['tune']}: {d.get('decision')} "
+                  f"n={d.get('n')} improvement={d.get('improvement')}",
+                  file=sys.stderr)
+        adopted = [c for c in challengers
+                   if (c["decision"] or {}).get("decision") == "adopt"]
+        if adopted:
+            chosen = min(
+                adopted,
+                key=lambda c: sum(c["scores"]) / len(c["scores"]))
+            selected = chosen["tune"]
+            selection = "adopted (significantly faster than default)"
+        else:
+            selected = default_combo
+            selection = "default (no candidate significantly faster)"
+    print(f"--tune: selected {selected}: {selection}",
+          file=sys.stderr)
+    record = {"cpu_key": info["cpu_key"], "knobs": knobs,
+              "base": base_values, "selected": selected,
+              "selection": selection,
+              "inputs": [os.path.basename(p) for p in
+                         plan["dsr_paths"] + plan["native_paths"]],
+              "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+              "cached": False}
+    with open(cache_path, "w") as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+    return {**base_values, **selected}, opts
+
+
+def _time_driver_exe(exe):
+    """実行ファイルを1回走らせ (成功か, 所要ms) を返す。"""
+    t0 = time.perf_counter()
+    try:
+        r = subprocess.run([exe], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    ms = (time.perf_counter() - t0) * 1000.0
+    return r.returncode == 0, ms
+
+
+def _parse_driver_args(args):
+    """-o 付きドライバーモードの引数を解釈する。"""
+    opts = {"check": False, "simd_bits": None, "target_cpu": None,
+            "target_features": None, "prefer_vector_width": None,
+            "llvm_version": None, "cxx": None, "cc": None,
+            "tune": False, "cache_dir": None, "verbose": False,
+            "extra_flags": []}
+    tune_values = {}
+    inputs = []
+    out = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+
+        def value(prefix):
+            nonlocal i
+            v = a[len(prefix):].lstrip("=")
+            if not v:
+                if i >= len(args):
+                    raise DriverError(f"{prefix} needs a value")
+                v = args[i]
+                i += 1
+            return v
+
+        if a == "-o" or a.startswith("-o"):
+            out = value("-o")
+        elif a == "--check":
+            opts["check"] = True
+        elif a in ("-v", "--verbose"):
+            opts["verbose"] = True
+        elif a.startswith("--simd-bits"):
+            opts["simd_bits"] = int(value("--simd-bits"))
+        elif a.startswith("--target-cpu"):
+            opts["target_cpu"] = value("--target-cpu")
+        elif a.startswith("--target-features"):
+            opts["target_features"] = value("--target-features")
+        elif a.startswith("--prefer-vector-width"):
+            opts["prefer_vector_width"] = int(
+                value("--prefer-vector-width"))
+        elif a.startswith("--llvm-version"):
+            v = value("--llvm-version")
+            try:
+                opts["llvm_version"] = validate_llvm_version(int(v))
+            except ValueError as e:
+                raise DriverError(str(e)) from e
+        elif a.startswith("--cxx"):
+            opts["cxx"] = value("--cxx")
+        elif a.startswith("--cc"):
+            opts["cc"] = value("--cc")
+        elif a.startswith("--cache-dir"):
+            opts["cache_dir"] = value("--cache-dir")
+        elif a == "--tune":
+            # 値なし --tune は実測選択。--tune name=value は従来通り
+            # つまみ値の明示指定（次が name=value 形ならそちら）。
+            if i < len(args) and re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*=-?\d+", args[i]):
+                k, v = args[i].split("=", 1)
+                tune_values[k] = int(v)
+                i += 1
+            else:
+                opts["tune"] = True
+        elif a.startswith("--tune="):
+            kv = a[len("--tune="):]
+            if "=" not in kv:
+                raise DriverError(
+                    f"bad --tune {a!r} (want --tune for measured "
+                    f"selection, or --tune name=value)")
+            k, v = kv.split("=", 1)
+            tune_values[k] = int(v)
+        elif a == "--":
+            inputs.extend(args[i:])
+            break
+        elif a.startswith("-") and a != "-":
+            # -I / -L / -l / -D / -std= 等はコンパイラへ素通し
+            opts["extra_flags"].append(a)
+            if a in ("-I", "-L", "-l", "-D", "-isystem", "-include",
+                     "-framework") and i < len(args):
+                opts["extra_flags"].append(args[i])
+                i += 1
+        else:
+            inputs.append(a)
+    if out is None:
+        raise DriverError("driver mode needs -o OUT")
+    if not inputs:
+        raise DriverError(
+            "no input files (want e.g. dragster -o hello hello.dsr)")
+    return out, inputs, opts, tune_values
+
+
+def driver_main(args):
+    try:
+        out, inputs, opts, tune_values = _parse_driver_args(args)
+        # 明示つまみ値の検証（未宣言・候補外はここで止める）
+        plan = _driver_prepare(inputs, opts["extra_flags"])
+        for k, v in tune_values.items():
+            if k not in plan["knobs"]:
+                raise DriverError(
+                    f"unknown @tune knob {k!r} "
+                    f"(declared: {sorted(plan['knobs'])})")
+            if v not in plan["knobs"][k]:
+                raise DriverError(
+                    f"@tune {k}={v} is not in candidates "
+                    f"{plan['knobs'][k]}")
+        compilers = _driver_compilers(plan, opts)
+        if opts["tune"]:
+            tune_values, opts = _driver_tune(
+                plan, opts, tune_values, compilers)
+        _driver_build(plan, out, opts, tune_values, compilers)
+    except DriverError as e:
+        raise SystemExit(f"error: {e}") from e
+    print(f"{', '.join(os.path.basename(p) for p in inputs)} -> {out}")
+
+
+
 def main():
     args = sys.argv[1:]
+    if any(a == "-o" or (a.startswith("-o") and len(a) > 2)
+           for a in args):
+        driver_main(args)
+        return
     simd_bits = 512
     check = False
     list_tunes = False

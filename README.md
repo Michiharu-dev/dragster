@@ -31,6 +31,43 @@
 
 詳細は [BENCH.md](BENCH.md) を参照。
 
+## 使い方（コンパイラドライバー）
+
+`-o OUT FILE...` で実行ファイルまで作る。`.dsr` / `.cpp` / `.c` を
+混ぜられる。
+
+```sh
+python3 dragster.py -o hello examples/hello.dsr
+python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
+python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
+```
+
+- C/C++ 側は `#include <lev.dsr>` と書ける。ドライバーが `lev.dsr` を
+  探して変換し、`extern "C"` 宣言ヘッダーを作業用フォルダに
+  `lev.dsr` の名前で書き出して `-I` で渡す（探索は include する
+  ファイルの場所 > カレント > `-I` 指定 > 明示入力 `.dsr` の場所）。
+  型対応は `int<lo..hi>`→`int`、`ptr<f32>`→`const float*`
+  （`mut` で const が外れ、`noalias` は `__restrict__`）、
+  要素型なし `ptr<...>`→`const char*` など。`vec`/`array` を境界に
+  持つ関数は C 宣言できないのでヘッダーでは飛ばす
+- 既定は clang/clang++ に `-O3 -march=native -flto` でまとめて渡す。
+  `--cxx=g++` のような非 clang 指定では、`.ll` だけ clang `-c` で
+  `.o` にし（LTO ビットコードは g++ が読めないため）、残りの
+  コンパイルとリンクは指定コンパイラで行う
+- `--tune`（値なし）は `@tune` 候補を実測選択してからビルドする。
+  候補ごとの実行ファイルを繰り返し実行して既定候補と対で測り、
+  有意に速い候補だけ採用する（tune.py の統計判定）。選択は
+  CPUキー付きで `~/.cache/dragster/` に保存され、同じ入力・同じ
+  CPU では再実測しない。実行の副作用も繰り返されるので、
+  ベンチマーク的なプログラム向け。つまみ値の明示指定は従来通り
+  `--tune name=value`
+- `-I` / `-L` / `-l` / `-D` / `-std=` 等の未知の `-` オプションは
+  コンパイラへ素通しする。`--check` / `--simd-bits=` /
+  `--target-cpu=` 等もドライバーで使える
+- clang が無い・18未満のときは、必要な版と対処を出したエラーで止まる
+- `-o` 無しの `python3 dragster.py in.dsr out.ll` は従来通り
+  `.ll` だけを出す
+
 ## 必要な clang の版
 
 生成した `.ll` を読む clang は **LLVM 18 以上**（17以下は未対応で、

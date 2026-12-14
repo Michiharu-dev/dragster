@@ -138,6 +138,32 @@ clang hello.ll -o hello
   よい。書き換えはコンパイルエラー。エスケープは
   `\n` `\t` `\r` `\0` `\\` `\"` `\'` `\xHH`
 
+### 0.2 ドライバーで実行ファイルまで作る
+
+`-o OUT FILE...` を付けると、`.ll` 生成からリンクまで一撃でやる。
+
+```sh
+python3 dragster.py -o hello examples/hello.dsr
+python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
+python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
+```
+
+- C/C++ 側は `#include <lev.dsr>` と書いてよい。ドライバーが
+  `lev.dsr` を探して変換し、`extern "C"` 宣言ヘッダーを作業用
+  フォルダに同じ名前で書き出して `-I` で渡す。見つからない場合は
+  探索した場所を出したエラーになるので、`.dsr` を明示入力するか
+  `-I<dir>` を足す
+- 既定は clang/clang++ `-O3 -march=native -flto`。
+  `--cxx=g++` では `.ll` だけ clang で `.o` にして残りは g++
+  （LTO ビットコードは g++ が読めないため、その分だけ最適化の
+  境界が切れる）
+- `--tune`（値なし）は `@tune` 候補を実測して選んでからビルドする。
+  候補の実行ファイルを繰り返し走らせるので、ベンチマーク的な
+  プログラム向け。自己照合して失敗時に非0で落ちる形にしておくこと
+  （終了コード0だけが照合条件）。選択は `~/.cache/dragster/` に
+  キャッシュされ、同じ入力・同じCPUでは再実測しない
+- `-I` / `-l` 等はコンパイラへ素通し。`-v` で実行コマンドが見える
+
 ## 1. 前提宣言の書き方
 
 Dragsterの速度は前提宣言から来る。前提は「コンパイラへの約束」であり、

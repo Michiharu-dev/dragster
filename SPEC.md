@@ -237,6 +237,44 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   関数呼び出し経由のネストや複数スレッドからの同時呼び出しは abort する。
   小さいループでは起床コストが支配的で単スレッドより遅くなりうる
 
+## コンパイラドライバー
+- `dragster -o OUT FILE...` で実行ファイルまで作る。入力は
+  `.dsr` / `.cpp` / `.cc` / `.cxx` / `.c` / `.ll` / `.o` / `.a` / `.so`
+  の混在可。`-o` 無しの `dragster in.dsr out.ll` は従来通り
+  `.ll` 生成のみ
+- `.cpp`/`.c` の `#include <x.dsr>`（`"x.dsr"` も可）は、x.dsr を
+  探索（include するファイルの場所 > カレント > `-I` 指定 >
+  明示入力 `.dsr` の場所）して変換対象に加える。変換した `.dsr`
+  ごとに `extern "C"` 宣言ヘッダーを作業用フォルダに x.dsr の
+  名前で書き出し、利用者の `-I` より前に `-I` で渡す。
+  ヘッダーは `#pragma once` + `<stdint.h>` + `#ifdef __cplusplus`
+  で囲んだ `extern "C"`。宣言するのは定義済み関数（`main` と
+  `extern fn` は出さない）。型対応: `int<lo..hi>`→`int`、
+  `i8/u8/i16/u16/i32/u32/u64`→`int8_t` 等、`f32/f64`→
+  `float`/`double`、`ptr<elem>`→`const elem*`（`mut` で const
+  なし、`noalias` は `__restrict__`）、要素型なし `ptr<...>`→
+  `const char*`。`vec`/`array` 境界の関数は宣言を飛ばし
+  コメントを残す。同名 `.dsr` の衝突はエラー
+- 既定のリンクは clang（C++ 入力があれば clang++）に
+  `-O3 -march=native -flto -pthread` で `.ll` とネイティブ入力を
+  まとめて渡す。`--cxx=<非clang>`（例 `g++`）では `.ll` だけ
+  clang `-O3 -march=native -c` で `.o` にし、残りとリンクは
+  指定コンパイラ（`-O3 -march=native -pthread`、`-flto` なし）
+- `--tune`（値なし）は `@tune` 候補の実測選択。候補ごとに
+  実行ファイルを作って繰り返し実行し、既定候補（各つまみの
+  先頭値）との対差の信頼区間で有意に速い（最小効果1%）候補
+  だけ採用する（tune.py の `paired_decision` / alpha spending）。
+  対象CPU属性は tune.py のCPU情報から補う。選択は入力内容と
+  CPUキーで `~/.cache/dragster/driver-tune-<hash>.json` に保存し、
+  同じ入力・同じCPUでは再実測しない（`--cache-dir` で変更可）。
+  候補上限64。実行は引数なし・出力破棄・終了コード0を照合と
+  するので、プログラム側で自己照合して失敗時に非0で落ちる形が
+  前提。`--tune name=value` の明示指定と併用でき、明示した
+  つまみは実測対象から外れる。つまみが無ければ既定でビルドする
+- clang が見つからない・LLVM 18未満・`--llvm-version` が
+  ビルド用 clang より新しい場合は、必要な版と対処
+  （`DRAGSTER_CLANG` / `DRAGSTER_CLANGXX`）を出したエラーで止まる
+
 ## 対象LLVM版
 - 生成IRを読む clang は LLVM 18 以上（17以下は未対応、生成時にエラー）。
   `--llvm-version=N` で対象版を明示できる。既定は手元の
