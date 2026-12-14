@@ -58,6 +58,12 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 （キャストは切り捨て、飽和は clamp_*）。複合代入は対象型の幅で回る。
 注釈は既知の一覧のみ（未知・配置違いは行番号付きエラー）。
 @assume(式) は llvm.assume になり、--check では実行時検査になる。
+@likely / @likely(95) / @unlikely / @unlikely(95) は if の分岐重み
+（!prof branch_weights）。数字は「高確率側」の百分率（51..99、既定99）。
+嘘でも壊れないが遅くなる。@branchless は if の両側が同じ変数への
+単一代入（else 省略可）のときだけ、両辺を常に評価して select にする
+（分岐予測ミスなし。両辺が安全に評価できる前提は書き手の責任）。
+三項演算子 cond ? a : b も両辺評価 + select である。
 """
 import json
 import re
@@ -234,7 +240,7 @@ def collect_tunes(fns):
 
 
 # 使える注釈の一覧（未知の注釈はタイポとしてコンパイルエラー）。
-# 配置: fn = 関数、for = forループ、stmt = 文（@assume のみ）。
+# 配置: fn = 関数、for = forループ、if = if文、stmt = 文（@assume のみ）。
 ANNOTATIONS = {
     "hot": ("fn",), "cold": ("fn",), "pure": ("fn",),
     "inline": ("fn",), "fastmath": ("fn",),
@@ -242,10 +248,13 @@ ANNOTATIONS = {
     "ivdep": ("for",), "parallel": ("for",),
     "tune": ("fn", "for"),
     "assume": ("fn", "for", "stmt"),
+    "likely": ("if",), "unlikely": ("if",), "branchless": ("if",),
 }
 # 引数を取らない注釈 / 数値引数を取れる注釈
-ANN_NO_ARG = ("hot", "cold", "pure", "inline", "fastmath", "ivdep")
-ANN_NUM_ARG = ("simd", "parallel", "interleave")   # simd/parallelは省略可
+ANN_NO_ARG = ("hot", "cold", "pure", "inline", "fastmath", "ivdep",
+              "branchless")
+ANN_NUM_ARG = ("simd", "parallel", "interleave",
+               "likely", "unlikely")   # いずれも引数は省略可
 
 
 class Parser:
@@ -318,6 +327,12 @@ class Parser:
                         raise self.error(
                             f"@{name} argument must be a number, "
                             f"got {arg!r}", name_tok)
+                    if name in ("likely", "unlikely") \
+                            and not 51 <= int(arg) <= 99:
+                        raise self.error(
+                            f"@{name} argument is the percent of the "
+                            f"probable side (51..99), got {arg!r}",
+                            name_tok)
                     if name == "unroll" and arg != "full" \
                             and not arg.isdigit():
                         raise self.error(
@@ -548,8 +563,25 @@ class Parser:
         start = self.peek()
         stmt = self._parse_stmt_inner(anns)
         stmt.line = anns[0][2] if anns else start.line
+        if anns and stmt.op == "if":
+            self.check_annotation_placement(anns, "if")
+            names = [a for a, _arg, _ln in anns]
+            if "likely" in names and "unlikely" in names:
+                raise SyntaxError(
+                    f"line {anns[0][2]}: @likely and @unlikely "
+                    "cannot be combined")
+            if "branchless" in names and (
+                    "likely" in names or "unlikely" in names):
+                raise SyntaxError(
+                    f"line {anns[0][2]}: @branchless removes the "
+                    "branch, so @likely/@unlikely have nothing to weigh")
+            if len(names) != len(set(names)):
+                raise SyntaxError(
+                    f"line {anns[0][2]}: duplicate if annotation")
+            stmt.value = anns
+            return stmt
         if anns and stmt.op != "for":
-            # for 以外の文に付けられるのは @assume のみ。
+            # for / if 以外の文に付けられるのは @assume のみ。
             # @assume(cond) 文; の形で、前提を文の前に置く。
             self.check_annotation_placement(anns, "stmt")
             seq = [Node("assume", [arg], line=ln)
@@ -2539,15 +2571,83 @@ class Codegen:
         finally:
             self.gen_expr = saved
 
+    def gen_if_branchless(self, s, cond_node, then_stmts, else_stmts):
+        """@branchless: 両辺を常に評価して select（cmov）にする。
+
+        形は「同じ変数への単一代入が両側」か「then 側だけ代入
+        （else は現在の値）」のみ。それ以外（副作用・return・
+        複数文）は分岐のまま書くこと。両辺は条件によらず評価
+        されるので、範囲外読み・0除算などが片側で起きうる書き方は
+        前提違反（書き手が両辺の安全性を保証する）。
+        """
+        def single_assign(stmts):
+            if len(stmts) == 1 and stmts[0].op in ("assign", "decl"):
+                return stmts[0]
+            return None
+        t = single_assign(then_stmts)
+        e = single_assign(else_stmts) if else_stmts else None
+        if t is None or (else_stmts and (e is None or e.value != t.value)):
+            raise ValueError(
+                "@branchless if must be a single assignment to the "
+                "same variable on each side (else may be omitted); "
+                "for a value choice use cond ? a : b, otherwise "
+                "keep the branch (optionally @likely/@unlikely)")
+        if t.value.startswith("tune_") and t.value[5:] in self.tune_knobs \
+                or t.value in self.consts:
+            raise ValueError(f"cannot write to constant {t.value}")
+        cond = self.to_bool(self.gen_expr(cond_node))
+        a = self.gen_expr(t.args[-1])
+        if e is not None:
+            b = self.gen_expr(e.args[-1])
+        elif t.value in self.env:
+            b = self.env[t.value]
+        else:
+            raise ValueError(
+                f"@branchless if without else needs {t.value} to "
+                "already have a value")
+        if a[1].startswith("ptr") or b[1].startswith("ptr") \
+                or is_vec(a[1]) or is_vec(b[1]):
+            raise ValueError(
+                "@branchless if supports scalar values only; "
+                "use cond ? a : b for vectors")
+        k = self.common_kind(a[1], b[1])
+        # 既存変数の型を維持する（通常の代入と同じ規則の簡略版）
+        old = self.env.get(t.value)
+        if old is not None and old[1] in ("float", "double") \
+                and k in INT_KINDS + ("const", "fconst"):
+            k = old[1]
+        a = self.coerce(a, k)
+        b = self.coerce(b, k)
+        r = self.fresh(t.value + ".sel")
+        self.cur.emit(f"  {r} = select i1 {cond[0]}, "
+                      f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
+        if t.op == "decl":
+            self.var_types[t.value] = t.args[0]
+        self.env[t.value] = (r, k, None)
+
     def gen_if(self, s):
         cond_node, then_stmts, else_stmts = s.args
+        anns = s.value or []
+        if any(a == "branchless" for a, *_ in anns):
+            self.gen_if_branchless(s, cond_node, then_stmts, else_stmts)
+            return
         cond = self.to_bool(self.gen_expr(cond_node))
         pre = self.cur
         saved_env = dict(self.env)
         then_b = self.new_block("if.then")
         else_b = self.new_block("if.else")
         join_b = self.new_block("if.join")
-        pre.term = f"  br i1 {cond[0]}, label %{then_b.name}, label %{else_b.name}"
+        prof = ""
+        for a, arg, *_ in anns:
+            if a in ("likely", "unlikely"):
+                pct = int(arg) if arg else 99
+                w_then, w_else = (pct, 100 - pct) if a == "likely" \
+                    else (100 - pct, pct)
+                weights = self.meta(
+                    f'!{{!"branch_weights", i32 {w_then}, i32 {w_else}}}')
+                prof = f", !prof !{weights}"
+        pre.term = (f"  br i1 {cond[0]}, label %{then_b.name}, "
+                    f"label %{else_b.name}{prof}")
 
         self.cur = then_b
         self.env = dict(saved_env)

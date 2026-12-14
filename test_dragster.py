@@ -17,6 +17,7 @@
 - tune.py の組探索（paired_knobs）と prefetch「なし」候補0
 - @assume/@pure/@cold・未知注釈エラー・狭い型への暗黙切り捨て禁止・
   フォールバック警告・size=式・読み取り同士のnoalias許容
+- @likely/@unlikely 分岐重み・@branchless select 化と形のエラー
 - const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
   完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
 
@@ -905,6 +906,84 @@ fn dot2(x: ptr<f32, noalias, nonnull, align=64>,
                       f"out={r.stdout} err={r.stderr}")
             else:
                 print("ok: --check aborts on false @assume")
+
+
+# --- @likely / @unlikely / @branchless（if文の高速化）---
+ir = expect_ok("likely/unlikely/branchless", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @likely(95)
+    if x > 0 { y = 1 } else { y = 2 }
+    @unlikely
+    if x > 100 { y = 3 }
+    @branchless
+    if x > 0 { y = x + 1 } else { y = 0 - x }
+    @branchless
+    if x > 10 { y = y + 100 }
+    return y
+}
+""")
+if ('branch_weights", i32 95, i32 5' in ir
+        and 'branch_weights", i32 1, i32 99' in ir
+        and ir.count("select i1") == 2):
+    print("ok: branch weights + branchless select in IR")
+else:
+    FAILED.append("likely/branchless IR")
+    print("FAIL likely/branchless IR")
+expect_error("likely percent out of range", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @likely(50)
+    if x > 0 { y = 1 }
+    return y
+}
+""")
+expect_error("likely+unlikely combined", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @likely
+    @unlikely
+    if x > 0 { y = 1 }
+    return y
+}
+""")
+expect_error("branchless+likely combined", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @branchless
+    @likely
+    if x > 0 { y = 1 }
+    return y
+}
+""")
+expect_error("likely on for", """
+fn f(n: i32) -> i32 {
+    @likely
+    for i in 0..n {
+    }
+    return n
+}
+""")
+expect_error("branchless multi-stmt side", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @branchless
+    if x > 0 {
+        y = 1
+        y = 2
+    } else { y = 3 }
+    return y
+}
+""")
+expect_error("branchless different vars", """
+fn f(x: i32) -> i32 {
+    y = 0
+    z = 0
+    @branchless
+    if x > 0 { y = 1 } else { z = 2 }
+    return y + z
+}
+""")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
