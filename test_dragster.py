@@ -35,6 +35,10 @@
 - import ".dsrh" ヘッダ（相対解決・入れ子・ダイヤモンド・重複防止・
   循環検出・欠落/拡張子/配置エラー・ヘッダ内エラーのファイル名表示・
   stdlib.dsrh と examples の import 例）
+- 単体動作 第1段（extern fn 宣言と可変長 printf・C既定昇格、
+  fn main の2形と末尾returnなし=0、文字列リテラルの静的定数・
+  共有・readonly・--check 境界、examples/hello.dsr を
+  dragster.py -> clang でリンクして実行）
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -1652,8 +1656,9 @@ with tempfile.TemporaryDirectory() as td:
             else:
                 print(f"ok: import runtime values check={check}")
 
-# 文字列リテラルは import 専用。文字列ソースからの import は案内エラー
-expect_error("string literal in expr",
+# 文字列リテラルは ptr<u8>（i32 へは返せない）。
+# 文字列ソースからの import は案内エラー
+expect_error("string literal as i32",
              'fn f() -> i32 { return "x" }\n')
 expect_error("import from source string",
              'import "lib.dsrh";\nfn f() -> i32 { return 1 }\n')
@@ -1910,6 +1915,139 @@ int main(int argc, char** argv) {
                           f"out={r.stdout} err={r.stderr}")
                 else:
                     print("ok: --check aborts on @multiple violation")
+
+
+# ---- 単体動作 第1段: extern fn / main / 文字列リテラル ----
+HELLO_SRC = (
+    'extern fn puts(s: ptr<u8>) -> i32\n'
+    'extern fn printf(fmt: ptr<u8>, ...) -> i32\n'
+    'fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {\n'
+    '    puts("hello, Dragster")\n'
+    '    printf("argc=%d argv[0]=%s\\n", argc, argv[0])\n'
+    '    return 0\n'
+    '}\n')
+_ir = expect_ok("extern/main/string IR", HELLO_SRC)
+for _needle in ("declare i32 @puts(ptr readonly)",
+                "declare i32 @printf(ptr readonly, ...)",
+                '@.str.0 = private unnamed_addr constant '
+                '[16 x i8] c"hello, Dragster\\00", align 1',
+                "define dso_local noundef i32 @main(",
+                "call i32 (ptr, ...) @printf("):
+    if _needle not in _ir:
+        FAILED.append(f"hello IR { _needle }")
+        print(f"FAIL hello IR missing: {_needle}")
+    else:
+        print(f"ok: hello IR has {_needle[:48]}")
+# 同内容リテラルは定数を共有する
+_ir = compile_src(
+    'extern fn puts(s: ptr<u8>) -> i32\n'
+    'fn main() -> i32 { puts("same")\n puts("same")\n return 0 }\n')
+if _ir.count("@.str.") == 3 and _ir.count("constant [5 x i8]") == 1:
+    print("ok: identical string literals share one constant")
+else:
+    FAILED.append("string literal dedupe")
+    print(f"FAIL string literal dedupe:\n{_ir}")
+# main の末尾 return なしは 0 を返す（C準拠）
+_ir = compile_src('fn main() -> i32 { x = 1 }\n')
+if "ret i32 0" in _ir:
+    print("ok: main fallthrough returns 0")
+else:
+    FAILED.append("main fallthrough")
+    print("FAIL main fallthrough")
+for _name, _src in [
+        ("string to mut decl",
+         'fn f() -> i32 { s: ptr<u8, mut> = "hi"\n return s[0] }\n'),
+        ("write through string",
+         'fn f() -> i32 { s = "hi"\n s[0] = 65\n return 0 }\n'),
+        ("bad main return", 'fn main() -> void { }\n'),
+        ("bad main params",
+         'fn main(x: i32) -> i32 { return x }\n'),
+        ("extern vec param",
+         'extern fn f(v: vec<f32, 4>) -> i32\n'
+         'fn g() -> i32 { return 0 }\n'),
+        ("extern range param",
+         'extern fn f(x: int<0..9>) -> i32\n'
+         'fn g() -> i32 { return 0 }\n'),
+        ("extern duplicate definition",
+         'extern fn f() -> i32\nfn f() -> i32 { return 0 }\n'),
+        ("extern main",
+         'extern fn main() -> i32\nfn g() -> i32 { return 0 }\n'),
+        ("variadic too few args",
+         'extern fn printf(fmt: ptr<u8>, ...) -> i32\n'
+         'fn main() -> i32 { printf()\n return 0 }\n'),
+        ("bad string escape",
+         'fn f() -> i32 { s = "a\\q"\n return s[0] }\n')]:
+    expect_error(_name, _src)
+
+# examples/hello.dsr を dragster.py -> clang で単体実行（通常/--check）
+_CLANG_C = shutil.which("clang") or "/usr/lib/llvm-23/bin/clang"
+if os.path.exists(_CLANG_C):
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "hello.ll")
+            exe = os.path.join(td, "hello")
+            cmd = [sys.executable,
+                   os.path.join(_here, "dragster.py")]
+            if check:
+                cmd.append("--check")
+            cmd += [os.path.join(_here, "examples", "hello.dsr"), ll]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"hello.dsr compile check={check}")
+                print(f"FAIL hello.dsr compile check={check}: "
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([_CLANG_C, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"hello.dsr link check={check}")
+                print(f"FAIL hello.dsr link check={check}: "
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([exe, "a", "b"],
+                               capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0 \
+                    or "hello, Dragster" not in r.stdout \
+                    or "argc=3" not in r.stdout \
+                    or f"argv[0]={exe}" not in r.stdout:
+                FAILED.append(f"hello.dsr run check={check}")
+                print(f"FAIL hello.dsr run check={check} "
+                      f"rc={r.returncode} out={r.stdout}")
+            else:
+                print(f"ok: examples/hello.dsr standalone "
+                      f"check={check}")
+        # 可変長昇格・文字列添字・宣言・escape の実行時値
+        src = (
+            'extern fn printf(fmt: ptr<u8>, ...) -> i32\n'
+            'fn main() -> i32 {\n'
+            '    s: ptr<u8> = "A\\x42\\tC"\n'
+            '    x: f32 = 1.5\n'
+            '    b: u8 = 3\n'
+            '    printf("%d %d %f %d %s\\n", s[0], s[1], x, b, s)\n'
+            '    return 7\n'
+            '}\n')
+        for check in (False, True):
+            ll = os.path.join(td, "promo.ll")
+            exe = os.path.join(td, "promo")
+            with open(ll, "w") as f:
+                f.write(compile_src(src, check=check))
+            r = subprocess.run([_CLANG_C, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"variadic promotion build {check}")
+                print(f"FAIL variadic promotion build: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True,
+                               text=True, timeout=60)
+            if r.returncode != 7 \
+                    or r.stdout != "65 66 1.500000 3 AB\tC\n":
+                FAILED.append(f"variadic promotion run {check}")
+                print(f"FAIL variadic promotion check={check} "
+                      f"rc={r.returncode} out={r.stdout!r}")
+            else:
+                print(f"ok: variadic promotion/string values "
+                      f"check={check}")
 
 
 if FAILED:

@@ -71,7 +71,7 @@ fn sort_and_find(a: ptr<i32, noalias, nonnull, align=64, mut>,
 - ヘッダが見つからない場合は、探した実パスを出したエラーになる。
 - ヘッダ内のエラーはヘッダのファイル名と行番号で出る
   （`path/to/header.dsrh: line N: ...`）。
-- 文字列リテラルは import のパス専用。式の中では使えない。
+- import パスの文字列は式中の文字列リテラルとは別物。
   パスの区切りは `/`（エスケープは `\"` と `\\` のみ）。
 
 ## 0. 最小の流れ
@@ -95,6 +95,43 @@ clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 `--prefer-vector-width=` を付ける。付けないとビルド機ネイティブ前提になる。
 エラーメッセージには行番号が付く（`line N: ...`。import した
 ヘッダの中のエラーは `ヘッダのパス: line N: ...`）。
+
+### 0.1 単体で動かす（extern / main / 文字列リテラル）
+
+C++側のホストが無くても単体で動く形も書ける。実行時の肉抜きは
+保つ（GC・例外・実行時型情報・境界チェックは無い）。
+
+```dragster
+extern fn puts(s: ptr<u8>) -> i32
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    puts("hello, Dragster")
+    printf("argc=%d argv[0]=%s\n", argc, argv[0])
+    return 0
+}
+```
+
+```sh
+python3 dragster.py examples/hello.dsr hello.ll
+clang hello.ll -o hello
+./hello
+```
+
+- `extern fn` は C 関数の宣言（本体なし、`.ll` では `declare`）。
+  可変長は末尾 `...`。境界型はスカラー・`ptr<...>`・戻り値のみ
+  `void` で、`int<lo..hi>` や `vec` は書けない
+- 可変長部分は C の既定昇格がかかる（`f32` は `f64` として、
+  `u8` は `i32` として渡る）。`printf("%f", x)` の `x: f32` は
+  そのまま書いてよい
+- 入口は `fn main() -> i32` か
+  `fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32`。
+  末尾の `return` を省くと 0 を返す
+- 文字列リテラルは終端0付き読み取り専用 `u8` 配列への
+  `ptr<u8>`。静的定数になるので実行時コストは無い。
+  `s: ptr<u8> = "hi"` と変数に入れても、`"hi"[0]` と読んでも
+  よい。書き換えはコンパイルエラー。エスケープは
+  `\n` `\t` `\r` `\0` `\\` `\"` `\'` `\xHH`
 
 ## 1. 前提宣言の書き方
 

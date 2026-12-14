@@ -1,0 +1,11 @@
+// 単体動作の最小例: C関数宣言 + 文字列リテラル + main。
+//   python3 dragster.py examples/hello.dsr hello.ll
+//   clang hello.ll -o hello && ./hello
+extern fn puts(s: ptr<u8>) -> i32
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    puts("hello, Dragster")
+    printf("argc=%d argv[0]=%s\n", argc, argv[0])
+    return 0
+}

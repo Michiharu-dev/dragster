@@ -94,7 +94,14 @@ import "path.dsrh"; でヘッダ（.dsrh = DragsterHeader）を読み込める�
 （拡張子で「ヘッダである」ことが見えるようにするため）。
 名前空間はない: ヘッダの関数・const は読み込み側と同じ名前空間に
 入る（同名関数の重複定義・同名 const はエラー）。
-文字列リテラルは import のパス専用（式の中では使えない）。
+単体動作（第1段）: extern fn puts(s: ptr<u8>) -> i32 で C 関数の
+宣言（.ll では declare。可変長は末尾 ... で printf 型）、
+fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 が
+入口、文字列リテラル "hello\\n" は終端0付き読み取り専用 u8 配列
+（ptr<u8> として渡せる。import パスの文字列とは別物で、式の中で
+使える）。実行時の肉抜きは保つ: GC・例外・実行時型情報・境界
+チェックは入れず、文字列は静的定数、extern 呼び出しは素の call
+（可変長の昇格は C の規則通り: f32->f64、小整数->i32）。
 """
 import copy
 import json
@@ -108,7 +115,7 @@ from dataclasses import dataclass, field
 TOKEN_RE = re.compile(r"""
     (?P<comment>//[^\n]*)
   | (?P<ws>\s+)
-  | (?P<op>\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
+  | (?P<op>\.\.\.|\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
   | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
   | (?P<string>"(?:[^"\\\n]|\\.)*")
@@ -183,9 +190,12 @@ class Program(list):
     """関数リスト + モジュール定数。list 互換なので既存の呼び出し側
     （collect_tunes / Codegen(fns)）はそのまま使える。"""
 
-    def __init__(self, fns, consts):
+    def __init__(self, fns, consts, externs=()):
         super().__init__(fns)
         self.consts = dict(consts)
+        # extern fn 宣言（本体なし。定義済み関数リストには入れない
+        # ので collect_tunes 等の既存走査はそのまま使える）
+        self.externs = list(externs)
 
 
 # ---------- import（.dsrh ヘッダ） ----------
@@ -662,7 +672,7 @@ class Parser:
             if self.accept("<"):
                 if self.peek().text in ("int", "u64", "f32", "f64", "array",
                                         "i8", "u8", "i16", "u16", "i32",
-                                        "u32"):
+                                        "u32", "ptr"):
                     elem = self.parse_type()
                     if self.peek().text in (">", ">>"):
                         self.expect_gt()
@@ -691,6 +701,7 @@ class Parser:
 
     def parse_program(self):
         fns = []
+        externs = []
         while self.peek().kind != "eof":
             t = self.peek()
             if t.kind == "ident" and t.text == "import":
@@ -701,11 +712,62 @@ class Parser:
                     "parse the file with load_program(path) instead", t)
             if t.text == "const":
                 self.parse_const_decl()
+            elif t.text == "extern":
+                externs.append(self.parse_extern())
             else:
                 fns.append(self.parse_function())
         if not fns:
             raise SyntaxError("no function defined")
-        return Program(fns, self.consts)
+        return Program(fns, self.consts, externs)
+
+    def parse_extern(self):
+        # extern fn puts(s: ptr<u8>) -> i32
+        # extern fn printf(fmt: ptr<u8>, ...) -> i32（可変長）
+        # 本体は持たない。C ABI の境界なので型はスカラー/ptr/void
+        # のみ（照合は生成側）。引数名は省略可。末尾セミコロン任意。
+        ext_tok = self.expect("extern")
+        self.expect("fn")
+        name_tok = self.next()
+        name = name_tok.text
+        if name_tok.kind != "ident" or is_builtin(name):
+            raise self.error(
+                f"bad extern function name {name!r}", name_tok)
+        if name == "main":
+            raise self.error(
+                "extern fn main is not allowed "
+                "(define fn main() -> i32 as the entry point)",
+                name_tok)
+        self.expect("(")
+        params = []
+        variadic = False
+        while self.peek().text != ")":
+            if self.peek().text == "...":
+                self.next()
+                variadic = True
+                if self.peek().text != ")":
+                    raise self.error(
+                        "... must be the last parameter of an "
+                        "extern fn", name_tok)
+                break
+            if self.peek().kind == "ident" \
+                    and self.peek(1).text == ":":
+                pname = self.next().text
+                self.expect(":")
+            else:
+                pname = f"arg{len(params)}"
+            params.append((pname, self.parse_type()))
+            if not self.accept(","):
+                break
+        self.expect(")")
+        if variadic and not params:
+            raise self.error(
+                "variadic extern fn needs at least one named "
+                "parameter before ...", name_tok)
+        self.expect("->")
+        ret = self.parse_type()
+        self.accept(";")
+        return Node("extern", [params, ret], (name, variadic),
+                    line=ext_tok.line, file=ext_tok.file)
 
     def parse_const_decl(self):
         # const IN = 1024 / const W = OUT * IN（先行 const のみ参照可）
@@ -953,13 +1015,48 @@ class Parser:
             return Node("unary", [self.parse_unary()], t.text)
         return self.parse_atom()
 
+    def _string_literal_bytes(self, tok):
+        """式中の文字列リテラルをバイト列にする（終端0は生成側）。
+
+        エスケープ: \\n \\t \\r \\0 \\\\ \\" \\' \\xHH。
+        それ以外は UTF-8 のまま。未知のエスケープは行番号付き
+        エラー（黙って別のバイトにしない）。
+        """
+        body = tok.text[1:-1]
+        out = bytearray()
+        i = 0
+        escapes = {"n": 10, "t": 9, "r": 13, "0": 0,
+                   "\\": 92, '"': 34, "'": 39}
+        while i < len(body):
+            c = body[i]
+            if c != "\\":
+                out.extend(c.encode("utf-8"))
+                i += 1
+                continue
+            nxt = body[i + 1] if i + 1 < len(body) else ""
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif nxt == "x" and i + 3 < len(body) + 1 \
+                    and all(ch in "0123456789abcdefABCDEF"
+                            for ch in body[i + 2:i + 4]) \
+                    and len(body[i + 2:i + 4]) == 2:
+                out.append(int(body[i + 2:i + 4], 16))
+                i += 4
+            else:
+                raise self.error(
+                    f"bad escape \\{nxt} in string literal "
+                    "(\\n \\t \\r \\0 \\\\ \\\" \\' \\xHH)", tok)
+        return bytes(out)
+
     def parse_atom(self):
         t = self.next()
         if t.kind == "string":
-            raise self.error(
-                "string literals are only for import paths: "
-                'import "name.dsrh";', t)
-        if t.kind == "ident" and t.text == "bitcast":
+            # 終端0付き読み取り専用 u8 配列への ptr<u8>。
+            # import パスの文字列とは別物（あちらは展開時に消費）。
+            node = Node("str", [], self._string_literal_bytes(t),
+                        line=t.line, file=t.file)
+        elif t.kind == "ident" and t.text == "bitcast":
             # bitcast<vec<u8,64>>(v): 同ビット幅の読み替え。
             # 対象型は明示必須（推論しない）。幅の照合は生成側
             # （vec幅が const/tune/simd-bits で決まるため）。
@@ -1122,8 +1219,24 @@ def align_of(kind):
     if is_vec(kind):
         elem, n = vec_parts(kind)
         return min(64, align_of(elem) * n)
+    if isinstance(kind, str) and kind.startswith("ptr"):
+        return 8
     return {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4,
             "i64": 8, "float": 4, "double": 8}[kind]
+
+
+def ptr_kind_of(ty, simd_bits=512, tune_values=None, consts=None):
+    """ptr型の値kind: ptr_<要素kind>（ptr<ptr<u8>> は ptr_ptr_u8）。
+
+    要素なし ptr は従来通り u8 要素として扱う。
+    """
+    if ty.elem is None:
+        return "ptr_u8"
+    if ty.elem.kind == "ptr":
+        return "ptr_" + ptr_kind_of(ty.elem, simd_bits,
+                                     tune_values, consts)
+    return "ptr_" + kind_of_type(ty.elem, simd_bits,
+                                  tune_values, consts)
 
 
 def fmt_float(v, kind):
@@ -1208,7 +1321,30 @@ class Codegen:
                     f"duplicate function {name} "
                     f"(first defined at {fn_locs[name]})")
             fn_locs[name] = _loc(getattr(fn, "file", ""), fn.line)
-            self.signatures[name] = (params, ret, anns)
+            self.signatures[name] = (params, ret, anns, False)
+            if name == "main":
+                self._validate_main(fn, params, ret)
+        # extern fn 宣言（C関数の境界。本体なしで declare になる）
+        self.externs = list(getattr(fns, "externs", []) or [])
+        self.extern_names = set()
+        for ext in self.externs:
+            params, ret = ext.args
+            name, variadic = ext.value
+            if name in self.signatures:
+                raise ValueError(
+                    f"{_loc(getattr(ext, 'file', ''), ext.line)}: "
+                    f"duplicate function {name} "
+                    f"(first defined at {fn_locs[name]})")
+            fn_locs[name] = _loc(getattr(ext, "file", ""), ext.line)
+            self._validate_extern_type(ret, name, "return", ext,
+                                       allow_void=True)
+            for pname, pty in params:
+                self._validate_extern_type(
+                    pty, name, f"parameter {pname}", ext)
+            self.signatures[name] = (params, ret, [], variadic)
+            self.extern_names.add(name)
+        # 文字列リテラルの静的定数（バイト列 -> シンボル。同内容は共有）
+        self.string_globals = {}
         # @parallel 本体から（推移的に）呼ばれる関数の static は
         # thread_local にする（ワーカ間で共有して競合しないため）。
         # 並列と無関係な関数の static は従来通り共有グローバル
@@ -1248,6 +1384,55 @@ class Codegen:
         # @branchless の辺を評価中か（--check で、選ばれない側の
         # 危険演算も「反対側が安全でない」として止めるため）
         self.branchless_depth = 0
+
+    def _validate_main(self, fn, params, ret):
+        """fn main は入口。その名前のまま外に出すので形を固定する。
+
+        fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>)
+        -> i32 の2形のみ（argv の要素は ptr / ptr<u8> でも可）。
+        """
+        loc = _loc(getattr(fn, "file", ""), fn.line)
+        ok_ret = ret.kind == "i32"
+        ok_params = len(params) == 0 or (
+            len(params) == 2
+            and params[0][1].kind == "i32"
+            and params[1][1].kind == "ptr"
+            and params[1][1].elem is not None
+            and params[1][1].elem.kind == "ptr"
+            and (params[1][1].elem.elem is None
+                 or params[1][1].elem.elem.kind == "u8"))
+        if not (ok_ret and ok_params):
+            raise ValueError(
+                f"{loc}: fn main must be "
+                "fn main() -> i32 or "
+                "fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32")
+
+    def _validate_extern_type(self, ty, fname, what, ext,
+                              allow_void=False):
+        """extern の境界型はスカラー / ptr / void（戻り値のみ）。
+
+        範囲型 int<lo..hi>・f32<fast>・vec・array は C ABI の
+        境界では受けない（前提は Dragster 側の関数で宣言する）。
+        ptr の前提属性は通常通り検証する（タイポ検出）。
+        """
+        loc = _loc(getattr(ext, "file", ""), ext.line)
+        if ty.kind == "void" and allow_void:
+            return
+        if ty.kind == "ptr":
+            self.ptr_premise(ty)
+            if ty.elem is not None:
+                self._validate_extern_type(
+                    ty.elem, fname, what, ext)
+            return
+        if ty.kind in ("u64", "i8", "u8", "i16", "u16", "i32",
+                       "u32"):
+            return
+        if ty.kind in ("f32", "f64") and not ty.attrs:
+            return
+        raise ValueError(
+            f"{loc}: extern fn {fname} {what} type must be a "
+            "scalar, ptr, or void (no int<lo..hi>, f32<fast>, "
+            f"vec, or array at the C boundary), got {ty.kind}")
 
     def target_attrs(self):
         """関数属性としての target-cpu 等（未指定なら空リスト）。"""
@@ -2032,6 +2217,8 @@ class Codegen:
             return (str(node.value), "const", None)
         if op == "fnum":
             return (repr(node.value), "fconst", None)
+        if op == "str":
+            return self.gen_string_literal(node)
         if op == "var":
             if node.value not in self.env:
                 raise ValueError(f"unknown variable {node.value!r} "
@@ -2609,6 +2796,52 @@ class Codegen:
                       f"to {llvm_of_kind(target)}")
         return (r, target, None)
 
+    def gen_string_literal(self, node):
+        """文字列リテラル: 終端0付き読み取り専用 u8 配列の静的定数。
+
+        実行時命令は増えない（アドレスが定数になるだけ）。
+        同内容のリテラルは1つの定数を共有する。書き込みは
+        readonly 前提でコンパイルエラー。--check では終端0を
+        含む長さで境界検査する。
+        """
+        data = node.value + b"\x00"
+        symbol = self.string_globals.get(data)
+        if symbol is None:
+            symbol = f".str.{len(self.string_globals)}"
+            self.string_globals[data] = symbol
+            esc = "".join(
+                chr(b) if 0x20 <= b < 0x7f and chr(b) not in '"\\'
+                else f"\\{b:02X}" for b in data)
+            self.globals.append(
+                f'@{symbol} = private unnamed_addr constant '
+                f'[{len(data)} x i8] c"{esc}", align 1')
+        scope = f"str:{symbol}"
+        self.ptr_scope_attrs[scope] = {"readonly"}
+        self.ptr_extents[f"@{symbol}"] = (len(data), 0)
+        return (f"@{symbol}", "ptr_u8", scope)
+
+    def _variadic_arg_str(self, name, v):
+        """可変長引数の C 既定昇格後の IR 引数文字列。"""
+        kind = v[1]
+        if kind.startswith("ptr"):
+            return f"ptr {v[0]}"
+        if kind == "fconst" or kind == "float":
+            v = self.coerce(v, "double")
+            return f"double {v[0]}"
+        if kind == "const":
+            n = int(v[0])
+            ty = "i32" if -(1 << 31) <= n < (1 << 31) else "i64"
+            return f"{ty} {n}"
+        if kind == "i1" or (kind in INT_KINDS
+                            and elem_bits(kind) < 32):
+            v = self.coerce(v, "i32")
+            return f"i32 {v[0]}"
+        if kind in INT_KINDS or kind == "double":
+            return f"{llvm_of_kind(kind)} {v[0]}"
+        raise ValueError(
+            f"{name}: variadic argument must be a scalar or ptr, "
+            f"got {kind}")
+
     def gen_call(self, node):
         name = node.value
         if name in ("u64", "i32", "f32", "f64", "i8", "u8", "i16",
@@ -2830,8 +3063,13 @@ class Codegen:
             self.cur.emit(f"  {cout} = trunc i128 {hi} to i64")
             return ((sum64, cout), "pair_i64", None)
         if name in self.signatures:
-            params, ret, _anns = self.signatures[name]
-            if len(node.args) != len(params):
+            params, ret, _anns, variadic = self.signatures[name]
+            if variadic:
+                if len(node.args) < len(params):
+                    raise ValueError(
+                        f"{name}: expected at least {len(params)} "
+                        f"args, got {len(node.args)}")
+            elif len(node.args) != len(params):
                 raise ValueError(
                     f"{name}: expected {len(params)} args, got {len(node.args)}")
             arg_strs = []
@@ -2880,15 +3118,39 @@ class Codegen:
                         v, self.kind_of(pty), arg_node, pty,
                         f"argument {_pname} of {name}")
                     arg_strs.append(f"{llvm_of_kind(self.kind_of(pty))} {v[0]}")
+            # 可変長部分は C の既定昇格（f32->f64、小整数->i32）。
+            # 昇格は C 境界の規則そのものなので、書いた呼び出しに
+            # 対して余分な命令は増えない。
+            for arg_node in node.args[len(params):]:
+                v = self.gen_expr(arg_node)
+                arg_strs.append(self._variadic_arg_str(name, v))
             ret_kind = self.kind_of(ret)
+            if ret.kind == "ptr":
+                ret_kind = ptr_kind_of(ret, self.simd_bits,
+                                       self.tune_values, self.consts)
+            # 可変長呼び出しは LLVM IR で関数型の明示が必須
+            fn_ty = ""
+            if variadic:
+                fixed = ", ".join(
+                    llvm_of_kind(self.kind_of(pty))
+                    for _pn, pty in params)
+                fn_ty = (f"{llvm_of_kind(ret_kind)} ({fixed}, ...) ")
             if ret_kind == "void":
-                self.cur.emit(f"  call void @{name}({', '.join(arg_strs)})")
+                self.cur.emit(
+                    f"  call {fn_ty}void @{name}({', '.join(arg_strs)})"
+                    if not variadic else
+                    f"  call {fn_ty}@{name}({', '.join(arg_strs)})")
                 return (None, "void", None)
             r = self.fresh("call")
             ret_elem = vec_parts(ret_kind)[0] if is_vec(ret_kind) else ret_kind
-            self.cur.emit(
-                f"  {r} = call{self.fm() if ret_elem in ('float', 'double') else ''} "
-                f"{llvm_of_kind(ret_kind)} @{name}({', '.join(arg_strs)})")
+            if variadic:
+                self.cur.emit(
+                    f"  {r} = call {fn_ty}@{name}"
+                    f"({', '.join(arg_strs)})")
+            else:
+                self.cur.emit(
+                    f"  {r} = call{self.fm() if ret_elem in ('float', 'double') else ''} "
+                    f"{llvm_of_kind(ret_kind)} @{name}({', '.join(arg_strs)})")
             return (r, ret_kind, None)
         raise ValueError(f"unknown call {name}")
 
@@ -2942,7 +3204,29 @@ class Codegen:
         整数同士で既存より広い値の代入は昇格側を優先する
         （acc: i32 に i64 を代入したら i64 になる従来挙動）。
         """
-        if ty is not None and (decl or ty.kind != "ptr"):
+        if ty is not None and ty.kind == "ptr":
+            # ptr 変数への宣言・代入（文字列リテラルや argv[i] 等）。
+            # readonly な値を mut 変数へ入れる格下げはエラー。
+            if not val[1].startswith("ptr"):
+                raise ValueError(
+                    f"{'declaration of' if decl else 'assignment to'} "
+                    f"{name}: ptr value expected, got {val[1]}")
+            self.ptr_premise(ty)
+            have_attrs = self._ptr_attrs_for(node, val[2])
+            writable = any(a in ("mut", "write", "writeonly")
+                           for a in ty.attrs)
+            if writable and "readonly" in have_attrs:
+                raise ValueError(
+                    f"{name} is declared writable but the value is "
+                    "readonly (string literals are readonly)")
+            if not writable and "writeonly" in have_attrs:
+                raise ValueError(
+                    f"{name} is declared readonly but the value is "
+                    "writeonly")
+            return (val[0], ptr_kind_of(ty, self.simd_bits,
+                                         self.tune_values,
+                                         self.consts), val[2])
+        if ty is not None:
             what = (f"declaration of {name}" if decl
                     else f"assignment to {name}")
             if ty.kind == "int":
@@ -3069,6 +3353,13 @@ class Codegen:
                 if s.args:
                     self.gen_expr(s.args[0])
                 self.cur.term = "  ret void"
+                return
+            if getattr(self, "ret_type", None) is not None \
+                    and self.ret_type.kind == "ptr":
+                val = self.convert_for_assignment(
+                    "return value", self.gen_expr(s.args[0]),
+                    s.args[0], self.ret_type)
+                self.cur.term = f"  ret ptr {val[0]}"
                 return
             val = self.coerce_checked(
                 self.gen_expr(s.args[0]), self.ret_kind, s.args[0],
@@ -4549,7 +4840,9 @@ finish:
                 if not scope_attrs & {"mut", "write", "writeonly"}:
                     scope_attrs.add("readonly")   # mut無し=読み取り専用
                 self.ptr_scope_attrs[f"{name}:{pname}"] = scope_attrs
-                elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
+                elem_kind = ptr_kind_of(
+                    pty, self.simd_bits, self.tune_values,
+                    self.consts).removeprefix("ptr_")
                 if size is not None:
                     self.ptr_extents[f"%{pname}"] = (size, padded)
                 attrs = []
@@ -4586,7 +4879,6 @@ finish:
                     attrs.append("readonly")
                 attrs.append("captures(none)")
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
-                elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
                 self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                    f"{name}:{pname}")
                 if pty.elem is not None and pty.elem.kind == "int":
@@ -4674,9 +4966,14 @@ finish:
                 self.cur.emit(f"  call void @llvm.assume(i1 {c})")
         self.gen_block(body)
         if self.cur.term is None:
-            # 末尾returnなし: voidはret void、それ以外は未定義動作（unreachable）
-            self.cur.term = "  ret void" if self.ret_kind == "void" \
-                else "  unreachable"
+            # 末尾returnなし: voidはret void、mainはC準拠で0を返す、
+            # それ以外は未定義動作（unreachable）
+            if self.ret_kind == "void":
+                self.cur.term = "  ret void"
+            elif name == "main":
+                self.cur.term = "  ret i32 0"
+            else:
+                self.cur.term = "  unreachable"
 
         fn_attrs = ["nounwind", "willreturn", "mustprogress"]
         if any(a == "hot" for a, *_ in anns):
@@ -4709,6 +5006,51 @@ finish:
         out.append("}")
         return out
 
+    def extern_declare(self, ext):
+        """extern fn の declare 行。前提属性は定義側と同じ規則で
+        付ける（--check では付けない）。nounwind 等の関数属性は
+        付けない（C側が何をするかは宣言だけでは分からないため）。
+        """
+        params, ret = ext.args
+        name, variadic = ext.value
+        param_strs = []
+        for _pname, pty in params:
+            if pty.kind != "ptr":
+                param_strs.append(llvm_of_kind(self.kind_of(pty)))
+                continue
+            attrs = []
+            if not self.check:
+                size, padded = self.ptr_premise(pty)
+                writable = any(a in ("mut", "write", "writeonly")
+                               for a in pty.attrs)
+                for a in pty.attrs:
+                    if a.startswith("align="):
+                        av = a.split("=", 1)[1]
+                        attrs.append(
+                            f"align {resolve_size(av, self.tune_values, self.consts) if not av.isdigit() else av}")
+                    elif a in ("noalias", "nonnull", "readonly",
+                               "writeonly") and a not in attrs:
+                        attrs.append(a)
+                if size is not None and size + padded > 0:
+                    elem_kind = ptr_kind_of(
+                        pty, self.simd_bits, self.tune_values,
+                        self.consts).removeprefix("ptr_")
+                    nbytes = (size + padded) * align_of(elem_kind)
+                    if "nonnull" in pty.attrs:
+                        attrs.append(f"dereferenceable({nbytes})")
+                    else:
+                        attrs.append(
+                            f"dereferenceable_or_null({nbytes})")
+                if not writable and "readonly" not in attrs \
+                        and "writeonly" not in attrs:
+                    attrs.append("readonly")
+            param_strs.append(
+                "ptr" + (f" {' '.join(attrs)}" if attrs else ""))
+        if variadic:
+            param_strs.append("...")
+        return (f"declare {llvm_of_kind(self.kind_of(ret))} "
+                f"@{name}({', '.join(param_strs)})")
+
     def generate(self):
         fn_texts = [self.gen_function(fn) for fn in self.fns]
         # @parallel のワーカ関数を生成（ジョブは関数生成中に登録される）
@@ -4735,9 +5077,13 @@ finish:
         for line in sorted(self.declares):
             if line not in out:
                 out.append(line)
+        for ext in self.externs:
+            out.append(self.extern_declare(ext))
         if self.check:
-            out.append("declare i64 @write(i32, ptr, i64)")
-            if not self.used_parallel:
+            if "write" not in self.extern_names:
+                out.append("declare i64 @write(i32, ptr, i64)")
+            if not self.used_parallel \
+                    and "abort" not in self.extern_names:
                 # プールランタイム側でも宣言するため重複させない
                 out.append("declare void @abort() noreturn")
             out.append("")

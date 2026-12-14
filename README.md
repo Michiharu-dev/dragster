@@ -45,6 +45,8 @@
   整数SIMD・int8積和 `maddubs`/`maddwd`/`vpdpbusd`（VNNIなし環境向け
   厳密フォールバック付き）・飽和変換 `clamp_*`、
   if/for・2次元静的バッファ対応）
+- `examples/hello.dsr` — 単体動作の最小例（`extern fn` で C 関数宣言、
+  文字列リテラル、`fn main`。`clang hello.ll -o hello` で単体実行）
 - `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
 - `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
 - `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション。
