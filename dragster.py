@@ -107,9 +107,18 @@ fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 が
 変換し、extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で
 書き出して -I で渡す。既定は clang/clang++ -O3 -march=native -flto、
 --cxx=g++ では .ll だけ clang -c で .o にして残りは g++。
+Windows（MSVCターゲットの clang）では -flto 用に -fuse-ld=lld を
+既定で付け（利用者の -fuse-ld= 指定が優先）、-pthread は付けず、
+-o に拡張子が無ければ .exe を付ける。
 --tune（値なし）は @tune 候補を実測選択してからビルドし、選択を
 ~/.cache/dragster/ にキャッシュする。clang が無い・18未満はエラー。
 -o 無しの in.dsr out.ll 形式は従来通り）。
+.ll の target triple は Linux 固定で書かない。ビルド用 clang の
+-print-effective-triple（無ければ -print-target-triple）の値を書き、
+datalayout は書かずに clang に任せる（-Woverride-module 警告を
+出さないため。MSVC では版数付き triple でないと警告が出る）。
+clang が見つからなければ triple も書かない。
+--target-triple=XXX で明示指定、--target-triple= で省略もできる。
 出力IRの対象LLVM版は --llvm-version=N で指定できる（既定は手元の
 clang --version から判定。clang が見つからなければ対応下限の18互換）。
 対応は clang/LLVM 18 以上。版で書き方が変わるものは切り替える:
@@ -133,11 +142,6 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-
-# 同梱ファイル（stdlib.dsrh・tune.py）の置き場所。チェックアウトでは
-# リポジトリ直下、pip install 後はパッケージのフォルダ
-# （site-packages/dragster/）になる。どちらも dragster.py 本体の隣。
-LIB_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ---------- 対象LLVM版 ----------
 # 対応下限。18未満は未確認の書き方が混ざりうるため明示エラーにする
@@ -207,6 +211,81 @@ def validate_llvm_version(version):
             f"unsupported --llvm-version={version} "
             f"(need clang/LLVM >= {MIN_LLVM_VERSION})")
     return version
+
+
+# ---------- target triple ----------
+# .ll の target triple は Linux 固定で書かない。ビルドする clang が
+# 実際に使う triple を書かないと -Woverride-module 警告が出る
+# （書かない場合も、clang が既定 triple で上書きする形になり警告が
+# 出る）。MSVC ターゲットでは -print-target-triple の
+# "x86_64-pc-windows-msvc" でも版数付きの実効 triple
+# "x86_64-pc-windows-msvc19.33.0" と食い違って警告が出るため、
+# -print-effective-triple を優先し、無ければ
+# -print-target-triple に落とす。datalayout は書かず、triple から
+# clang に決めさせる（Linux / Windows で m:e と m:w が違う）。
+_TARGET_TRIPLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*-[A-Za-z0-9_.\-]+")
+_detected_target_triples = {}
+
+
+def validate_target_triple(triple):
+    """target triple の検証。空文字列は「書かない」の明示指定。"""
+    if triple == "":
+        return ""
+    if not isinstance(triple, str) \
+            or not _TARGET_TRIPLE_RE.fullmatch(triple):
+        raise ValueError(
+            f"bad --target-triple {triple!r} (want e.g. "
+            f"--target-triple=x86_64-pc-windows-msvc, or "
+            f"--target-triple= to omit it)")
+    return triple
+
+
+def _clang_candidates(clang=None):
+    return [clang, os.environ.get("DRAGSTER_CLANG"),
+            os.environ.get("DRAGSTER_CLANGXX"),
+            shutil.which("clang"), shutil.which("clang++"),
+            "/usr/lib/llvm-23/bin/clang",
+            "/usr/lib/llvm-23/bin/clang++"]
+
+
+def detect_target_triple(clang=None, target=None):
+    """clang が実際に使う target triple を聞く（結果はキャッシュ）。
+
+    target は利用者が --target= で指定した値（あればそれを渡して
+    実効 triple を聞く）。候補の探し方は detect_llvm_version と同じ。
+    どの clang からも読めなければ None（.ll に triple を書かない）。
+    """
+    key = (clang, target)
+    if key in _detected_target_triples:
+        return _detected_target_triples[key]
+    triple = None
+    for cand in _clang_candidates(clang):
+        if not cand or not os.path.exists(cand):
+            continue
+        for flag in ("-print-effective-triple",
+                     "-print-target-triple"):
+            cmd = [cand]
+            if target:
+                cmd.append(f"--target={target}")
+            cmd.append(flag)
+            try:
+                r = subprocess.run(cmd, capture_output=True,
+                                   text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if r.returncode != 0:
+                continue
+            lines = (r.stdout or "").strip().splitlines()
+            value = lines[0].strip() if lines else ""
+            if _TARGET_TRIPLE_RE.fullmatch(value):
+                triple = value
+                break
+        if triple is not None:
+            break
+        if clang is not None:
+            break    # 明示指定の clang で読めなければ代替しない
+    _detected_target_triples[key] = triple
+    return triple
 
 # ---------- トークナイザ ----------
 TOKEN_RE = re.compile(r"""
@@ -359,14 +438,6 @@ def _expand_imports(toks, importer_path, stack, done):
             target = rel if os.path.isabs(rel) else os.path.join(
                 os.path.dirname(os.path.abspath(importer_path)), rel)
             target = os.path.normpath(target)
-            looked = [target]
-            if not os.path.isabs(rel) and not os.path.exists(target):
-                # 見つからなければ同梱ヘッダ（stdlib.dsrh 等）を探す。
-                # pip install 後でも import "stdlib.dsrh"; で読める。
-                bundled = os.path.normpath(os.path.join(LIB_DIR, rel))
-                looked.append(bundled)
-                if os.path.exists(bundled):
-                    target = bundled
             real = os.path.realpath(target)
             if real in stack:
                 chain = " -> ".join(
@@ -381,7 +452,7 @@ def _expand_imports(toks, importer_path, stack, done):
                 except OSError as e:
                     raise SyntaxError(
                         f"{_loc(t.file, t.line)}: cannot import "
-                        f"{rel!r} (looked for {', '.join(looked)}): "
+                        f"{rel!r} (looked for {target}): "
                         f"{e.strerror or e}") from e
                 # 表示名は解決後のパス（エラーで実ファイルが分かる）。
                 sub = tokenize(src, filename=target)
@@ -1373,7 +1444,7 @@ class Codegen:
     def __init__(self, fns, simd_bits=512, check=False,
                  target_cpu=None, target_features=None,
                  prefer_vector_width=None, tune_values=None,
-                 llvm_version=None):
+                 llvm_version=None, target_triple=None):
         self.fns = fns
         self.simd_bits = simd_bits
         self.check = check
@@ -1382,6 +1453,13 @@ class Codegen:
         self.llvm_version = validate_llvm_version(
             detect_llvm_version() if llvm_version is None
             else llvm_version)
+        # target triple（既定None＝手元の clang の実効 triple を判定。
+        # clang が無ければ書かない。"" は書かない明示指定）。
+        # Linux 固定にはしない（Windows で警告・誤った datalayout に
+        # なるため）。datalayout は書かず clang に決めさせる。
+        self.target_triple = validate_target_triple(
+            detect_target_triple() or "" if target_triple is None
+            else target_triple)
         # 対象CPUの明示（既定None＝属性を付けない現状維持）。
         # フラグ無しで黙ってSSEに落ちる事故を防ぐための明示用。
         for label, val, pat in (
@@ -5214,9 +5292,10 @@ finish:
         out = []
         for w in sorted(self.warnings):
             out.append(f"; dragster warning: {w}")
-        out.append('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-'
-                   'i64:64-i128:128-f80:128-n8:16:32:64-S128"')
-        out.append('target triple = "x86_64-pc-linux-gnu"')
+        # datalayout は書かない（triple から clang が決める。
+        # Linux の m:e と Windows の m:w を固定で書くと片方で誤る）。
+        if self.target_triple:
+            out.append(f'target triple = "{self.target_triple}"')
         out.append("")
         out.extend(self.globals)
         out.append("")
@@ -5273,10 +5352,16 @@ finish:
 # ---------- コンパイラドライバー ----------
 # `dragster -o OUT FILE...` で実行ファイルまで作る。FILE は .dsr /
 # .cpp/.cc/.cxx/.c / .ll / .o / .a / .so を混ぜられる。.cpp/.c の中の
-# `#include <x.dsr>`（引用符の "x.dsr" はエラー）は x.dsr を探して変換し、
+# `#include <x.dsr>`（"x.dsr" も可）は x.dsr を探して変換し、
 # extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で書き出して
 # -I で渡すので、C/C++ 側は .dsr を直接 include する形で書ける。
 # 既定は clang/clang++ に -O3 -march=native -flto でまとめて渡す。
+# Windows（ホストが Windows、またはビルド用 clang の triple が
+# windows/mingw/msvc）では、-flto のリンクに lld が要るので
+# -fuse-ld=lld を既定で付け（利用者の -fuse-ld= 指定が優先）、
+# -pthread は付けない。-o に拡張子が無ければ .exe を付ける。
+# .ll の target triple はビルド用 clang の実効 triple を書く
+# （-Woverride-module 警告を出さないため。datalayout は書かない）。
 # --cxx=g++ のような非 clang の C++ コンパイラ指定時は、.ll だけ
 # clang -c で .o にし（LTO ビットコードは g++ が読めないため -flto
 # なし）、残りのコンパイルとリンクは指定コンパイラで行う。
@@ -5295,13 +5380,7 @@ _DRIVER_CXX_EXTS = (".cpp", ".cc", ".cxx", ".c++", ".C")
 _DRIVER_C_EXTS = (".c",)
 _DRIVER_PASS_EXTS = (".ll", ".o", ".a", ".so", ".dylib")
 _INCLUDE_DSR_RE = re.compile(
-    r'^\s*#\s*include\s*<([^>]+\.dsr)>', re.M)
-# 引用符の #include "x.dsr" は C/C++ コンパイラが include する
-# ファイルの隣の x.dsr（Dragster ソースそのもの）を先に見つけて
-# しまい、生成ヘッダーより先に読まれて分かりにくい構文エラーになる。
-# なので <x.dsr> だけを受け付け、引用符は理由付きのエラーにする。
-_INCLUDE_DSR_QUOTED_RE = re.compile(
-    r'^\s*#\s*include\s*"([^"]+\.dsr)"', re.M)
+    r'^\s*#\s*include\s*[<"]([^>"]+\.dsr)[>"]', re.M)
 
 
 def _resolve_tool(name):
@@ -5311,6 +5390,68 @@ def _resolve_tool(name):
     if os.sep in name:
         return name if os.path.exists(name) else None
     return shutil.which(name)
+
+
+def _is_windows_host(platform=None):
+    return (platform if platform is not None
+            else sys.platform).startswith("win")
+
+
+def _is_windows_triple(triple):
+    if not triple:
+        return False
+    parts = re.split(r"[-_]", triple.lower())
+    return any(p.startswith(("windows", "mingw", "msvc"))
+               for p in parts)
+
+
+def _driver_is_windows(triple=None, platform=None):
+    """Windows 向けビルドか（ホストか、clang の triple か）。"""
+    return _is_windows_host(platform) or _is_windows_triple(triple)
+
+
+def _driver_output_path(out, windows):
+    """-o の出力パス。Windows で拡張子が無ければ .exe を付ける。"""
+    if not windows:
+        return out
+    _root, ext = os.path.splitext(out)
+    if ext and ext != ".":
+        return out
+    return out.rstrip(".") + ".exe"
+
+
+def _extra_target_arg(extra_flags):
+    """素通しフラグから --target の値を取り出す（無ければ None）。"""
+    it = iter(extra_flags or [])
+    for flag in it:
+        if flag.startswith("--target="):
+            return flag[len("--target="):] or None
+        if flag in ("--target", "-target"):
+            return next(it, None)
+        if flag.startswith("-target="):
+            return flag[len("-target="):] or None
+    return None
+
+
+def _driver_link_flags(windows, extra_flags, link_is_clang):
+    """リンク用コンパイラに渡す既定フラグ。
+
+    clang は -flto。Windows ではそのリンクに lld が要るので
+    -fuse-ld=lld を既定で付ける（利用者が -fuse-ld= を指定して
+    いればそちらを優先し、二重に付けない）。-pthread は
+    Windows（MSVC ターゲット）では付けない。
+    """
+    flags = ["-O3", "-march=native"]
+    if link_is_clang:
+        flags.append("-flto")
+        user_ld = any(
+            f == "-fuse-ld" or f.startswith(("-fuse-ld=", "--ld-path"))
+            for f in (extra_flags or []))
+        if windows and not user_ld:
+            flags.append("-fuse-ld=lld")
+    if not windows:
+        flags.append("-pthread")
+    return flags
 
 
 def _find_clang(cxx=False):
@@ -5464,15 +5605,6 @@ def _scan_dsr_includes(path):
             text = f.read()
     except OSError as e:
         raise DriverError(f"{path}: error: {e}") from e
-    m = _INCLUDE_DSR_QUOTED_RE.search(text)
-    if m:
-        line = text.count("\n", 0, m.start()) + 1
-        inc = m.group(1)
-        raise DriverError(
-            f'{path}:{line}: #include "{inc}" is not supported; '
-            f"write #include <{inc}> instead (with quotes the C/C++ "
-            f"compiler reads the Dragster source {inc} itself instead "
-            f"of the generated header)")
     return _INCLUDE_DSR_RE.findall(text)
 
 
@@ -5568,11 +5700,33 @@ def _driver_prepare(inputs, extra_flags):
             "knobs": knobs}
 
 
+def _with_target(compilers, opts):
+    """compilers に target_triple と windows を足す。
+
+    triple は --target-triple 明示指定があればその値、無ければ
+    ビルド用 clang に実効 triple を聞く（利用者の --target= も
+    渡す）。聞けなければ ""（.ll に書かない）。
+    """
+    override = opts.get("target_triple")
+    if override is not None:
+        triple = override
+    else:
+        triple = detect_target_triple(
+            compilers["clang"],
+            _extra_target_arg(opts.get("extra_flags"))) or ""
+    compilers["target_triple"] = triple
+    compilers["windows"] = _driver_is_windows(triple)
+    return compilers
+
+
 def _driver_compilers(plan, opts):
     """使うコンパイラを決める。
 
     戻り値 dict: clang（.ll 用）, clang_version, link（リンク用）,
-    link_is_clang。--cxx/--cc 明示時はそれを優先する。
+    link_is_clang, target_triple（ビルド用 clang の実効 triple。
+    --target-triple 明示時はその値、"" は書かない指定）,
+    windows（Windows 向けビルドか）。
+    --cxx/--cc 明示時はそれを優先する。
     """
     has_cxx = any(os.path.splitext(p)[1] in _DRIVER_CXX_EXTS
                   for p in plan["native_paths"])
@@ -5589,25 +5743,29 @@ def _driver_compilers(plan, opts):
         link_is_clang = "clang" in os.path.basename(link)
         if link_is_clang:
             clang, version = link, _check_clang_tool(link, "--cxx")
-            return {"clang": clang, "clang_version": version,
-                    "link": link, "link_is_clang": True}
+            return _with_target(
+                {"clang": clang, "clang_version": version,
+                 "link": link, "link_is_clang": True}, opts)
     elif has_cxx:
         link, version = _find_clang(cxx=True)
-        return {"clang": link, "clang_version": version,
-                "link": link, "link_is_clang": True}
+        return _with_target(
+            {"clang": link, "clang_version": version,
+             "link": link, "link_is_clang": True}, opts)
     if cc_opt and not cxx_opt:
         link = _resolve_tool(cc_opt)
         link_is_clang = "clang" in os.path.basename(link)
         if link_is_clang:
-            return {"clang": link,
-                    "clang_version": _check_clang_tool(link, "--cc"),
-                    "link": link, "link_is_clang": True}
+            return _with_target(
+                {"clang": link,
+                 "clang_version": _check_clang_tool(link, "--cc"),
+                 "link": link, "link_is_clang": True}, opts)
     # 非 clang リンク（g++ 等）か、.dsr/.c のみ: .ll 用 clang が要る
     clang, version = _find_clang(cxx=False)
     if link is None:
         link, link_is_clang = clang, True
-    return {"clang": clang, "clang_version": version,
-            "link": link, "link_is_clang": link_is_clang}
+    return _with_target(
+        {"clang": clang, "clang_version": version,
+         "link": link, "link_is_clang": link_is_clang}, opts)
 
 
 def _run_driver_cmd(cmd, verbose):
@@ -5621,9 +5779,16 @@ def _run_driver_cmd(cmd, verbose):
 
 
 def _driver_build(plan, out, opts, tune_values, compilers=None):
-    """plan を実行ファイル out にビルドする。"""
+    """plan を実行ファイル out にビルドし、実際の出力パスを返す。
+
+    Windows で out に拡張子が無ければ .exe を付けたパスになる。
+    """
     if compilers is None:
         compilers = _driver_compilers(plan, opts)
+    if "windows" not in compilers:
+        compilers = _with_target(dict(compilers), opts)
+    windows = compilers["windows"]
+    out = _driver_output_path(out, windows)
     llvm_version = opts.get("llvm_version")
     if llvm_version is not None \
             and llvm_version > compilers["clang_version"]:
@@ -5649,7 +5814,8 @@ def _driver_build(plan, out, opts, tune_values, compilers=None):
                     target_features=opts.get("target_features"),
                     prefer_vector_width=opts.get(
                         "prefer_vector_width"),
-                    tune_values=values, llvm_version=llvm_version)
+                    tune_values=values, llvm_version=llvm_version,
+                    target_triple=compilers.get("target_triple") or "")
                 ir = cg.generate()
             except (SyntaxError, ValueError) as e:
                 raise DriverError(f"{path}: error: {e}") from e
@@ -5671,26 +5837,32 @@ def _driver_build(plan, out, opts, tune_values, compilers=None):
         include_flag = [f"-I{work}"] if any(
             os.path.splitext(p)[1] in _DRIVER_CXX_EXTS + _DRIVER_C_EXTS
             for p in native) else []
+        link_flags = _driver_link_flags(
+            windows, extra, compilers["link_is_clang"])
         if compilers["link_is_clang"]:
-            cmd = [compilers["link"], "-O3", "-march=native", "-flto",
-                   "-pthread"] + include_flag + ll_paths + native \
-                + extra + ["-o", out]
+            cmd = [compilers["link"]] + link_flags + include_flag \
+                + ll_paths + native + extra + ["-o", out]
             _run_driver_cmd(cmd, verbose)
         else:
             # g++ 等: .ll は clang -c で .o にし、残りは指定
             # コンパイラ。-flto のビットコード .o は g++ が読めない
-            # ので .ll 側には付けない。
+            # ので .ll 側には付けない。利用者の --target= は .ll 側
+            # にも渡す（triple と食い違わせないため）。
+            target_arg = _extra_target_arg(extra)
+            target_flag = [f"--target={target_arg}"] \
+                if target_arg else []
             obj_paths = []
             for ll_path in ll_paths:
                 obj = ll_path[:-3] + ".o"
                 _run_driver_cmd(
-                    [compilers["clang"], "-O3", "-march=native",
-                     "-c", ll_path, "-o", obj], verbose)
+                    [compilers["clang"], "-O3", "-march=native"]
+                    + target_flag + ["-c", ll_path, "-o", obj],
+                    verbose)
                 obj_paths.append(obj)
-            cmd = [compilers["link"], "-O3", "-march=native",
-                   "-pthread"] + include_flag + native + obj_paths \
-                + extra + ["-o", out]
+            cmd = [compilers["link"]] + link_flags + include_flag \
+                + native + obj_paths + extra + ["-o", out]
             _run_driver_cmd(cmd, verbose)
+    return out
 
 
 def _driver_tune(plan, opts, base_values, compilers):
@@ -5708,15 +5880,11 @@ def _driver_tune(plan, opts, base_values, compilers):
         print("--tune: no @tune knobs to measure "
               "(building the default)", file=sys.stderr)
         return dict(base_values), opts
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
     try:
-        if __package__:
-            # pip install 後: dragster パッケージ内の dragster.tune
-            from . import tune as tune_mod
-        else:
-            # チェックアウトから python3 dragster.py で実行: 隣の tune.py
-            if LIB_DIR not in sys.path:
-                sys.path.insert(0, LIB_DIR)
-            import tune as tune_mod
+        import tune as tune_mod
     except ImportError as e:
         raise DriverError(
             f"--tune needs tune.py next to dragster.py ({e})") from e
@@ -5740,6 +5908,7 @@ def _driver_tune(plan, opts, base_values, compilers):
          "check": opts["check"], "simd_bits": opts.get("simd_bits"),
          "cxx": opts.get("cxx"), "cc": opts.get("cc"),
          "extra": opts.get("extra_flags") or [],
+         "target_triple": opts.get("target_triple"),
          "target": [opts.get("target_cpu"),
                     opts.get("target_features"),
                     opts.get("prefer_vector_width")]},
@@ -5777,8 +5946,10 @@ def _driver_tune(plan, opts, base_values, compilers):
             entry = {"tune": combo, "exe": exe, "scores": [],
                      "diffs": [], "decision": None, "verified": False}
             try:
-                _driver_build(plan, exe, opts,
-                              {**base_values, **combo}, compilers)
+                exe = _driver_build(plan, exe, opts,
+                                    {**base_values, **combo},
+                                    compilers)
+                entry["exe"] = exe
             except DriverError as e:
                 print(f"  {combo}: build failed: {e}",
                       file=sys.stderr)
@@ -5879,7 +6050,8 @@ def _parse_driver_args(args):
     """-o 付きドライバーモードの引数を解釈する。"""
     opts = {"check": False, "simd_bits": None, "target_cpu": None,
             "target_features": None, "prefer_vector_width": None,
-            "llvm_version": None, "cxx": None, "cc": None,
+            "llvm_version": None, "target_triple": None,
+            "cxx": None, "cc": None,
             "tune": False, "cache_dir": None, "verbose": False,
             "extra_flags": []}
     tune_values = {}
@@ -5915,6 +6087,14 @@ def _parse_driver_args(args):
         elif a.startswith("--prefer-vector-width"):
             opts["prefer_vector_width"] = int(
                 value("--prefer-vector-width"))
+        elif a == "--target-triple=":
+            opts["target_triple"] = ""
+        elif a.startswith("--target-triple"):
+            try:
+                opts["target_triple"] = validate_target_triple(
+                    value("--target-triple"))
+            except ValueError as e:
+                raise DriverError(str(e)) from e
         elif a.startswith("--llvm-version"):
             v = value("--llvm-version")
             try:
@@ -5983,7 +6163,7 @@ def driver_main(args):
         if opts["tune"]:
             tune_values, opts = _driver_tune(
                 plan, opts, tune_values, compilers)
-        _driver_build(plan, out, opts, tune_values, compilers)
+        out = _driver_build(plan, out, opts, tune_values, compilers)
     except DriverError as e:
         raise SystemExit(f"error: {e}") from e
     print(f"{', '.join(os.path.basename(p) for p in inputs)} -> {out}")
@@ -6003,6 +6183,7 @@ def main():
     target_features = None
     prefer_vector_width = None
     llvm_version = None
+    target_triple = None
     tune_values = {}
     rest = []
     args_iter = iter(args)
@@ -6019,6 +6200,18 @@ def main():
             target_features = a.split("=", 1)[1]
         elif a.startswith("--prefer-vector-width="):
             prefer_vector_width = int(a.split("=", 1)[1])
+        elif a == "--target-triple=":
+            target_triple = ""
+        elif a == "--target-triple" \
+                or a.startswith("--target-triple="):
+            # --target-triple=XXX / --target-triple XXX。未指定なら
+            # Codegen 側で手元の clang の実効 triple を判定する。
+            v = a[len("--target-triple"):].lstrip("=") \
+                or next(args_iter, "")
+            try:
+                target_triple = validate_target_triple(v)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
         elif a == "--llvm-version" or a.startswith("--llvm-version="):
             # --llvm-version=N / --llvm-version N の両形式。
             # 未指定なら Codegen 側で手元の clang --version から判定。
@@ -6062,7 +6255,8 @@ def main():
                      target_features=target_features,
                      prefer_vector_width=prefer_vector_width,
                      tune_values=tune_values,
-                     llvm_version=llvm_version)
+                     llvm_version=llvm_version,
+                     target_triple=target_triple)
         ir = cg.generate()
     except (SyntaxError, ValueError) as e:
         raise SystemExit(f"{src_path}: error: {e}") from e

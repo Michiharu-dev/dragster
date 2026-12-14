@@ -157,6 +157,12 @@ python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
   `--cxx=g++` では `.ll` だけ clang で `.o` にして残りは g++
   （LTO ビットコードは g++ が読めないため、その分だけ最適化の
   境界が切れる）
+- Windows（MSVCターゲットの clang）では `-flto` 用に
+  `-fuse-ld=lld` が既定で付き（自分で `-fuse-ld=` を指定したら
+  そちらが優先）、`-pthread` は付かない。`-o hello` のように
+  拡張子が無ければ `hello.exe` になる。生成 `.ll` の target
+  triple はビルド用 clang の実効 triple を書くので
+  `-Woverride-module` 警告は出ない（datalayout は書かない）
 - `--tune`（値なし）は `@tune` 候補を実測して選んでからビルドする。
   候補の実行ファイルを繰り返し走らせるので、ベンチマーク的な
   プログラム向け。自己照合して失敗時に非0で落ちる形にしておくこと

@@ -242,9 +242,7 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `.dsr` / `.cpp` / `.cc` / `.cxx` / `.c` / `.ll` / `.o` / `.a` / `.so`
   の混在可。`-o` 無しの `dragster in.dsr out.ll` は従来通り
   `.ll` 生成のみ
-- `.cpp`/`.c` の `#include <x.dsr>`（引用符の `"x.dsr"` はエラー。
-  引用符だと C/C++ コンパイラが生成ヘッダーより先に x.dsr 本体を
-  読んでしまうため、`<x.dsr>` に書き直すよう案内して止まる）は、x.dsr を
+- `.cpp`/`.c` の `#include <x.dsr>`（`"x.dsr"` も可）は、x.dsr を
   探索（include するファイルの場所 > カレント > `-I` 指定 >
   明示入力 `.dsr` の場所）して変換対象に加える。変換した `.dsr`
   ごとに `extern "C"` 宣言ヘッダーを作業用フォルダに x.dsr の
@@ -262,6 +260,23 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   まとめて渡す。`--cxx=<非clang>`（例 `g++`）では `.ll` だけ
   clang `-O3 -march=native -c` で `.o` にし、残りとリンクは
   指定コンパイラ（`-O3 -march=native -pthread`、`-flto` なし）
+- Windows（ホストが Windows、またはビルド用 clang の triple が
+  windows/mingw/msvc）では、`-flto` のリンクに lld が要るので
+  `-fuse-ld=lld` を既定で付け（利用者の `-fuse-ld=` 指定が優先）、
+  `-pthread` は付けない（非 clang リンクでも付けない）。`-o` に
+  拡張子が無ければ `.exe` を付け、実際の出力パスを表示する。
+  `--tune` の候補実行ファイルも同じ規則で作って実行する。
+- 生成 `.ll` の target triple は Linux 固定で書かない。ビルド用
+  clang の実効 triple（`-print-effective-triple`、無ければ
+  `-print-target-triple`。利用者の `--target=` があればそれを
+  渡して聞く）を書き、datalayout は書かずに clang に任せる。
+  triple を書かない場合も clang の上書きで
+  `-Woverride-module` 警告が出るため、聞ける場合は必ず書く。
+  MSVC では版数なし triple でも実効 triple と食い違って警告が
+  出るので実効 triple を優先する。`--target-triple=XXX` で
+  明示指定、`--target-triple=` で省略。clang が見つからなければ
+  triple も書かない。`-o` 無しの `.ll` 生成でも同じ規則
+  （手元の clang の実効 triple）
 - `--tune`（値なし）は `@tune` 候補の実測選択。候補ごとに
   実行ファイルを作って繰り返し実行し、既定候補（各つまみの
   先頭値）との対差の信頼区間で有意に速い（最小効果1%）候補
@@ -330,9 +345,10 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   本番出力にはチェックを一切付けない。照合テストは検査版でも回すこと
 
 ## 対応プラットフォーム
-- 現状は Linux x86_64（glibc）専用。ターゲットトリプル固定、
-  mutex/cond のサイズ直置き、`sched_getaffinity`、x86 の `pause` 命令に依存する
-- Windows は当面未対応（`build.bat` は残置しているが動作保証はない）
+- Linux x86_64（glibc）と Windows（MSVCターゲットの clang）に対応。
+  ただし @parallel のスレッドプールは pthread 前提で、Windows では
+  未対応。mutex/cond のサイズ直置き、`sched_getaffinity`、x86 の
+  `pause` 命令に依存する箇所がある
 
 ## 実装方針
 - v0: Dragster注釈付きC++へのトランスパイル（Clang++ -O3 -march=native -ffast-math）

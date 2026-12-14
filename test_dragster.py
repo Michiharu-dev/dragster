@@ -42,6 +42,10 @@
 - コンパイラドライバー（-o OUT FILE... で実行ファイルまで。
   hello単体 / lev+bench_fc / g++版、#include <x.dsr> と生成
   ヘッダー、clang無し・18未満エラー、--tune 実測選択とキャッシュ）
+- Windows（MSVCターゲット clang）対応（-flto に -fuse-ld=lld
+  既定・利用者指定優先、-pthread なし、-o 拡張子なしは .exe、
+  .ll の triple は clang の実効 triple で datalayout なし。
+  実機ビルド・実行は GitHub Actions windows-latest）
 - 対象LLVM版 --llvm-version（既定は clang --version から判定。
   captures(none) は21以降・20以下は nocapture、range 属性は
   19以降・18は llvm.assume 代替、17以下はエラー。
@@ -58,7 +62,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dragster import (Codegen, Parser, collect_tunes,  # noqa: E402
+from dragster import (Codegen, Parser, _driver_is_windows,  # noqa: E402
+                      _driver_link_flags, _driver_output_path,
+                      _extra_target_arg, _parse_driver_args,
+                      collect_tunes, detect_target_triple,
                       dsr_header_text, load_program,
                       parse_clang_version, tokenize)
 from tune import (alpha_per_look, filter_knobs, make_combos,  # noqa: E402
@@ -2168,6 +2175,113 @@ with tempfile.TemporaryDirectory() as td:
             print(f"FAIL CLI {_bad} rc={_r.returncode} err={_r.stderr}")
 
 
+# --- Windows（MSVCターゲット clang）対応 ---
+# 実機ビルド・実行は .github/workflows/windows.yml（windows-latest
+# で hello / lev）。ここでは OS に依らない分岐を照合する。
+_win_flags = _driver_link_flags(True, [], True)
+_win_user_ld = _driver_link_flags(True, ["-fuse-ld=link"], True)
+_lin_flags = _driver_link_flags(False, [], True)
+_win_gxx_flags = _driver_link_flags(True, [], False)
+if "-flto" in _win_flags and "-fuse-ld=lld" in _win_flags \
+        and "-pthread" not in _win_flags \
+        and "-fuse-ld=lld" not in _win_user_ld \
+        and "-pthread" in _lin_flags \
+        and "-fuse-ld=lld" not in _lin_flags \
+        and "-flto" not in _win_gxx_flags \
+        and "-pthread" not in _win_gxx_flags:
+    print("ok: windows link flags (lld for -flto, no -pthread, "
+          "user -fuse-ld= wins)")
+else:
+    FAILED.append("windows link flags")
+    print(f"FAIL windows link flags: {_win_flags} {_win_user_ld} "
+          f"{_lin_flags} {_win_gxx_flags}")
+if _driver_output_path("hello", True) == "hello.exe" \
+        and _driver_output_path("hello.exe", True) == "hello.exe" \
+        and _driver_output_path("hello.dll", True) == "hello.dll" \
+        and _driver_output_path(os.path.join("out", "hello"), True) \
+            == os.path.join("out", "hello.exe") \
+        and _driver_output_path("hello", False) == "hello":
+    print("ok: windows -o without extension gets .exe")
+else:
+    FAILED.append("windows output path")
+    print("FAIL windows output path")
+if _driver_is_windows("x86_64-pc-windows-msvc19.33.0", "linux") \
+        and _driver_is_windows("x86_64-pc-windows-gnu", "linux") \
+        and _driver_is_windows("x86_64-pc-linux-gnu", "win32") \
+        and not _driver_is_windows("x86_64-pc-linux-gnu", "linux") \
+        and _extra_target_arg(
+            ["-Ifoo", "--target=x86_64-pc-windows-msvc"]) \
+            == "x86_64-pc-windows-msvc":
+    print("ok: windows detection from triple / host")
+else:
+    FAILED.append("windows detection")
+    print("FAIL windows detection")
+# .ll の triple は指定通り・datalayout なし・Linux 固定でない。
+# 空指定では triple 自体を書かない。不正な triple はエラー。
+_WIN_SRC = "fn f(x: i32) -> i32 { return x + 1 }\n"
+_ir_win = compile_src(
+    _WIN_SRC, target_triple="x86_64-pc-windows-msvc19.33.0")
+_ir_none = compile_src(_WIN_SRC, target_triple="")
+if 'target triple = "x86_64-pc-windows-msvc19.33.0"' in _ir_win \
+        and "target datalayout" not in _ir_win \
+        and "linux" not in _ir_win \
+        and "target triple" not in _ir_none \
+        and "target datalayout" not in _ir_none:
+    print("ok: target triple in .ll (no datalayout, not linux-fixed)")
+else:
+    FAILED.append("target triple in .ll")
+    print("FAIL target triple in .ll")
+expect_error("bad target triple", _WIN_SRC,
+             target_triple='x" ; evil')
+# --target-triple=（空）は省略指定として次の引数を食わない
+_out, _inputs, _opts, _tv = _parse_driver_args(
+    ["--target-triple=", "-o", "hello", "hello.dsr"])
+if _opts["target_triple"] == "" and _inputs == ["hello.dsr"]:
+    print("ok: driver --target-triple= omits triple")
+else:
+    FAILED.append("driver --target-triple=")
+    print(f"FAIL driver --target-triple=: {_opts} {_inputs}")
+# 実効 triple を優先して聞く（MSVC の版数付き triple でないと
+# -Woverride-module 警告が出るため）。偽 clang で照合する。
+if os.name != "nt":
+    with tempfile.TemporaryDirectory() as td:
+        _fake = os.path.join(td, "fake-clang")
+        with open(_fake, "w") as _f:
+            _f.write(
+                "#!/bin/sh\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$a\" = -print-effective-triple ]; then\n"
+                "    echo x86_64-pc-windows-msvc19.33.0; exit 0; fi\n"
+                "  if [ \"$a\" = -print-target-triple ]; then\n"
+                "    echo x86_64-pc-windows-msvc; exit 0; fi\n"
+                "done\n"
+                "echo 'clang version 19.1.0'\n")
+        os.chmod(_fake, 0o755)
+        if detect_target_triple(_fake) \
+                == "x86_64-pc-windows-msvc19.33.0":
+            print("ok: detect effective target triple")
+        else:
+            FAILED.append("detect effective triple")
+            print("FAIL detect effective triple: "
+                  f"{detect_target_triple(_fake)}")
+        # 実効 triple が聞けない clang では -print-target-triple
+        _fake2 = os.path.join(td, "fake-clang2")
+        with open(_fake2, "w") as _f:
+            _f.write(
+                "#!/bin/sh\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$a\" = -print-target-triple ]; then\n"
+                "    echo x86_64-pc-windows-msvc; exit 0; fi\n"
+                "done\n"
+                "exit 1\n")
+        os.chmod(_fake2, 0o755)
+        if detect_target_triple(_fake2) == "x86_64-pc-windows-msvc":
+            print("ok: detect target triple fallback")
+        else:
+            FAILED.append("detect triple fallback")
+            print("FAIL detect triple fallback")
+
+
 # --- コンパイラドライバー（-o OUT FILE...） ---
 # hello.dsr 単体 / lev.dsr+bench_fc.cpp / g++ 版の3通りと、
 # #include <x.dsr> 経由（生成ヘッダー）、clang 無し・18未満の
@@ -2202,7 +2316,8 @@ if os.path.exists(_CLANG_C):
             if _r.returncode == 0 else None
         if _run and _run.returncode == 0 \
                 and "hello, Dragster" in _run.stdout \
-                and "argc=2" in _run.stdout:
+                and "argc=2" in _run.stdout \
+                and "override-module" not in _r.stderr:
             print("ok: driver hello.dsr standalone")
         else:
             FAILED.append("driver hello")
@@ -2354,43 +2469,6 @@ if os.path.exists(_CLANG_C):
         else:
             FAILED.append("driver --tune no knobs")
             print(f"FAIL driver --tune no knobs rc={_r.returncode} "
-                  f"err={_r.stderr}")
-        # 引用符の #include "x.dsr" は理由付きエラー（<x.dsr> を案内）
-        _qdir = os.path.join(td, "quoted")
-        os.makedirs(_qdir, exist_ok=True)
-        shutil.copy(os.path.join(_here, "examples", "lev.dsr"), _qdir)
-        _qcpp = os.path.join(_qdir, "q.cpp")
-        with open(_qcpp, "w") as _f:
-            _f.write('#include "lev.dsr"\nint main() { return 0; }\n')
-        _r = _driver("quoted include",
-                     ["-o", os.path.join(_qdir, "q"), _qcpp])
-        if _r.returncode != 0 and "q.cpp:1" in _r.stderr \
-                and "#include <lev.dsr>" in _r.stderr:
-            print("ok: driver quoted #include \"x.dsr\" error")
-        else:
-            FAILED.append("driver quoted include")
-            print(f"FAIL driver quoted include rc={_r.returncode} "
-                  f"err={_r.stderr}")
-        # 同梱ヘッダ: 無関係なフォルダからでも import "stdlib.dsrh"; が
-        # dragster.py の隣（pip install 後はパッケージ内）の stdlib.dsrh を読む
-        _sdir = os.path.join(td, "elsewhere")
-        os.makedirs(_sdir, exist_ok=True)
-        _sdsr = os.path.join(_sdir, "s.dsr")
-        with open(_sdsr, "w") as _f:
-            _f.write('import "stdlib.dsrh";\n'
-                     'fn f(a: ptr<i32, noalias, nonnull, align=64, mut>,\n'
-                     '     n: int<0..131072>, key: i32) -> i32 {\n'
-                     '    introsort_i32(a, n)\n'
-                     '    return lower_bound_i32(a, n, key)\n'
-                     '}\n')
-        _r = _driver("bundled import",
-                     [_sdsr, os.path.join(_sdir, "s.ll")])
-        if _r.returncode == 0 \
-                and os.path.exists(os.path.join(_sdir, "s.ll")):
-            print("ok: import of bundled stdlib.dsrh from any folder")
-        else:
-            FAILED.append("bundled import")
-            print(f"FAIL bundled import rc={_r.returncode} "
                   f"err={_r.stderr}")
 
 

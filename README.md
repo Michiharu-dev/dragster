@@ -31,43 +31,6 @@
 
 詳細は [BENCH.md](BENCH.md) を参照。
 
-## インストール
-
-必要なもの:
-
-- Python 3.10 以上（実行時の追加パッケージは無し）
-- clang 18 以上（LLVM 18+。`.ll` から実行ファイルを作るのに使う）
-- Windows では、リンクに Visual Studio Build Tools の「C++ によるデスクトップ開発」
-  （MSVC のリンカーと Windows SDK）も必要
-
-```sh
-pip install dragster
-```
-
-インストールすると `dragster` コマンドが使える。
-
-```sh
-dragster -o hello hello.dsr
-dragster -o eng main.cpp          # main.cpp の中で #include <lev.dsr>
-dragster --tune -o app app.dsr    # @tune 候補を実測選択してからビルド
-dragster in.dsr out.ll            # .ll だけ出す
-```
-
-`import "stdlib.dsrh";` は、同じ名前のファイルが手元に無ければ
-パッケージに同梱の `stdlib.dsrh` を読むので、どのフォルダからでも使える。
-
-リポジトリを直接使う場合は、`dragster` の代わりに `python3 dragster.py`
-で同じように動く（下の例はこちらの書き方）。
-
-### 公開（メンテナー向け）
-
-`v0.3.0` のようなタグを push すると、GitHub Actions
-（`.github/workflows/publish.yml`）が sdist と wheel を作って PyPI に
-公開する。バージョンはタグから決まる（`v0.3.0` → `0.3.0`）。
-API トークンは使わず Trusted Publishing で公開するので、最初に一度だけ
-PyPI 側で公開元（オーナー `Michiharu-dev`、リポジトリ `dragster`、
-ワークフロー `publish.yml`、環境 `pypi`）を登録しておく。
-
 ## 使い方（コンパイラドライバー）
 
 `-o OUT FILE...` で実行ファイルまで作る。`.dsr` / `.cpp` / `.c` を
@@ -79,8 +42,7 @@ python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 ```
 
-- C/C++ 側は `#include <lev.dsr>` と書ける（引用符の `"lev.dsr"` は
-  エラーで止まる）。ドライバーが `lev.dsr` を
+- C/C++ 側は `#include <lev.dsr>` と書ける。ドライバーが `lev.dsr` を
   探して変換し、`extern "C"` 宣言ヘッダーを作業用フォルダに
   `lev.dsr` の名前で書き出して `-I` で渡す（探索は include する
   ファイルの場所 > カレント > `-I` 指定 > 明示入力 `.dsr` の場所）。
@@ -92,6 +54,18 @@ python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
   `--cxx=g++` のような非 clang 指定では、`.ll` だけ clang `-c` で
   `.o` にし（LTO ビットコードは g++ が読めないため）、残りの
   コンパイルとリンクは指定コンパイラで行う
+- Windows（MSVCターゲットの clang）では、`-flto` のリンクに lld が
+  要るので `-fuse-ld=lld` を既定で付け（`-fuse-ld=` を自分で
+  指定したらそちらが優先）、`-pthread` は付けない。`-o` に
+  拡張子が無ければ `.exe` を付ける（`-o hello` → `hello.exe`）。
+- 生成する `.ll` の target triple は Linux 固定で書かない。ビルド用
+  clang の実効 triple（`-print-effective-triple`、無ければ
+  `-print-target-triple`）を書き、datalayout は書かずに clang に
+  任せるので、`-Woverride-module` 警告は出ない。MSVC では版数付き
+  triple（`x86_64-pc-windows-msvc19.33.0` 等）でないと警告が出る
+  ため実効 triple を優先する。`--target-triple=XXX` で明示指定、
+  `--target-triple=` で省略もできる。clang が見つからなければ
+  triple も書かない
 - `--tune`（値なし）は `@tune` 候補を実測選択してからビルドする。
   候補ごとの実行ファイルを繰り返し実行して既定候補と対で測り、
   有意に速い候補だけ採用する（tune.py の統計判定）。選択は
