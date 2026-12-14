@@ -57,7 +57,8 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 コンパイルエラー。切り捨てたい場合は明示キャスト u8(x) 等を書く
 （キャストは切り捨て、飽和は clamp_*）。複合代入は対象型の幅で回る。
 注釈は既知の一覧のみ（未知・配置違いは行番号付きエラー）。
-@assume(式) は llvm.assume になり、--check では実行時検査になる。
+@assume(式) は llvm.assume になり、--check では実行時検査になる
+（関数・for・if・文の前に置け、if では @likely/@branchless と併用可）。
 @likely / @likely(95) / @unlikely / @unlikely(95) は if の分岐重み
 （!prof branch_weights）。数字は「高確率側」の百分率（51..99、既定99）。
 嘘でも壊れないが遅くなる。@branchless は if の両側が同じ変数への
@@ -240,14 +241,16 @@ def collect_tunes(fns):
 
 
 # 使える注釈の一覧（未知の注釈はタイポとしてコンパイルエラー）。
-# 配置: fn = 関数、for = forループ、if = if文、stmt = 文（@assume のみ）。
+# 配置: fn = 関数、for = forループ、if = if文、stmt = 文。
+# @assume は文の前に置く前提宣言なので if の前でも使える
+# （@likely/@branchless との併用も可。if の直前に評価される）。
 ANNOTATIONS = {
     "hot": ("fn",), "cold": ("fn",), "pure": ("fn",),
     "inline": ("fn",), "fastmath": ("fn",),
     "simd": ("for",), "unroll": ("for",), "interleave": ("for",),
     "ivdep": ("for",), "parallel": ("for",),
     "tune": ("fn", "for"),
-    "assume": ("fn", "for", "stmt"),
+    "assume": ("fn", "for", "if", "stmt"),
     "likely": ("if",), "unlikely": ("if",), "branchless": ("if",),
 }
 # 引数を取らない注釈 / 数値引数を取れる注釈
@@ -575,7 +578,10 @@ class Parser:
                 raise SyntaxError(
                     f"line {anns[0][2]}: @branchless removes the "
                     "branch, so @likely/@unlikely have nothing to weigh")
-            if len(names) != len(set(names)):
+            # @assume は前提を複数並べられる（文の前と同じ）。
+            # それ以外の if 注釈の重複はエラー。
+            non_assume = [n for n in names if n != "assume"]
+            if len(non_assume) != len(set(non_assume)):
                 raise SyntaxError(
                     f"line {anns[0][2]}: duplicate if annotation")
             stmt.value = anns
@@ -998,6 +1004,9 @@ class Codegen:
         self.parallel_counter = 0
         self.used_parallel = False
         self.in_parallel_worker = False
+        # @branchless の辺を評価中か（--check で、選ばれない側の
+        # 危険演算も「反対側が安全でない」として止めるため）
+        self.branchless_depth = 0
 
     def target_attrs(self):
         """関数属性としての target-cpu 等（未指定なら空リスト）。"""
@@ -1438,6 +1447,10 @@ class Codegen:
                     out.add(x.value)
                 for a in x.args:
                     calls_in(a, out)
+                # 注釈内の式（if/for/関数の前の @assume 等）にある
+                # 呼び出しも到達可能として数える
+                if isinstance(x.value, (list, tuple)):
+                    calls_in(x.value, out)
             elif isinstance(x, (list, tuple)):
                 for a in x:
                     calls_in(a, out)
@@ -1473,6 +1486,10 @@ class Codegen:
     def gen_check(self, cond_ssa, message):
         if not self.check:
             return
+        if getattr(self, "branchless_depth", 0):
+            # @branchless は両辺を常に評価するので、条件で選ばれ
+            # ない側の前提違反・危険演算もここで止める。
+            message = f"branchless：反対側が安全でない: {message}"
         self.check_counter += 1
         symbol = f"dragster.check.msg.{self.check_counter}"
         text = f"dragster check failed: {message}\n"
@@ -1823,6 +1840,77 @@ class Codegen:
             return self.gen_call(node)
         raise ValueError(f"unknown expr {op}")
 
+    def _check_all_lanes(self, cmp_ssa, cmp_kind, message):
+        """i1 / vec<i1,N> の検査条件をスカラーに落として gen_check。"""
+        if not is_vec(cmp_kind):
+            self.gen_check(cmp_ssa, message)
+            return
+        _elem, n = vec_parts(cmp_kind)
+        intr = f"llvm.vector.reduce.and.v{n}i1"
+        self.declare(f"declare i1 @{intr}(<{n} x i1>)")
+        r = self.fresh("check.reduce")
+        self.cur.emit(f"  {r} = call i1 @{intr}"
+                      f"(<{n} x i1> {cmp_ssa})")
+        self.gen_check(r, message)
+
+    def check_branchless_danger(self, oper, a, b, k):
+        """--check の @branchless 辺で、落ちうる演算を事前に止める。
+
+        両辺は条件によらず評価されるので、選ばれない側の
+        整数除算ゼロ・符号付き除算オーバーフロー（INT_MIN / -1）・
+        範囲外シフトも、実行して落ちる前に検査で止める。
+        通常の分岐・通常コードには付けない（前提は書き手の責任）。
+        """
+        if not self.check or not getattr(self, "branchless_depth", 0):
+            return
+        elem = vec_parts(k)[0] if is_vec(k) else k
+        if elem not in INT_KINDS:
+            return
+        ty = llvm_of_kind(k)
+        cmp_kind = f"vec:i1:{vec_parts(k)[1]}" if is_vec(k) else "i1"
+        if oper in ("/", "%"):
+            zero = self.coerce(("0", "const", None), k)[0]
+            ok = self.fresh("check.divzero")
+            self.cur.emit(f"  {ok} = icmp ne {ty} {b[0]}, {zero}")
+            self._check_all_lanes(
+                ok, cmp_kind,
+                f"integer {'division' if oper == '/' else 'remainder'}"
+                f" by zero in @branchless side of {self.fn_name}")
+            if is_signed(elem):
+                bits = elem_bits(elem)
+                lo = self.coerce((str(-(1 << (bits - 1))), "const", None),
+                                 k)[0]
+                neg1 = self.coerce(("-1", "const", None), k)[0]
+                is_lo = self.fresh("check.divovf.lo")
+                self.cur.emit(f"  {is_lo} = icmp eq {ty} {a[0]}, {lo}")
+                is_neg1 = self.fresh("check.divovf.neg1")
+                self.cur.emit(
+                    f"  {is_neg1} = icmp eq {ty} {b[0]}, {neg1}")
+                bad = self.fresh("check.divovf.bad")
+                self.cur.emit(
+                    f"  {bad} = and {llvm_of_kind(cmp_kind)} "
+                    f"{is_lo}, {is_neg1}")
+                true_v = ("<" + ", ".join(
+                    ["i1 true"] * vec_parts(k)[1]) + ">"
+                    if is_vec(k) else "true")
+                ok = self.fresh("check.divovf")
+                self.cur.emit(
+                    f"  {ok} = xor {llvm_of_kind(cmp_kind)} "
+                    f"{bad}, {true_v}")
+                self._check_all_lanes(
+                    ok, cmp_kind,
+                    f"signed division overflow (INT_MIN / -1) "
+                    f"in @branchless side of {self.fn_name}")
+        elif oper in ("<<", ">>"):
+            bits = self.coerce((str(elem_bits(elem)), "const", None),
+                               k)[0]
+            ok = self.fresh("check.shift")
+            self.cur.emit(f"  {ok} = icmp ult {ty} {b[0]}, {bits}")
+            self._check_all_lanes(
+                ok, cmp_kind,
+                f"shift amount out of range "
+                f"in @branchless side of {self.fn_name}")
+
     def gen_binop(self, node):
         oper = node.value
         a = self.gen_expr(node.args[0])
@@ -1874,6 +1962,7 @@ class Codegen:
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             elem = vec_parts(k)[0] if is_vec(k) else k
+            self.check_branchless_danger(oper, a, b, k)
             ins = "shl" if oper == "<<" else (
                 "ashr" if is_signed(elem) else "lshr")
             r = self.fresh("shift")
@@ -1925,6 +2014,8 @@ class Codegen:
             ins = "srem" if is_signed(elem) else "urem"
         else:
             ins = {"&": "and", "|": "or", "^": "xor"}[oper]
+        if oper in ("/", "%"):
+            self.check_branchless_danger(oper, a, b, k)
         r = self.fresh("arith")
         self.cur.emit(f"  {r} = {ins} {llvm_of_kind(k)} {a[0]}, {b[0]}")
         return (r, k, None)
@@ -2414,6 +2505,48 @@ class Codegen:
                     raise type(e)(f"line {s.line}: {e}") from e
                 raise
 
+    def convert_for_assignment(self, name, val, node, ty=None,
+                               decl=False):
+        """宣言・代入・@branchless の各辺で共通の型変換。
+
+        型注釈がある変数は宣言型に収まること（int<lo..hi> は範囲
+        検査、u8 等は暗黙切り捨て禁止）。型注釈が無い既存変数は
+        従来通り既存の型を維持するが、その変換でも範囲が収まら
+        ない整数・浮動小数点→整数の暗黙変換はエラーにする
+        （先に coerce してから検査すると、リテラル 300 が u8 に
+        なった顔をして検査をすり抜けるため、変換前に判定する）。
+        整数同士で既存より広い値の代入は昇格側を優先する
+        （acc: i32 に i64 を代入したら i64 になる従来挙動）。
+        """
+        if ty is not None and (decl or ty.kind != "ptr"):
+            what = (f"declaration of {name}" if decl
+                    else f"assignment to {name}")
+            if ty.kind == "int":
+                val = self.coerce_checked(val, "i32", node, ty, what)
+                self.check_range(
+                    val[0], ty.lo, ty.hi,
+                    f"{'decl' if decl else 'assign'} {name} "
+                    f"in {self.fn_name}")
+                return val
+            return self.coerce_checked(
+                val, self.kind_of(ty), node, ty, what)
+        if decl:
+            return val
+        old = self.env.get(name)
+        if old is not None and val[1] != old[1] and (
+                is_vec(old[1])
+                or (old[1] in ("float", "double") or old[1] in INT_KINDS)
+                and (val[1] in ("const", "fconst", "float", "double")
+                     or val[1] in INT_KINDS)):
+            # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）
+            if is_vec(old[1]) or old[1] in ("float", "double") \
+                    or val[1] in ("const", "fconst") \
+                    or (old[1] in INT_KINDS and val[1] in INT_KINDS
+                        and elem_bits(val[1]) <= elem_bits(old[1])):
+                val = self.coerce_checked(
+                    val, old[1], node, None, f"assignment to {name}")
+        return val
+
     def gen_stmt(self, s):
         # tune_<name> は焼き込み定数。書き込みは全てエラー
         written = []
@@ -2445,45 +2578,15 @@ class Codegen:
             return
         if s.op == "decl":
             ty, expr = s.args
-            val = self.coerce_checked(
-                self.gen_expr(expr), self.kind_of(ty), expr, ty,
-                f"declaration of {s.value}")
-            if ty.kind == "int":
-                self.check_range(val[0], ty.lo, ty.hi,
-                                 f"decl {s.value} in {self.fn_name}")
+            val = self.convert_for_assignment(
+                s.value, self.gen_expr(expr), expr, ty, decl=True)
             self.var_types[s.value] = ty
             self.env[s.value] = val
             return
         if s.op == "assign":
-            val = self.gen_expr(s.args[0])
-            old = self.env.get(s.value)
-            if old is not None and val[1] != old[1] and (
-                    is_vec(old[1])
-                    or (old[1] in ("float", "double") or old[1] in INT_KINDS)
-                    and (val[1] in ("const", "fconst", "float", "double")
-                         or val[1] in INT_KINDS)):
-                # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）。
-                # ただし整数同士で既存より広い値の代入は昇格側を優先
-                # （acc: i32 に i64 を代入したら i64 になる従来挙動を維持）
-                if is_vec(old[1]) or old[1] in ("float", "double") \
-                        or val[1] in ("const", "fconst") \
-                        or (old[1] in INT_KINDS and val[1] in INT_KINDS
-                            and elem_bits(val[1]) <= elem_bits(old[1])):
-                    val = self.coerce(val, old[1])
-            ty = self.var_types.get(s.value)
-            if ty is not None and ty.kind != "ptr":
-                # 型注釈付き変数への代入は宣言型に収まること
-                # （int<lo..hi> は範囲検査、u8 等は切り捨て禁止）
-                if ty.kind == "int":
-                    val = self.coerce_checked(
-                        val, "i32", s.args[0], ty,
-                        f"assignment to {s.value}")
-                    self.check_range(val[0], ty.lo, ty.hi,
-                                     f"assign {s.value} in {self.fn_name}")
-                else:
-                    val = self.coerce_checked(
-                        val, self.kind_of(ty), s.args[0], ty,
-                        f"assignment to {s.value}")
+            val = self.convert_for_assignment(
+                s.value, self.gen_expr(s.args[0]), s.args[0],
+                self.var_types.get(s.value))
             self.env[s.value] = val
             return
         if s.op == "tuple_assign":
@@ -2578,7 +2681,11 @@ class Codegen:
         （else は現在の値）」のみ。それ以外（副作用・return・
         複数文）は分岐のまま書くこと。両辺は条件によらず評価
         されるので、範囲外読み・0除算などが片側で起きうる書き方は
-        前提違反（書き手が両辺の安全性を保証する）。
+        前提違反（書き手が両辺の安全性を保証する）。--check では
+        選ばれない側の危険演算・前提違反も実行前に止める。
+        各辺の値は通常の宣言・代入と同じ型変換を通す（型注釈付き
+        変数への暗黙切り捨てはコンパイルエラー、float 変数への
+        整数リテラル代入は float に変換される）。
         """
         def single_assign(stmts):
             if len(stmts) == 1 and stmts[0].op in ("assign", "decl"):
@@ -2595,39 +2702,86 @@ class Codegen:
         if t.value.startswith("tune_") and t.value[5:] in self.tune_knobs \
                 or t.value in self.consts:
             raise ValueError(f"cannot write to constant {t.value}")
-        cond = self.to_bool(self.gen_expr(cond_node))
-        a = self.gen_expr(t.args[-1])
-        if e is not None:
-            b = self.gen_expr(e.args[-1])
-        elif t.value in self.env:
-            b = self.env[t.value]
-        else:
+        # 宣言型はどちらかの辺の decl、無ければ既存の型注釈。
+        # 両辺とも decl で型が違うと変数の型が定まらないのでエラー。
+        decl_tys = [st.args[0] for st in (t, e)
+                    if st is not None and st.op == "decl"]
+        if len(decl_tys) == 2 and decl_tys[0] != decl_tys[1]:
+            raise ValueError(
+                "@branchless if declarations on both sides must have "
+                f"the same type, got {decl_tys[0].kind} and "
+                f"{decl_tys[1].kind}")
+        decl_ty = decl_tys[0] if decl_tys else None
+        target_ty = decl_ty or self.var_types.get(t.value)
+        if target_ty is not None and target_ty.kind in (
+                "ptr", "vec", "array", "void"):
+            raise ValueError(
+                "@branchless if supports scalar values only; "
+                "use cond ? a : b for vectors")
+        if e is None and t.value not in self.env:
             raise ValueError(
                 f"@branchless if without else needs {t.value} to "
                 "already have a value")
+        cond = self.to_bool(self.gen_expr(cond_node))
+
+        def gen_side(st):
+            # 辺の評価中であることを記録し、--check の検査
+            # （除算ゼロ・境界・範囲など）に理由を付けさせる。
+            self.branchless_depth += 1
+            try:
+                return self.convert_for_assignment(
+                    t.value, self.gen_expr(st.args[-1]), st.args[-1],
+                    target_ty, decl=(st.op == "decl"))
+            finally:
+                self.branchless_depth -= 1
+
+        a = gen_side(t)
+        if e is not None:
+            b = gen_side(e)
+        else:
+            b = self.env[t.value]
+            if target_ty is not None:
+                # else 省略時は現在の値がもう一方の辺になるので、
+                # 宣言型へ収まることも同じ変換で確かめる。
+                self.branchless_depth += 1
+                try:
+                    b = self.convert_for_assignment(
+                        t.value, b, Node("var", [], t.value),
+                        target_ty)
+                finally:
+                    self.branchless_depth -= 1
         if a[1].startswith("ptr") or b[1].startswith("ptr") \
                 or is_vec(a[1]) or is_vec(b[1]):
             raise ValueError(
                 "@branchless if supports scalar values only; "
                 "use cond ? a : b for vectors")
-        k = self.common_kind(a[1], b[1])
-        # 既存変数の型を維持する（通常の代入と同じ規則の簡略版）
-        old = self.env.get(t.value)
-        if old is not None and old[1] in ("float", "double") \
-                and k in INT_KINDS + ("const", "fconst"):
-            k = old[1]
+        if target_ty is not None:
+            k = self.kind_of(target_ty)
+        else:
+            k = self.common_kind(a[1], b[1])
+            # 既存変数の型を維持する（通常の代入と同じ規則）。
+            # INT_KINDS は dict なので tuple 化してから連結する。
+            old = self.env.get(t.value)
+            if old is not None and old[1] in ("float", "double") \
+                    and k in tuple(INT_KINDS) + ("const", "fconst"):
+                k = old[1]
         a = self.coerce(a, k)
         b = self.coerce(b, k)
         r = self.fresh(t.value + ".sel")
         self.cur.emit(f"  {r} = select i1 {cond[0]}, "
                       f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
-        if t.op == "decl":
-            self.var_types[t.value] = t.args[0]
+        if decl_ty is not None:
+            self.var_types[t.value] = decl_ty
         self.env[t.value] = (r, k, None)
 
     def gen_if(self, s):
         cond_node, then_stmts, else_stmts = s.args
         anns = s.value or []
+        # if の前の @assume は文の前と同じ前提宣言。条件評価の前に
+        # 置き、@likely/@branchless と併用できる。
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
         if any(a == "branchless" for a, *_ in anns):
             self.gen_if_branchless(s, cond_node, then_stmts, else_stmts)
             return
@@ -2982,10 +3136,16 @@ class Codegen:
                     if any(a == "parallel" for a, *_ in s.value[1]):
                         raise ValueError(
                             "nested @parallel is not supported")
+                    for a, arg, *_ in s.value[1]:
+                        if a == "assume":
+                            walk_expr(arg, locals_)
                     walk_expr(s.args[0], locals_)
                     walk_expr(s.args[1], locals_)
                     walk_block(s.args[2], locals_ | {s.value[0]})
                 elif s.op == "if":
+                    for a, arg, *_ in (s.value or []):
+                        if a == "assume":
+                            walk_expr(arg, locals_)
                     walk_expr(s.args[0], locals_)
                     then_locals = walk_block(s.args[1], locals_)
                     else_locals = walk_block(s.args[2], locals_)
@@ -3630,6 +3790,7 @@ finish:
         self.inject_consts()
         self.ptr_extents = {}
         self._unroll_factor = 1
+        self.branchless_depth = 0
         self.var_types = {}
         self.statics = {}
         self.static_symbols = {}

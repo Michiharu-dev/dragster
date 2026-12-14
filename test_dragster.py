@@ -18,6 +18,8 @@
 - @assume/@pure/@cold・未知注釈エラー・狭い型への暗黙切り捨て禁止・
   フォールバック警告・size=式・読み取り同士のnoalias許容
 - @likely/@unlikely 分岐重み・@branchless select 化と形のエラー
+  （if前の@assume併用・各辺の型変換/暗黙切り捨て禁止・
+  --checkの選ばれない側の危険演算検査を含む）
 - const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
   完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
 
@@ -984,6 +986,215 @@ fn f(x: i32) -> i32 {
     return y + z
 }
 """)
+
+# @assume は if の前でも使え、@likely/@branchless と併用できる
+# （@likely/@branchless 追加時の退行回帰）
+ir = expect_ok("assume before if/likely/branchless", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @assume(x > 0)
+    if x > 0 { y = 1 }
+    @assume(x < 100)
+    @likely(95)
+    if x > 1 { y = 2 }
+    @branchless
+    @assume(x != 50)
+    if x > 2 { y = 3 } else { y = 4 }
+    @assume(x > 0)
+    @assume(x < 1000)
+    @unlikely
+    if x > 500 { y = 5 }
+    return y
+}
+""")
+if ir.count("call void @llvm.assume") >= 5 \
+        and "branch_weights" in ir and "select i1" in ir:
+    print("ok: @assume before if with @likely/@branchless in IR")
+else:
+    FAILED.append("assume before if IR")
+    print("FAIL assume before if IR")
+ir = expect_ok("assume before if check mode", """
+fn f(x: i32) -> i32 {
+    y = 0
+    @assume(x > 0)
+    @branchless
+    if x > 0 { y = 1 } else { y = 2 }
+    return y
+}
+""", check=True)
+expect_ok("assume before if captures in parallel", """
+fn f(a: ptr<i32, noalias, nonnull, align=64, mut>,
+     n: i32, lim: i32) -> void {
+    @parallel
+    for i in 0..n {
+        @assume(lim > 0)
+        if a[i] > 0 { a[i] = 1 }
+    }
+}
+""")
+if "@assume premise" in ir:
+    print("ok: --check verifies @assume before if")
+else:
+    FAILED.append("assume before if check")
+    print("FAIL --check @assume before if")
+
+# @branchless の各辺は通常の宣言・代入と同じ型変換を通る
+expect_error("branchless narrowing decl literal", """
+fn f(x: i32) -> i32 {
+    @branchless
+    if x > 0 { y: u8 = 300 } else { y: u8 = 1 }
+    return i32(y)
+}
+""")
+expect_error("branchless narrowing assign literal", """
+fn f(x: i32) -> i32 {
+    y: u8 = 0
+    @branchless
+    if x > 0 { y = 300 }
+    return i32(y)
+}
+""")
+expect_error("branchless narrowing assign var", """
+fn f(x: i32, z: i32) -> i32 {
+    y: u8 = 0
+    @branchless
+    if x > 0 { y = z } else { y = 1 }
+    return i32(y)
+}
+""")
+expect_error("assign narrowing literal (shared conversion)", """
+fn f() -> i32 {
+    y: u8 = 0
+    y = 300
+    return i32(y)
+}
+""")
+ir = expect_ok("branchless u8 in range", """
+fn f(x: i32) -> i32 {
+    y: u8 = 0
+    @branchless
+    if x > 0 { y = 200 } else { y = 1 }
+    return i32(y)
+}
+""")
+if "select i1" in ir and ", i8 200, i8 1" in ir:
+    print("ok: @branchless u8 select stays i8")
+else:
+    FAILED.append("branchless u8 select")
+    print("FAIL branchless u8 select")
+# float 変数への整数リテラル代入（INT_KINDS + tuple の TypeError 回帰）
+ir = expect_ok("branchless float var int literal", """
+fn f(x: i32) -> f32 {
+    t: f32 = 0.0
+    @branchless
+    if x > 0 { t = 1 } else { t = 2 }
+    return t
+}
+""")
+if "select i1" in ir and ", float 1.0, float 2.0" in ir:
+    print("ok: @branchless float select with int literals")
+else:
+    FAILED.append("branchless float select")
+    print("FAIL branchless float select")
+expect_ok("branchless float decl int literal", """
+fn f(x: i32) -> f32 {
+    @branchless
+    if x > 0 { t: f32 = 1 } else { t: f32 = 2 }
+    return t
+}
+""")
+
+# --check は @branchless の選ばれない側も検査する
+ir = expect_ok("branchless div check mode", """
+fn f(x: i32) -> i32 {
+    s = 0
+    @branchless
+    if x != 0 { s = 100 / x }
+    return s
+}
+""", check=True)
+if "branchless：反対側が安全でない" in ir \
+        and "integer division by zero" in ir \
+        and ir.index("integer division by zero") < ir.index("sdiv"):
+    print("ok: --check guards @branchless division")
+else:
+    FAILED.append("branchless div check IR")
+    print("FAIL branchless div check IR")
+if os.path.exists(CLANG):
+    harness = r"""
+#include <cstdio>
+#include <cstdlib>
+extern "C" { int bf(int); int bg(int); int bh(int); }
+int main(int argc, char** argv) {
+    int mode = std::atoi(argv[1]);
+    int x = std::atoi(argv[2]);
+    int r = mode == 0 ? bf(x) : mode == 1 ? bg(x) : bh(x);
+    printf("%d\n", r);
+    return 0;
+}
+"""
+    src = """
+fn bf(x: i32) -> i32 {
+    s = 0
+    @branchless
+    if x != 0 { s = 100 / x }
+    return s
+}
+fn bg(x: i32) -> i32 {
+    s = 7
+    @branchless
+    if x == 0 { s = 1 } else { s = 100 % x }
+    return s
+}
+fn bh(x: i32) -> i32 {
+    s = 0
+    @branchless
+    if x < 32 { s = 1 << x }
+    return s
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "h.cpp"), "w") as fh:
+            fh.write(harness)
+        ir_path = os.path.join(td, "h.ll")
+        with open(ir_path, "w") as fh:
+            fh.write(compile_src(src, check=True))
+        exe = os.path.join(td, "h")
+        r = subprocess.run([CLANG, "-O2", "-march=native",
+                            os.path.join(td, "h.cpp"), ir_path,
+                            "-o", exe], capture_output=True, text=True)
+        if r.returncode != 0:
+            FAILED.append("branchless check runtime build")
+            print(f"FAIL branchless check runtime build:\n{r.stderr}")
+        else:
+            for mode, x, want in ((0, 4, "25"), (1, 3, "1"),
+                                  (2, 4, "16")):
+                r = subprocess.run([exe, str(mode), str(x)],
+                                   capture_output=True, text=True,
+                                   timeout=60)
+                if r.returncode != 0 or r.stdout.strip() != want:
+                    FAILED.append(f"branchless check good {mode}")
+                    print(f"FAIL branchless check good mode={mode} "
+                          f"rc={r.returncode} out={r.stdout} "
+                          f"err={r.stderr}")
+                else:
+                    print(f"ok: --check @branchless safe side "
+                          f"mode={mode} -> {want}")
+            for mode, x in ((0, 0), (1, 0), (2, 32), (2, -1)):
+                r = subprocess.run([exe, str(mode), str(x)],
+                                   capture_output=True, text=True,
+                                   timeout=60)
+                if r.returncode == 0 or \
+                        "branchless：反対側が安全でない" not in (
+                            r.stdout + r.stderr):
+                    FAILED.append(
+                        f"branchless check unsafe {mode} {x}")
+                    print(f"FAIL branchless check unsafe mode={mode} "
+                          f"x={x} rc={r.returncode} "
+                          f"out={r.stdout} err={r.stderr}")
+                else:
+                    print(f"ok: --check stops unsafe @branchless "
+                          f"side mode={mode} x={x}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
