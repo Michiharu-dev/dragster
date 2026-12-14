@@ -68,6 +68,8 @@
   並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
   OpenMPとの比較はプロセスを分けて計測する。
   `bench/bench_stdlib.cpp` がサーチ/ソートの12085件完全一致照合＋ベンチ、
+  `bench/bench_acc.cpp` が `@acc` アキュムレータ分割・`@multiple` 回数前提・
+  ロード結合・水平演算シャッフルの照合＋ベンチ、
   `bench/bench_premise.cpp` + `bench/bench_premise_kernels.cpp` が
   「同じ前提を書いたC++」との比較とキャッシュサイズ別dot
   （256bit自動ベクトル化 vs 明示512bit SIMD）。C++カーネルは

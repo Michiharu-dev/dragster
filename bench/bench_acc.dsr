@@ -1,0 +1,206 @@
+// Dragster: 依存チェーン断ち（@acc）/ ロード結合 / シャッフル削減 /
+// 回数前提（@multiple）のベンチ・照合用カーネル。
+// 照合・計測は bench/bench_acc.cpp。
+// 前提: ポインタは64バイト整列・重ならない。vec版は n が64の倍数、
+// @multiple 版は回数がその倍数であることが前提（嘘なら未定義動作）。
+
+// --- scalar dot: plain f32（fast前提なし。順序保存が要る形） ---
+fn dot_plain1(a: ptr<f32, noalias, nonnull, align=64>,
+              b: ptr<f32, noalias, nonnull, align=64>,
+              n: int<0..1048576>) -> f32 {
+    sum: f32 = 0.0
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+fn dot_plain_acc4(a: ptr<f32, noalias, nonnull, align=64>,
+                  b: ptr<f32, noalias, nonnull, align=64>,
+                  n: int<0..1048576>) -> f32 {
+    sum: f32 = 0.0
+    @acc(4)
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+fn dot_plain_acc8(a: ptr<f32, noalias, nonnull, align=64>,
+                  b: ptr<f32, noalias, nonnull, align=64>,
+                  n: int<0..1048576>) -> f32 {
+    sum: f32 = 0.0
+    @acc(8)
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+// --- scalar dot: fast前提（LLVM自動ベクトル化との比較） ---
+fn dot_fast1(a: ptr<f32, noalias, nonnull, align=64>,
+             b: ptr<f32, noalias, nonnull, align=64>,
+             n: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+fn dot_fast_acc4(a: ptr<f32, noalias, nonnull, align=64>,
+                 b: ptr<f32, noalias, nonnull, align=64>,
+                 n: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    @acc(4)
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+fn dot_fast_simd(a: ptr<f32, noalias, nonnull, align=64>,
+                 b: ptr<f32, noalias, nonnull, align=64>,
+                 n: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    @simd
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+// 前提: n は16の倍数
+fn dot_fast_simd_mult(a: ptr<f32, noalias, nonnull, align=64>,
+                      b: ptr<f32, noalias, nonnull, align=64>,
+                      n: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    @multiple(16)
+    @simd
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+
+// --- vec<f32,16> FMA dot: 1本 vs @acc(4)（前提: n は64の倍数） ---
+fn dot_vec1(a: ptr<f32, noalias, nonnull, align=64>,
+            b: ptr<f32, noalias, nonnull, align=64>,
+            n: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,16> = 0.0
+    for k in 0..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    return hsum(acc)
+}
+
+fn dot_vec_acc4(a: ptr<f32, noalias, nonnull, align=64>,
+                b: ptr<f32, noalias, nonnull, align=64>,
+                n: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,16> = 0.0
+    @acc(4)
+    for k in 0..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    return hsum(acc)
+}
+
+// 前提: n / 16 が4の倍数（n は64の倍数）
+fn dot_vec_acc4_mult(a: ptr<f32, noalias, nonnull, align=64>,
+                     b: ptr<f32, noalias, nonnull, align=64>,
+                     n: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,16> = 0.0
+    @acc(4)
+    @multiple(4)
+    for k in 0..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    return hsum(acc)
+}
+
+// --- 整数合計: 1本 vs @acc(4)（正確。自動ベクトル化との比較） ---
+fn sum_i32_1(a: ptr<i32, noalias, nonnull, align=64>,
+             n: int<0..1048576>) -> i32 {
+    sum: i32 = 0
+    for i in 0..n { sum += a[i] }
+    return sum
+}
+
+fn sum_i32_acc4(a: ptr<i32, noalias, nonnull, align=64>,
+                n: int<0..1048576>) -> i32 {
+    sum: i32 = 0
+    @acc(4)
+    for i in 0..n { sum += a[i] }
+    return sum
+}
+
+// --- ロード結合: 連続4要素の scalar ロード vs vec ロード ---
+fn sum4_scalar(a: ptr<f32, noalias, nonnull, align=64>,
+               nblocks: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    for k in 0..nblocks {
+        i = k * 4
+        sum += a[i] + a[i + 1] + a[i + 2] + a[i + 3]
+    }
+    return sum
+}
+
+fn sum4_vec1(a: ptr<f32, noalias, nonnull, align=64>,
+             nblocks: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,4> = 0.0
+    for k in 0..nblocks { acc += vload4(a, k * 4) }
+    return hsum(acc)
+}
+
+fn sum4_vec_acc4(a: ptr<f32, noalias, nonnull, align=64>,
+                 nblocks: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,4> = 0.0
+    @acc(4)
+    for k in 0..nblocks { acc += vload4(a, k * 4) }
+    return hsum(acc)
+}
+
+fn copy4_scalar(x: ptr<f32, noalias, nonnull, align=64>,
+                y: ptr<f32, noalias, nonnull, align=64, mut>,
+                nblocks: int<0..1048576>) -> void {
+    for k in 0..nblocks {
+        i = k * 4
+        y[i] = x[i]
+        y[i + 1] = x[i + 1]
+        y[i + 2] = x[i + 2]
+        y[i + 3] = x[i + 3]
+    }
+}
+
+fn copy4_vec(x: ptr<f32, noalias, nonnull, align=64>,
+             y: ptr<f32, noalias, nonnull, align=64, mut>,
+             nblocks: int<0..1048576>) -> void {
+    for k in 0..nblocks { vstore(y, k * 4, vload4(x, k * 4)) }
+}
+
+fn copy_seq(x: ptr<f32, noalias, nonnull, align=64>,
+            y: ptr<f32, noalias, nonnull, align=64, mut>,
+            n: int<0..1048576>) -> void {
+    for i in 0..n { y[i] = x[i] }
+}
+
+// --- matvec: cols 倍数前提（@multiple）の有無 ---
+fn matvec_a(w: ptr<f32, noalias, nonnull, align=64>,
+            x: ptr<f32, noalias, nonnull, align=64>,
+            y: ptr<f32, noalias, nonnull, align=64, mut>,
+            rows: int<0..4096>, cols: int<0..4096>) -> void {
+    for r in 0..rows {
+        sum: f32<fast> = 0.0
+        wr = w + r * cols
+        @simd
+        for c in 0..cols { sum += wr[c] * x[c] }
+        y[r] = sum
+    }
+}
+
+// 前提: cols は16の倍数
+fn matvec_mult(w: ptr<f32, noalias, nonnull, align=64>,
+               x: ptr<f32, noalias, nonnull, align=64>,
+               y: ptr<f32, noalias, nonnull, align=64, mut>,
+               rows: int<0..4096>, cols: int<0..4096>) -> void {
+    for r in 0..rows {
+        sum: f32<fast> = 0.0
+        wr = w + r * cols
+        @multiple(16)
+        @simd
+        for c in 0..cols { sum += wr[c] * x[c] }
+        y[r] = sum
+    }
+}
+
+// --- hsum: fast前提の有無（シャッフル数） ---
+fn hs16_plain(v: vec<f32,16>) -> f32 { return hsum(v) }
+fn hs16_fast(v: vec<f32,16>) -> f32<fast> { return hsum(v) }
+fn hmin16_plain(v: vec<f32,16>) -> f32 { return hmin(v) }
+fn hmin16_fast(v: vec<f32,16>) -> f32<fast> { return hmin(v) }

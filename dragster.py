@@ -65,6 +65,23 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 単一代入（else 省略可）のときだけ、両辺を常に評価して select にする
 （分岐予測ミスなし。両辺が安全に評価できる前提は書き手の責任）。
 三項演算子 cond ? a : b も両辺評価 + select である。
+@acc(N)（既定4、1..16）は縮約ループのアキュムレータ分割:
+本体が単一の sum += 式 / sum = sum + 式 / acc = fma(x, y, acc)
+のとき、N本の部分和に分けて依存チェーンを断ち、最後に木状に
+合算する。整数は正確（ラップ幅でも結合則が成り立つ）。浮動
+小数点は足す順序が変わるので結果の丸めが変わりうる（fast前提
+の有無によらず順序変更を明示的に選ぶ注釈）。端数は部分和0に
+入れる。int<lo..hi> 型のアキュムレータには使えない（部分和が
+範囲を出うるため）。@simd/@unroll/@interleave/@ivdep/@parallel
+とは併用不可。
+@multiple(N)（Nは2の冪、2..4096）はループ回数がNの倍数である
+前提宣言。llvm.assume になり --check では実行時検査。端数
+ループ・エピローグの削除を促進する（@assume(n % 16 == 0) の
+ループ形。境界式から回数を直接宣言できる）。
+ptr の readonly（mut無しも含む）への書き込みと writeonly から
+の読み取りはコンパイルエラー。float の hsum/hmin/hmax を
+fast-math 前提なしで使うと、順序保存のため逐次リダクション
+（シャッフル多数）になる旨を警告する。
 import "path.dsrh"; でヘッダ（.dsrh = DragsterHeader）を読み込める。
 パスは import するファイルの場所からの相対解決（実行時のカレント
 ディレクトリに依存しない）。絶対パスも可。import はトップレベル
@@ -79,6 +96,7 @@ import "path.dsrh"; でヘッダ（.dsrh = DragsterHeader）を読み込める�
 入る（同名関数の重複定義・同名 const はエラー）。
 文字列リテラルは import のパス専用（式の中では使えない）。
 """
+import copy
 import json
 import os
 import re
@@ -388,6 +406,7 @@ ANNOTATIONS = {
     "inline": ("fn",), "fastmath": ("fn",),
     "simd": ("for",), "unroll": ("for",), "interleave": ("for",),
     "ivdep": ("for",), "parallel": ("for",),
+    "acc": ("for",), "multiple": ("for",),
     "tune": ("fn", "for"),
     "assume": ("fn", "for", "if", "stmt"),
     "likely": ("if",), "unlikely": ("if",), "branchless": ("if",),
@@ -396,7 +415,8 @@ ANNOTATIONS = {
 ANN_NO_ARG = ("hot", "cold", "pure", "inline", "fastmath", "ivdep",
               "branchless")
 ANN_NUM_ARG = ("simd", "parallel", "interleave",
-               "likely", "unlikely")   # いずれも引数は省略可
+               "likely", "unlikely", "acc", "multiple")
+# @acc は引数省略可（既定4）。@multiple は引数必須。
 
 
 class Parser:
@@ -483,6 +503,16 @@ class Parser:
                         raise self.error(
                             f"@{name} argument must be a number, "
                             f"got {arg!r}", name_tok)
+                    if name == "acc" and not 1 <= int(arg) <= 16:
+                        raise self.error(
+                            f"@acc argument is the accumulator count "
+                            f"(1..16), got {arg!r}", name_tok)
+                    if name == "multiple" and (
+                            not 2 <= int(arg) <= 4096
+                            or int(arg) & (int(arg) - 1)):
+                        raise self.error(
+                            f"@multiple argument must be a power of "
+                            f"two (2..4096), got {arg!r}", name_tok)
                     if name in ("likely", "unlikely") \
                             and not 51 <= int(arg) <= 99:
                         raise self.error(
@@ -497,6 +527,10 @@ class Parser:
             elif name == "tune":
                 raise self.error(
                     "@tune needs knobs: @tune(name=[v,...])", name_tok)
+            elif name == "multiple":
+                raise self.error(
+                    "@multiple needs a count: @multiple(16) declares "
+                    "the trip count is a multiple of 16", name_tok)
             anns.append((name, arg, at.line))
         return anns
 
@@ -1201,6 +1235,9 @@ class Codegen:
         # 境界検査と呼び出し側の形照合に使う。派生ポインタは
         # 定数オフセットのときだけ残量で引き継ぐ。
         self.ptr_extents = {}
+        # alias scope -> ptr属性名の集合（readonly/writeonly の
+        # アクセス整合検査用。派生ポインタは scope を引き継ぐ）
+        self.ptr_scope_attrs = {}
         # 自動完全展開の入れ子積（コード膨張の上限判定用）
         self._unroll_factor = 1
         # @parallel: アウトライン待ちのワーカジョブとプール使用フラグ
@@ -1824,6 +1861,37 @@ class Codegen:
             raise ValueError("ptr cannot be both readonly and mut/write")
         return size, padded
 
+    def _ptr_attrs_for(self, base_node, scope):
+        """アクセス元ポインタの属性名集合（変数の型注釈 + scope由来）。"""
+        attrs = set(self.ptr_scope_attrs.get(scope) or ())
+        if base_node is not None and base_node.op == "var":
+            ty = self.var_types.get(base_node.value)
+            if ty is not None and ty.kind == "ptr":
+                attrs |= {a.split("=", 1)[0] for a in ty.attrs}
+        return attrs
+
+    def check_ptr_access(self, base_node, scope, write, what):
+        """readonly への書き込み / writeonly からの読み取りはエラー。
+
+        mut 無しポインタは読み取り専用前提（readonly 属性が付く）な
+        ので、明示 readonly と同じく書き込みを止める。派生ポインタ
+        （w + r * cols 等）は alias scope を引き継ぐので、行頭経由の
+        書き込みも捕まる。静的バッファは対象外（書き込み可）。
+        """
+        attrs = self._ptr_attrs_for(base_node, scope)
+        if write and ("readonly" in attrs or (
+                base_node is not None and base_node.op == "var"
+                and (self.var_types.get(base_node.value) is not None
+                     and self.var_types[base_node.value].kind == "ptr"
+                     and not attrs & {"mut", "write", "writeonly"}))):
+            raise ValueError(
+                f"{what}: write through readonly pointer "
+                "(declare ptr<..., mut> if it is writable)")
+        if not write and "writeonly" in attrs:
+            raise ValueError(
+                f"{what}: read from writeonly pointer "
+                "(writeonly is a write-only premise)")
+
     def check_ptr_index(self, ptr_ssa, idx_ssa, width, write, what):
         """--check: size/padded 前提のあるポインタの境界検査。
 
@@ -1923,6 +1991,8 @@ class Codegen:
                 and base.args[0].value in self.statics:
             self._addr_elem_ty = leaf_type(
                 self.statics[base.args[0].value])
+        self.check_ptr_access(base, base_val[2], write,
+                              "ptr store" if write else "ptr load")
         self.check_ptr_index(base_val[0], idx, 1, write,
                              "ptr" if not write else "ptr write")
         elem = base_val[1].removeprefix("ptr_")
@@ -2592,6 +2662,17 @@ class Codegen:
                 raise ValueError(f"{name} needs vec")
             elem, _n = vec_parts(v[1])
             ty = llvm_of_kind(v[1])
+            if elem in ("float", "double") and not self.fast_math \
+                    and not self.check:
+                # fast前提なしの水平リダクションは順序保存が要り、
+                # 逐次抽出+加算（シャッフル多数）になる。木状に
+                # できるのは再結合前提があるときだけ。
+                self.warnings.add(
+                    f"{name} on float vec in {self.fn_name} without "
+                    "fast-math premise is sequential (many shuffles); "
+                    "add f32<fast>/@fastmath if the reassociation / "
+                    "no-NaN premise holds, or keep a vec accumulator "
+                    "and reduce once")
             if elem in ("float", "double"):
                 intr = {"hsum": "llvm.vector.reduce.fadd",
                         "hmin": "llvm.vector.reduce.fmin",
@@ -2635,6 +2716,7 @@ class Codegen:
                 n = max(1, self.simd_bits // elem_bits(elem))
             else:
                 n = int(name[5:])
+            self.check_ptr_access(node.args[0], p[2], False, name)
             idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             # 詰め物前提があれば実長をはみ出す読み取りもここで許される
             self.check_ptr_index(p[0], idx, n, False, name)
@@ -2662,6 +2744,7 @@ class Codegen:
                     f"vstore element mismatch: ptr elem {elem} vs {v[1]} "
                     f"(implicit narrowing/sign change is not allowed; "
                     f"convert the vector explicitly first)")
+            self.check_ptr_access(node.args[0], p[2], True, name)
             # 書き込みは実長内のみ（詰め物への書き込みは前提違反）
             self.check_ptr_index(p[0], idx, vec_parts(v[1])[1], True, name)
             gep = self.fresh("vgep")
@@ -2678,6 +2761,7 @@ class Codegen:
             # prefetch(p, i): 読み取り用・最高局所性ヒント
             p = self.gen_expr(node.args[0])
             elem = p[1].removeprefix("ptr_")
+            self.check_ptr_access(node.args[0], p[2], False, name)
             idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             gep = self.fresh("pfgep")
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
@@ -2760,6 +2844,20 @@ class Codegen:
                     # 要求を満たすかコンパイル時に確かめる。分からな
                     # ければ前提は呼び出し側へ移る（--check では
                     # 呼び出し先の詰め物ゼロ検査が捕まえる）。
+                    # readonly を mut 引数へ / writeonly を読み取り
+                    # 引数へ渡すのは前提の格下げでエラー。
+                    have_attrs = self._ptr_attrs_for(arg_node, v[2])
+                    callee_writable = any(
+                        a in ("mut", "write", "writeonly")
+                        for a in pty.attrs)
+                    if callee_writable and "readonly" in have_attrs:
+                        raise ValueError(
+                            f"{name}: argument {_pname} is readonly "
+                            "but the callee expects a writable pointer")
+                    if not callee_writable and "writeonly" in have_attrs:
+                        raise ValueError(
+                            f"{name}: argument {_pname} is writeonly "
+                            "but the callee reads through it")
                     req_size, req_padded = self.ptr_premise(pty)
                     have = self.ptr_extents.get(v[0])
                     if req_size is not None and have is not None:
@@ -3200,17 +3298,286 @@ class Codegen:
             self.env = saved_env
         self.cur = join_b
 
-    def gen_for(self, s):
+
+    # ----- @acc(N) アキュムレータ分割 / @multiple(N) 回数前提 -----
+    @staticmethod
+    def _clone_expr(node, subst_var=None, offset=0):
+        """式を複製する。subst_var 参照は offset 付きに置き換える。"""
+        if node.op == "var" and node.value == subst_var and offset:
+            return Node("binop",
+                        [Node("var", [], subst_var),
+                         Node("num", [], offset)], "+",
+                        line=node.line, file=node.file)
+        return Node(node.op,
+                    [Codegen._clone_expr(a, subst_var, offset)
+                     if isinstance(a, Node) else copy.deepcopy(a)
+                     for a in node.args],
+                    copy.deepcopy(node.value),
+                    line=node.line, file=node.file)
+
+    @staticmethod
+    def _references_var(node, name):
+        if isinstance(node, Node):
+            if node.op == "var" and node.value == name:
+                return True
+            return any(Codegen._references_var(a, name)
+                       for a in node.args) or \
+                Codegen._references_var(node.value, name)
+        if isinstance(node, (list, tuple)):
+            return any(Codegen._references_var(a, name) for a in node)
+        return False
+
+    @staticmethod
+    def _kind_to_type(kind):
+        if is_vec(kind):
+            elem, n = vec_parts(kind)
+            return Type("vec", elem=Codegen._kind_to_type(elem), size=n)
+        return {"const": Type("i32"), "fconst": Type("f32"),
+                "float": Type("f32"), "double": Type("f64"),
+                "i64": Type("u64")}.get(kind, Type(kind))
+
+    def _gen_multiple_assume(self, trip_ssa, multiple):
+        """@multiple(N): 回数がNの倍数という前提（assume/検査）。"""
+        rem = self.fresh("multiple.rem")
+        self.cur.emit(f"  {rem} = and i32 {trip_ssa}, {multiple - 1}")
+        ok = self.fresh("multiple.ok")
+        self.cur.emit(f"  {ok} = icmp eq i32 {rem}, 0")
+        if self.check:
+            self.gen_check(
+                ok, f"@multiple({multiple}) trip count in "
+                    f"{self.fn_name} is not a multiple of {multiple}")
+        else:
+            self.declare("declare void @llvm.assume(i1 noundef)")
+            self.cur.emit(f"  call void @llvm.assume(i1 {ok})")
+
+    def gen_acc_for(self, s, acc_n, multiple):
+        """@acc(N): 縮約ループをN本の部分和に分けて依存を断つ。
+
+        形は単一文の sum += 式 / sum = sum + 式 / sum = 式 + sum /
+        acc = fma(x, y, acc) のみ。メインループはN回分を1周で
+        回し、端数は部分和0へ入れる。最後に木状合算して元の
+        変数へ戻す。整数は正確、浮動小数点は足す順序が変わる。
+        式の評価順序は元のイテレーション順のまま（呼び出し等の
+        副作用順序も保つ）。式がアキュムレータ自身を読む形は
+        分割できないのでエラー。
+        """
         var, anns, inclusive = s.value
+        lo_node, hi_node, body = s.args
         for a, arg, *_ in anns:
             if a == "assume":
                 self.gen_assume(arg)
+        if len(body) != 1:
+            raise ValueError(
+                "@acc loop body must be a single reduction statement "
+                "(sum += expr / sum = sum + expr / "
+                "acc = fma(x, y, acc))")
+        stmt = body[0]
+        form = None        # "add" | "fma"
+        acc = None
+        expr = None        # add の右辺 / fma の (x, y)
+        if stmt.op == "compound" and stmt.args[0].op == "var" \
+                and stmt.value == "+":
+            acc, expr, form = stmt.args[0].value, stmt.args[1], "add"
+        elif stmt.op == "assign" and stmt.args[0].op == "binop" \
+                and stmt.args[0].value == "+":
+            lhs, rhs = stmt.args[0].args
+            if lhs.op == "var" and lhs.value == stmt.value:
+                acc, expr, form = stmt.value, rhs, "add"
+            elif rhs.op == "var" and rhs.value == stmt.value:
+                acc, expr, form = stmt.value, lhs, "add"
+        elif stmt.op == "assign" and stmt.args[0].op == "call" \
+                and stmt.args[0].value == "fma" \
+                and len(stmt.args[0].args) == 3 \
+                and stmt.args[0].args[2].op == "var" \
+                and stmt.args[0].args[2].value == stmt.value:
+            acc = stmt.value
+            expr = (stmt.args[0].args[0], stmt.args[0].args[1])
+            form = "fma"
+        if form is None:
+            raise ValueError(
+                "@acc loop body must be a single reduction statement "
+                "(sum += expr / sum = sum + expr / "
+                "acc = fma(x, y, acc))")
+        if acc == var:
+            raise ValueError(
+                "@acc accumulator cannot be the loop variable")
+        if acc not in self.env or acc in self.statics \
+                or acc in self.consts:
+            raise ValueError(
+                f"@acc accumulator {acc} must be declared before "
+                "the loop")
+        acc_ty = self.var_types.get(acc)
+        if acc_ty is not None and acc_ty.kind == "int":
+            raise ValueError(
+                f"@acc cannot split int<lo..hi> accumulator {acc} "
+                "(partial sums may leave the range); use i32/u64/"
+                "f32/vec accumulator")
+        if acc_ty is not None and acc_ty.kind in ("ptr", "array",
+                                                  "void"):
+            raise ValueError(f"@acc accumulator {acc} is not numeric")
+        acc_kind = self.env[acc][1]
+        if acc_kind.startswith("ptr") or acc_kind in ("i1", "void",
+                                                      "pair_i64"):
+            raise ValueError(f"@acc accumulator {acc} is not numeric")
+        exprs = expr if form == "fma" else (expr,)
+        if any(self._references_var(e, acc) for e in exprs):
+            raise ValueError(
+                f"@acc expression must not read accumulator {acc} "
+                "itself (only the reduction form may)")
+
+        # 一時変数・部分和の名前はドット入り（ソースから書けない
+        # ので衝突しない）。宣言型はアキュムレータのkindから作る。
+        pre = f"{acc}.acc"
+        lo_t, end_t = f"{pre}.lo", f"{pre}.end"
+        trip_t, main_t, k_t = f"{pre}.trip", f"{pre}.main", f"{pre}.k"
+        parts = [f"{pre}.{j}" for j in range(acc_n)]
+        part_ty = self._kind_to_type(acc_kind)
+        zero = Node("fnum", [], 0.0) if (
+            acc_kind in ("float", "double", "fconst")
+            or (is_vec(acc_kind)
+                and vec_parts(acc_kind)[0] in ("float", "double"))) \
+            else Node("num", [], 0)
+
+        def decl(name, ty, e):
+            return Node("decl", [ty, e], name,
+                        line=s.line, file=s.file)
+
+        def var_node(name):
+            return Node("var", [], name, line=s.line, file=s.file)
+
+        def update(part, offset):
+            if form == "add":
+                return Node(
+                    "compound",
+                    [var_node(part),
+                     self._clone_expr(expr, var, offset)], "+",
+                    line=s.line, file=s.file)
+            return Node(
+                "assign",
+                [Node("call",
+                      [self._clone_expr(expr[0], var, offset),
+                       self._clone_expr(expr[1], var, offset),
+                       var_node(part)], "fma",
+                      line=s.line, file=s.file)],
+                part, line=s.line, file=s.file)
+
+        end_expr = hi_node
+        if inclusive:
+            end_expr = Node("binop", [self._clone_expr(hi_node),
+                                      Node("num", [], 1)], "+",
+                            line=s.line, file=s.file)
+        temps = [
+            decl(lo_t, Type("i32"), self._clone_expr(lo_node)),
+            decl(end_t, Type("i32"), end_expr),
+            decl(trip_t, Type("i32"),
+                 Node("binop", [var_node(end_t), var_node(lo_t)], "-")),
+            decl(main_t, Type("i32"),
+                 Node("binop",
+                      [var_node(lo_t),
+                       Node("binop",
+                            [Node("binop",
+                                  [var_node(trip_t),
+                                   Node("num", [], acc_n)], "/"),
+                             Node("num", [], acc_n)], "*")], "+")),
+            decl(parts[0], part_ty, var_node(acc)),
+        ]
+        for part in parts[1:]:
+            temps.append(decl(part, copy.deepcopy(part_ty),
+                              copy.deepcopy(zero)))
+        self.gen_block(temps)
+        if multiple:
+            self._gen_multiple_assume(self.env[trip_t][0], multiple)
+
+        main_body = [Node(
+            "assign",
+            [Node("binop",
+                  [var_node(lo_t),
+                   Node("binop", [var_node(k_t),
+                                  Node("num", [], acc_n)], "*")],
+                  "+")],
+            var, line=s.line, file=s.file)]
+        main_body += [update(parts[j], j) for j in range(acc_n)]
+        main_loop = Node(
+            "for",
+            [Node("num", [], 0),
+             Node("binop", [var_node(trip_t),
+                            Node("num", [], acc_n)], "/"),
+             main_body],
+            (k_t, [], False), line=s.line, file=s.file)
+        rest_loop = Node(
+            "for", [var_node(main_t), var_node(end_t),
+                    [update(parts[0], 0)]],
+            (var, [], False), line=s.line, file=s.file)
+        if multiple and multiple % acc_n == 0:
+            # 回数が分割数の倍数という前提があるので端数は無い。
+            # 端数ループ自体を出さない（--check では前提違反を
+            # 先に検査して止める）。
+            self.gen_block([main_loop])
+        else:
+            self.gen_block([main_loop, rest_loop])
+
+        # 木状合算して元のアキュムレータへ戻す
+        level = [var_node(part) for part in parts]
+        while len(level) > 1:
+            nxt = []
+            for j in range(0, len(level) - 1, 2):
+                nxt.append(Node("binop", [level[j], level[j + 1]], "+"))
+            if len(level) % 2:
+                nxt.append(level[-1])
+            level = nxt
+        self.gen_block([Node("assign", [level[0]], acc,
+                             line=s.line, file=s.file)])
+        # 一時変数・部分和は外に持ち出さない
+        for name in [lo_t, end_t, trip_t, main_t, k_t] + parts:
+            self.env.pop(name, None)
+            self.var_types.pop(name, None)
+
+    def gen_for(self, s):
+        var, anns, inclusive = s.value
+        names = [a for a, _arg, *_ in anns]
+        for dup in ("acc", "multiple"):
+            if names.count(dup) > 1:
+                raise ValueError(f"duplicate @{dup} on for loop")
+        acc_arg = next((arg for a, arg, *_ in anns if a == "acc"),
+                       None)
+        has_acc = "acc" in names
+        multiple = next((int(arg) for a, arg, *_ in anns
+                         if a == "multiple"), None)
         if var in self.consts:
             raise ValueError(
                 f"loop variable {var} collides with const {var}")
         if any(a == "parallel" for a, *_ in anns):
+            if has_acc or multiple:
+                raise ValueError(
+                    "@acc/@multiple cannot be combined with "
+                    "@parallel (use @assume for the trip-count "
+                    "premise)")
+            for a, arg, *_ in anns:
+                if a == "assume":
+                    self.gen_assume(arg)
             self.gen_parallel_for(s)
             return
+        if has_acc:
+            bad = [a for a in names if a in (
+                "simd", "unroll", "interleave", "ivdep")]
+            tune_bad = [k for a, arg, *_ in anns if a == "tune"
+                        and isinstance(arg, dict)
+                        for k in arg if k in ("simd", "unroll",
+                                              "interleave")]
+            if bad or tune_bad:
+                raise ValueError(
+                    "@acc cannot be combined with "
+                    + "/".join("@" + a for a in bad)
+                    + (" @tune(" + ",".join(tune_bad) + ")"
+                       if tune_bad else "")
+                    + " (accumulator splitting is the transform; "
+                      "measure it against @simd instead)")
+            self.gen_acc_for(s, int(acc_arg) if acc_arg else 4,
+                             multiple)
+            return
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
         lo_node, hi_node, body = s.args
         # 形の決め打ちループ: 境界が const 参照の定数式で回数が小さ
         # ければ完全展開を指示する（端数処理なし・直線コード化）。
@@ -3243,6 +3610,15 @@ class Codegen:
             ok = self.fresh("check.loop.range")
             self.cur.emit(f"  {ok} = icmp sge i32 {end}, {lo}")
             self.gen_check(ok, f"loop range in {self.fn_name} is negative")
+
+        if multiple:
+            trip = self.fresh("multiple.trip")
+            end_ssa = hi
+            if inclusive:
+                end_ssa = self.fresh("multiple.end")
+                self.cur.emit(f"  {end_ssa} = add i32 {hi}, 1")
+            self.cur.emit(f"  {trip} = sub i32 {end_ssa}, {lo}")
+            self._gen_multiple_assume(trip, multiple)
 
         pre = self.cur
         header = self.new_block("for.header")
@@ -3691,6 +4067,7 @@ class Codegen:
         self.inject_tunes()
         self.inject_consts()
         self.ptr_extents = {}
+        self.ptr_scope_attrs = {}
         self._unroll_factor = 1
         self.statics = job["statics"]
         self.static_symbols = job["static_symbols"]
@@ -4168,6 +4545,10 @@ finish:
             if pty.kind == "ptr":
                 # 形前提の検証は本番/検査の両方で行う（タイポ検出）
                 size, padded = self.ptr_premise(pty)
+                scope_attrs = {a.split("=", 1)[0] for a in pty.attrs}
+                if not scope_attrs & {"mut", "write", "writeonly"}:
+                    scope_attrs.add("readonly")   # mut無し=読み取り専用
+                self.ptr_scope_attrs[f"{name}:{pname}"] = scope_attrs
                 elem_kind = self.kind_of(pty.elem) if pty.elem else "u8"
                 if size is not None:
                     self.ptr_extents[f"%{pname}"] = (size, padded)
@@ -4191,7 +4572,7 @@ finish:
                     elif a in ("mut", "write", "fast") \
                             or a.startswith(("size=", "padded=")):
                         pass   # Dragster側の前提。LLVM属性に変換する
-                    else:
+                    elif a not in attrs:
                         attrs.append(a)
                 if size is not None and size + padded > 0:
                     # 実長+詰め物まで読める前提をそのまま渡す
@@ -4201,7 +4582,7 @@ finish:
                     else:
                         attrs.append(f"dereferenceable_or_null({nbytes})")
                 attrs.append("noundef")
-                if not writable:
+                if not writable and "readonly" not in attrs:
                     attrs.append("readonly")
                 attrs.append("captures(none)")
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")

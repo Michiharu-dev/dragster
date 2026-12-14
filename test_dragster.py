@@ -26,6 +26,12 @@
 - bitcast<T>(x) 同ビット幅読み替え（vec幅変換・f32<->i32・
   スカラー<->vec・符号違いは命令なし・幅違いは行番号付きエラー）。
   broadcast はスカラーの vec 代入（全レーン複製）で足りること
+- @acc(N) アキュムレータ分割（scalar/vec fma・端数・inclusive・
+  オフセット境界・形/併用/範囲型エラー）と @multiple(N) 回数前提
+  （assume 化・--check 違反 abort・@acc と組んで端数ループ削除）
+- readonly への書き込み / writeonly からの読み取り / readonly を
+  mut 引数へ渡す格下げがコンパイルエラーになること。readonly の
+  重複属性を出さないこと。fast前提なし float hsum/hmin の警告
 - import ".dsrh" ヘッダ（相対解決・入れ子・ダイヤモンド・重複防止・
   循環検出・欠落/拡張子/配置エラー・ヘッダ内エラーのファイル名表示・
   stdlib.dsrh と examples の import 例）
@@ -1670,6 +1676,241 @@ try:
 except Exception as e:  # noqa: BLE001
     FAILED.append("stdlib.dsrh examples")
     print(f"FAIL stdlib.dsrh examples: {e}")
+
+
+# --- @acc(N) / @multiple(N) / readonly・writeonly / hsum警告 ---
+ACC_SRC = """
+fn dot_acc(a: ptr<f32, noalias, nonnull, align=64>,
+           b: ptr<f32, noalias, nonnull, align=64>,
+           n: int<0..1048576>) -> f32 {
+    sum: f32 = 0.0
+    @acc(4)
+    for i in 0..n { sum += a[i] * b[i] }
+    return sum
+}
+fn sum_acc_incl(a: ptr<i32, noalias, nonnull, align=64>,
+                n: int<0..1048576>) -> i32 {
+    sum: i32 = 100
+    @acc(3)
+    for i in 0..=n { sum += a[i] }
+    return sum
+}
+fn dot_vec_acc_mult(a: ptr<f32, noalias, nonnull, align=64>,
+                    b: ptr<f32, noalias, nonnull, align=64>,
+                    n: int<0..1048576>) -> f32<fast> {
+    acc: vec<f32,16> = 0.0
+    @acc(4)
+    @multiple(4)
+    for k in 0..n / 16 {
+        acc = fma(vload16(a, k * 16), vload16(b, k * 16), acc)
+    }
+    return hsum(acc)
+}
+fn sum_mult(a: ptr<f32, noalias, nonnull, align=64>,
+            n: int<0..1048576>) -> f32<fast> {
+    sum: f32<fast> = 0.0
+    @multiple(16)
+    @simd
+    for i in 0..n { sum += a[i] }
+    return sum
+}
+"""
+ir = expect_ok("@acc/@multiple source", ACC_SRC)
+expect_ok("@acc/@multiple source --check", ACC_SRC, check=True)
+if "llvm.assume" in ir:
+    print("ok: @multiple becomes llvm.assume")
+else:
+    FAILED.append("@multiple assume")
+    print("FAIL @multiple assume not in IR")
+# @multiple(4) + @acc(4) は端数ループを出さない:
+# dot_vec_acc_mult 内の for.header はメイン1つだけ
+import re as _re
+_fn = ir.split("@dot_vec_acc_mult")[1].split("define ")[0]
+if len(_re.findall(r"for\.header\d+:", _fn)) == 1:
+    print("ok: @acc+@multiple drops remainder loop")
+else:
+    FAILED.append("@acc+@multiple remainder")
+    print("FAIL @acc+@multiple remainder loop still present")
+_ACC_BASE = ("fn f(a: ptr<f32, noalias, nonnull, align=64>, "
+             "n: int<0..1024>) -> f32 { sum: f32 = 0.0\n %s\n"
+             " return sum }")
+expect_error("@acc with @simd", _ACC_BASE % (
+    "@acc(4)\n @simd\n for i in 0..n { sum += a[i] }"))
+expect_error("@acc with @parallel", _ACC_BASE % (
+    "@acc(4)\n @parallel\n for i in 0..n { sum += a[i] }"))
+expect_error("@acc two statements", _ACC_BASE % (
+    "@acc(4)\n for i in 0..n { sum += a[i]\n sum += a[i] }"))
+expect_error("@acc reads accumulator", _ACC_BASE % (
+    "@acc(4)\n for i in 0..n { sum += sum + a[i] }"))
+expect_error("@acc range accumulator",
+             "fn f(a: ptr<i32, noalias, nonnull, align=64>, "
+             "n: int<0..1024>) -> i32 { sum: int<0..100> = 0\n"
+             " @acc(4)\n for i in 0..n { sum += a[i] }\n"
+             " return sum }")
+expect_error("@acc(0)", _ACC_BASE % (
+    "@acc(0)\n for i in 0..n { sum += a[i] }"))
+expect_error("@acc(17)", _ACC_BASE % (
+    "@acc(17)\n for i in 0..n { sum += a[i] }"))
+expect_error("@multiple without arg", _ACC_BASE % (
+    "@multiple\n for i in 0..n { sum += a[i] }"))
+expect_error("@multiple(3) not power of two", _ACC_BASE % (
+    "@multiple(3)\n for i in 0..n { sum += a[i] }"))
+expect_error("@acc on fn",
+             "@acc(4)\n" + _ACC_BASE % "for i in 0..n { sum += a[i] }")
+expect_ok("@acc default count", _ACC_BASE % (
+    "@acc\n for i in 0..n { sum += a[i] }"))
+expect_ok("@acc assign form", _ACC_BASE % (
+    "@acc(2)\n for i in 0..n { sum = a[i] + sum }"))
+
+# readonly / writeonly のアクセス整合
+expect_error("write through readonly (mut-less)",
+             "fn f(x: ptr<f32, noalias, nonnull, align=64>) -> void "
+             "{ x[0] = 1.0 }")
+expect_error("write through derived readonly",
+             "fn f(w: ptr<f32, noalias, nonnull, align=64>, "
+             "r: int<0..16>, c: int<0..16>) -> void "
+             "{ wr = w + r * c\n wr[0] = 1.0 }")
+expect_error("read from writeonly",
+             "fn f(x: ptr<f32, noalias, nonnull, align=64, writeonly>)"
+             " -> f32 { return x[0] }")
+expect_ok("write to writeonly",
+          "fn f(x: ptr<f32, noalias, nonnull, align=64, writeonly>)"
+          " -> void { x[0] = 1.0 }")
+expect_error("readonly passed to mut param",
+             "fn g(y: ptr<f32, noalias, nonnull, align=64, mut>)"
+             " -> void { y[0] = 1.0 }\n"
+             "fn f(x: ptr<f32, noalias, nonnull, align=64>) -> void "
+             "{ g(x) }")
+expect_error("vstore to readonly",
+             "fn f(y: ptr<f32, noalias, nonnull, align=64>, "
+             "v: vec<f32,16>) -> void { vstore(y, 0, v) }")
+ir = expect_ok("explicit readonly",
+               "fn f(x: ptr<f32, noalias, nonnull, align=64, "
+               "readonly>) -> f32 { return x[0] }")
+if ir.count("readonly") == 1:
+    print("ok: readonly attribute not duplicated")
+else:
+    FAILED.append("readonly duplicate")
+    print(f"FAIL readonly count={ir.count('readonly')}")
+
+# fast前提なし float hsum/hmin は警告、fast ありは無警告
+ir = expect_ok("hsum plain warns",
+               "fn f(v: vec<f32,16>) -> f32 { return hsum(v) }")
+if "without fast-math premise is sequential" in ir:
+    print("ok: hsum plain warning in IR")
+else:
+    FAILED.append("hsum plain warning")
+    print("FAIL hsum plain warning missing")
+ir = expect_ok("hsum fast no warning",
+               "fn f(v: vec<f32,16>) -> f32<fast> { return hsum(v) }")
+if "without fast-math premise" not in ir:
+    print("ok: hsum fast no warning")
+else:
+    FAILED.append("hsum fast warning")
+    print("FAIL hsum fast should not warn")
+
+# 実行時: @acc の値（端数含む）と @multiple 違反の --check abort
+if os.path.exists(CLANG):
+    _harness = r"""
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
+extern "C" {
+float dot_acc(const float*, const float*, int);
+int sum_acc_incl(const int*, int);
+float dot_vec_acc_mult(const float*, const float*, int);
+float sum_mult(const float*, int);
+}
+static float a[65536] __attribute__((aligned(64)));
+static float b[65536] __attribute__((aligned(64)));
+static int ia[65536] __attribute__((aligned(64)));
+int main(int argc, char** argv) {
+    unsigned s = 999;
+    for (int i = 0; i < 65536; i++) {
+        s = s * 1664525u + 1013904223u;
+        a[i] = (s >> 8) / 16777216.0f - 0.5f;
+    }
+    for (int i = 0; i < 65536; i++) {
+        s = s * 1664525u + 1013904223u;
+        b[i] = (s >> 8) / 16777216.0f - 0.5f;
+        ia[i] = (int)(s >> 24) - 128;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "badmult") == 0) {
+        printf("%f\n", sum_mult(a, 100));  // 16の倍数でない
+        return 0;
+    }
+    for (int n : {0, 1, 3, 4, 5, 17, 64, 1000, 65536}) {
+        double ref = 0;
+        for (int i = 0; i < n; i++) ref += (double)a[i] * b[i];
+        if (std::fabs(dot_acc(a, b, n) - ref) >
+                1e-3 + 1e-4 * std::fabs(ref)) {
+            printf("FAIL dot_acc n=%d\n", n);
+            return 1;
+        }
+        long long r2 = 100;
+        for (int i = 0; i <= n && i < 65536; i++) r2 += ia[i];
+        if (n < 65536 && sum_acc_incl(ia, n) != r2) {
+            printf("FAIL sum_acc_incl n=%d\n", n);
+            return 1;
+        }
+        if (n % 64 == 0 && n > 0 &&
+                std::fabs(dot_vec_acc_mult(a, b, n) - ref) >
+                    1e-3 + 1e-4 * std::fabs(ref)) {
+            printf("FAIL dot_vec_acc_mult n=%d\n", n);
+            return 1;
+        }
+        if (n % 16 == 0) {
+            double r3 = 0;
+            for (int i = 0; i < n; i++) r3 += a[i];
+            if (std::fabs(sum_mult(a, n) - r3) >
+                    1e-3 + 1e-4 * std::fabs(r3)) {
+                printf("FAIL sum_mult n=%d\n", n);
+                return 1;
+            }
+        }
+    }
+    printf("ok\n");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "harness.cpp"), "w") as f:
+            f.write(_harness)
+        for check in (False, True):
+            ir_path = os.path.join(td, "acc.ll")
+            with open(ir_path, "w") as f:
+                f.write(compile_src(ACC_SRC, check=check))
+            exe = os.path.join(td, "acc_test")
+            r = subprocess.run(
+                [CLANG, "-O2", "-march=native",
+                 os.path.join(td, "harness.cpp"), ir_path, "-o", exe],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"@acc runtime build check={check}")
+                print(f"FAIL @acc build check={check}:\n{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0 or r.stdout.strip() != "ok":
+                FAILED.append(f"@acc runtime check={check}")
+                print(f"FAIL @acc runtime check={check} "
+                      f"rc={r.returncode} out={r.stdout} err={r.stderr}")
+            else:
+                print(f"ok: @acc/@multiple runtime values check={check}")
+            if check:
+                r = subprocess.run([exe, "badmult"],
+                                   capture_output=True, text=True,
+                                   timeout=60)
+                if r.returncode == 0 or "@multiple(16)" not in (
+                        r.stdout + r.stderr):
+                    FAILED.append("@multiple check abort")
+                    print(f"FAIL @multiple check abort rc={r.returncode} "
+                          f"out={r.stdout} err={r.stderr}")
+                else:
+                    print("ok: --check aborts on @multiple violation")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
