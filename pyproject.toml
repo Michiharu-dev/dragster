@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.27", "hatch-vcs>=0.4"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dragster"
+dynamic = ["version"]
+description = "Dragster: a premise-declaring language that compiles to LLVM IR for maximum speed"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+authors = [{ name = "Harumichi Ota" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+    "Environment :: Console",
+]
+
+[project.urls]
+Repository = "https://github.com/Michiharu-dev/dragster"
+
+[project.scripts]
+dragster = "dragster:main"
+
+# バージョンは git タグから決める（タグ v0.3.0 -> 0.3.0）。
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+local_scheme = "no-local-version"
+
+# リポジトリ直下の dragster.py・tune.py・stdlib.dsrh を、wheel の中では
+# dragster パッケージにまとめる（チェックアウトの配置は変えない）。
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"dragster.py" = "dragster/__init__.py"
+"tune.py" = "dragster/tune.py"
+"stdlib.dsrh" = "dragster/stdlib.dsrh"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/banner.jpg", "/golden-local"]

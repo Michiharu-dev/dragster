@@ -49,3 +49,7 @@ __pycache__/
 /bench/bench_stdlib
 /bench/bench_if
 /bench/bench_nitro
+
+# パッケージのビルド物
+dist/
+build/
