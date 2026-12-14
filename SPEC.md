@@ -237,6 +237,19 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   関数呼び出し経由のネストや複数スレッドからの同時呼び出しは abort する。
   小さいループでは起床コストが支配的で単スレッドより遅くなりうる
 
+## 対象LLVM版
+- 生成IRを読む clang は LLVM 18 以上（17以下は未対応、生成時にエラー）。
+  `--llvm-version=N` で対象版を明示できる。既定は手元の
+  `clang --version` から判定し、clang が見つからなければ対応下限の
+  18互換IRを出す
+- 版で書き方が変わるものは切り替える: `captures(none)` は
+  LLVM 21 以降のみ（20以下は `nocapture`）、引数・戻り値の
+  `range(i32 lo, hi+1)` 属性は LLVM 19 以降のみ（18では属性を出さず、
+  引数は入口・戻り値は呼び出し直後の `llvm.assume` で範囲前提を渡す）。
+  それ以外の出力（opaque ptr、`memory(read)`、`noundef`、
+  `mustprogress`、`!noundef` / `!range` / `!prof` / `!llvm.loop`
+  メタデータ、`smin`/`smax` 等の intrinsic）は LLVM 18 で読める形のみ
+
 ## 対象CPUの明示と実測選択
 - `--target-cpu=<cpu>` / `--target-features=<+feat,...>` /
   `--prefer-vector-width=<bits>` で、全関数のIR属性に

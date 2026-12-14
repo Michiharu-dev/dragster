@@ -31,6 +31,20 @@
 
 詳細は [BENCH.md](BENCH.md) を参照。
 
+## 必要な clang の版
+
+生成した `.ll` を読む clang は **LLVM 18 以上**（17以下は未対応で、
+生成時にエラーになる）。対象版は既定で手元の `clang --version` から
+自動判定するので、普通は指定しなくてよい。別のマシンの clang 向けに
+生成する場合は `--llvm-version=N` で明示する
+（例: `python3 dragster.py --llvm-version=18 in.dsr out.ll`）。
+
+版で書き方が変わる属性は切り替えて出す。`captures(none)` は
+LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
+引数・戻り値の `range(i32 lo, hi+1)` 属性は LLVM 19 以降のみなので
+18では属性を出さず `llvm.assume` で範囲前提を渡す。clang が
+見つからない環境では、対応する全ての版で読める 18 互換の IR を出す。
+
 ## 構成
 
 - `SPEC.md` — 仕様案

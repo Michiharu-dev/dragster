@@ -102,14 +102,95 @@ fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 が
 使える）。実行時の肉抜きは保つ: GC・例外・実行時型情報・境界
 チェックは入れず、文字列は静的定数、extern 呼び出しは素の call
 （可変長の昇格は C の規則通り: f32->f64、小整数->i32）。
+出力IRの対象LLVM版は --llvm-version=N で指定できる（既定は手元の
+clang --version から判定。clang が見つからなければ対応下限の18互換）。
+対応は clang/LLVM 18 以上。版で書き方が変わるものは切り替える:
+captures(none) は LLVM 21 以降のみ（20以下は nocapture）、
+引数・戻り値の range(i32 lo, hi+1) 属性は LLVM 19 以降のみ
+（18では属性を出さず、引数は入口の llvm.assume、戻り値は
+呼び出し直後の llvm.assume で範囲前提を渡す）。それ以外の出力
+（opaque ptr、memory(read)（LLVM 16〜）、noundef、mustprogress、
+!noundef / !range / !prof / !llvm.loop メタデータ、smin/smax 等の
+intrinsic）は LLVM 18 で読める形だけを使っている。
 """
 import copy
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 from dataclasses import dataclass, field
+
+# ---------- 対象LLVM版 ----------
+# 対応下限。18未満は未確認の書き方が混ざりうるため明示エラーにする
+# （黙って読めないIRを出すより、生成時点で止める方が安全）。
+MIN_LLVM_VERSION = 18
+# captures(none) は LLVM 21 で nocapture を置き換えた書き方。
+CAPTURES_MIN_LLVM_VERSION = 21
+# range(i32 lo, hi) 属性は LLVM 19 で追加された書き方。
+RANGE_ATTR_MIN_LLVM_VERSION = 19
+
+_detected_llvm_version = None
+
+
+def parse_clang_version(text):
+    """`clang --version` 出力から LLVM メジャー版を取り出す。
+
+    "Ubuntu clang version 23.1.8 ..." / "Debian clang version 18.1.3" /
+    "clang version 18.1.8" 形式。取れなければ None。
+    """
+    m = re.search(r"clang version (\d+)", text or "")
+    return int(m.group(1)) if m else None
+
+
+def detect_llvm_version(clang=None):
+    """手元の clang の LLVM メジャー版を判定する（結果はキャッシュ）。
+
+    候補は明示指定 > DRAGSTER_CLANG / DRAGSTER_CLANGXX 環境変数 >
+    PATH の clang / clang++ > /usr/lib/llvm-23/bin/clang の順。
+    どれも見つからない・版が読めない場合は対応下限（18）互換の
+    IRを出す（対応する全ての版で読める側に倒す）。
+    """
+    global _detected_llvm_version
+    if clang is None and _detected_llvm_version is not None:
+        return _detected_llvm_version
+    candidates = [clang, os.environ.get("DRAGSTER_CLANG"),
+                  os.environ.get("DRAGSTER_CLANGXX"),
+                  shutil.which("clang"), shutil.which("clang++"),
+                  "/usr/lib/llvm-23/bin/clang",
+                  "/usr/lib/llvm-23/bin/clang++"]
+    version = None
+    for cand in candidates:
+        if not cand or not os.path.exists(cand):
+            continue
+        try:
+            r = subprocess.run([cand, "--version"], capture_output=True,
+                               text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        version = parse_clang_version(r.stdout + r.stderr)
+        if version is not None:
+            break
+    if version is None:
+        version = MIN_LLVM_VERSION
+    if clang is None:
+        _detected_llvm_version = version
+    return version
+
+
+def validate_llvm_version(version):
+    """対象LLVM版の検証。対応下限未満・非整数はエラー。"""
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(
+            f"bad --llvm-version {version!r} (want an integer, "
+            f"e.g. --llvm-version=18)")
+    if version < MIN_LLVM_VERSION:
+        raise ValueError(
+            f"unsupported --llvm-version={version} "
+            f"(need clang/LLVM >= {MIN_LLVM_VERSION})")
+    return version
 
 # ---------- トークナイザ ----------
 TOKEN_RE = re.compile(r"""
@@ -1267,10 +1348,16 @@ class Block:
 class Codegen:
     def __init__(self, fns, simd_bits=512, check=False,
                  target_cpu=None, target_features=None,
-                 prefer_vector_width=None, tune_values=None):
+                 prefer_vector_width=None, tune_values=None,
+                 llvm_version=None):
         self.fns = fns
         self.simd_bits = simd_bits
         self.check = check
+        # 対象LLVM版（既定None＝手元の clang --version から判定）。
+        # 版で書き方が変わる属性だけを切り替える（captures / range）。
+        self.llvm_version = validate_llvm_version(
+            detect_llvm_version() if llvm_version is None
+            else llvm_version)
         # 対象CPUの明示（既定None＝属性を付けない現状維持）。
         # フラグ無しで黙ってSSEに落ちる事故を防ぐための明示用。
         for label, val, pat in (
@@ -1433,6 +1520,29 @@ class Codegen:
             f"{loc}: extern fn {fname} {what} type must be a "
             "scalar, ptr, or void (no int<lo..hi>, f32<fast>, "
             f"vec, or array at the C boundary), got {ty.kind}")
+
+    def nocapture_attr(self):
+        """ポインタ引数の非捕捉属性（版で書き方が変わる）。
+
+        captures(none) は LLVM 21 以降のみ。20以下では旧名
+        nocapture を出す（21以降は nocapture を読むときに
+        captures(none) へ自動で読み替えるので、旧名でも通るが、
+        対象版に合わせた書き方を出す）。
+        """
+        if self.llvm_version >= CAPTURES_MIN_LLVM_VERSION:
+            return "captures(none)"
+        return "nocapture"
+
+    def range_attr(self, lo, hi):
+        """int<lo..hi> の range 属性（先頭空白付き、無ければ空）。
+
+        range(i32 lo, hi+1) 属性は LLVM 19 以降のみ。18では
+        属性を出さず、範囲前提は llvm.assume で渡す
+        （引数は入口、戻り値は呼び出し直後）。
+        """
+        if self.llvm_version >= RANGE_ATTR_MIN_LLVM_VERSION:
+            return f" range(i32 {lo}, {hi + 1})"
+        return ""
 
     def target_attrs(self):
         """関数属性としての target-cpu 等（未指定なら空リスト）。"""
@@ -3151,6 +3261,15 @@ class Codegen:
                 self.cur.emit(
                     f"  {r} = call{self.fm() if ret_elem in ('float', 'double') else ''} "
                     f"{llvm_of_kind(ret_kind)} @{name}({', '.join(arg_strs)})")
+            if ret.kind == "int" and not self.check and \
+                    self.llvm_version < RANGE_ATTR_MIN_LLVM_VERSION:
+                # LLVM 18では戻り値の range 属性が出せないので、
+                # 呼び出し直後の assume で範囲前提を渡す。
+                self.declare("declare void @llvm.assume(i1 noundef)")
+                for pred, bound in (("sge", ret.lo), ("sle", ret.hi)):
+                    c = self.fresh("assume.cmp")
+                    self.cur.emit(f"  {c} = icmp {pred} i32 {r}, {bound}")
+                    self.cur.emit(f"  call void @llvm.assume(i1 {c})")
             return (r, ret_kind, None)
         raise ValueError(f"unknown call {name}")
 
@@ -4877,7 +4996,7 @@ finish:
                 attrs.append("noundef")
                 if not writable and "readonly" not in attrs:
                     attrs.append("readonly")
-                attrs.append("captures(none)")
+                attrs.append(self.nocapture_attr())
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
                 self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                    f"{name}:{pname}")
@@ -4889,7 +5008,7 @@ finish:
                     param_strs.append(f"i32 %{pname}")
                 else:
                     param_strs.append(
-                        f"i32 noundef range(i32 {pty.lo}, {pty.hi + 1}) %{pname}")
+                        f"i32 noundef{self.range_attr(pty.lo, pty.hi)} %{pname}")
                 self.env[pname] = (f"%{pname}", "i32", None)
             else:
                 k = self.kind_of(pty)
@@ -4959,11 +5078,23 @@ finish:
                 self.gen_assume(arg)
         # 前提宣言: 範囲をllvm.assumeでも明示（range属性の二重化）。
         # checkモードでは検査を最適化で消させないため付けない。
+        # LLVM 18では range 属性自体が出せないので、assume 側で
+        # 下限・上限の両方を明示して前提を落とさない。
         for pname, pty in ([] if self.check else params):
             if pty.kind == "int":
-                c = self.fresh("assume.cmp")
-                self.cur.emit(f"  {c} = icmp ule i32 %{pname}, {pty.hi}")
-                self.cur.emit(f"  call void @llvm.assume(i1 {c})")
+                if self.llvm_version >= RANGE_ATTR_MIN_LLVM_VERSION:
+                    c = self.fresh("assume.cmp")
+                    self.cur.emit(
+                        f"  {c} = icmp ule i32 %{pname}, {pty.hi}")
+                    self.cur.emit(f"  call void @llvm.assume(i1 {c})")
+                else:
+                    for pred, bound in (("sge", pty.lo),
+                                        ("sle", pty.hi)):
+                        c = self.fresh("assume.cmp")
+                        self.cur.emit(
+                            f"  {c} = icmp {pred} i32 %{pname}, {bound}")
+                        self.cur.emit(
+                            f"  call void @llvm.assume(i1 {c})")
         self.gen_block(body)
         if self.cur.term is None:
             # 末尾returnなし: voidはret void、mainはC準拠で0を返す、
@@ -4990,7 +5121,7 @@ finish:
         if self.check or ret.kind == "void":
             ret_attr = ""
         elif ret.kind == "int":
-            ret_attr = f"noundef range(i32 {ret.lo}, {ret.hi + 1}) "
+            ret_attr = f"noundef{self.range_attr(ret.lo, ret.hi)} "
         else:
             ret_attr = "noundef "
 
@@ -5123,6 +5254,7 @@ def main():
     target_cpu = None
     target_features = None
     prefer_vector_width = None
+    llvm_version = None
     tune_values = {}
     rest = []
     args_iter = iter(args)
@@ -5139,6 +5271,21 @@ def main():
             target_features = a.split("=", 1)[1]
         elif a.startswith("--prefer-vector-width="):
             prefer_vector_width = int(a.split("=", 1)[1])
+        elif a == "--llvm-version" or a.startswith("--llvm-version="):
+            # --llvm-version=N / --llvm-version N の両形式。
+            # 未指定なら Codegen 側で手元の clang --version から判定。
+            v = a[len("--llvm-version"):].lstrip("=") \
+                or next(args_iter, "")
+            try:
+                parsed = int(v)
+            except ValueError:
+                raise SystemExit(
+                    f"bad --llvm-version {v!r} (want an integer, "
+                    f"e.g. --llvm-version=18)") from None
+            try:
+                llvm_version = validate_llvm_version(parsed)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
         elif a == "--tune" or a.startswith("--tune="):
             # --tune name=value / --tune=name=value の両形式
             kv = a[len("--tune"):].lstrip("=") or next(args_iter, "")
@@ -5166,7 +5313,8 @@ def main():
                      target_cpu=target_cpu,
                      target_features=target_features,
                      prefer_vector_width=prefer_vector_width,
-                     tune_values=tune_values)
+                     tune_values=tune_values,
+                     llvm_version=llvm_version)
         ir = cg.generate()
     except (SyntaxError, ValueError) as e:
         raise SystemExit(f"{src_path}: error: {e}") from e

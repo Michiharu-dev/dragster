@@ -91,6 +91,11 @@ clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 ```
 
 対応プラットフォームは現状 Linux x86_64（glibc）専用。
+生成した `.ll` を読む clang は LLVM 18 以上が必要（17以下は未対応）。
+対象版は既定で手元の `clang --version` から自動判定する。
+別のマシンの clang 向けに生成する場合は `--llvm-version=18` のように
+明示する（版で書き方が変わる `captures(none)` / `range(...)` 属性を
+対象版に合わせて切り替える。詳細は README の「必要な clang の版」）。
 対象CPUを明示したい場合は `--target-cpu=` / `--target-features=` /
 `--prefer-vector-width=` を付ける。付けないとビルド機ネイティブ前提になる。
 エラーメッセージには行番号が付く（`line N: ...`。import した

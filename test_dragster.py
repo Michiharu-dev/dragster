@@ -39,6 +39,11 @@
   fn main の2形と末尾returnなし=0、文字列リテラルの静的定数・
   共有・readonly・--check 境界、examples/hello.dsr を
   dragster.py -> clang でリンクして実行）
+- 対象LLVM版 --llvm-version（既定は clang --version から判定。
+  captures(none) は21以降・20以下は nocapture、range 属性は
+  19以降・18は llvm.assume 代替、17以下はエラー。
+  clang-18 があれば hello/lev を実機で通し、無ければ
+  18互換IRの構文照合）
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -51,7 +56,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dragster import (Codegen, Parser, collect_tunes,  # noqa: E402
-                      load_program, tokenize)
+                      load_program, parse_clang_version, tokenize)
 from tune import (alpha_per_look, filter_knobs, make_combos,  # noqa: E402
                   paired_decision, t_quantile)
 
@@ -2049,6 +2054,114 @@ if os.path.exists(_CLANG_C):
                 print(f"ok: variadic promotion/string values "
                       f"check={check}")
 
+
+# --- 対象LLVM版 --llvm-version（古い clang 対応） ---
+# captures(none) は LLVM 21 以降のみ（20以下は nocapture）、
+# range(i32 ...) 属性は LLVM 19 以降のみ（18は llvm.assume 代替）。
+_LLVM_SRC = """
+@pure
+fn pick(a: ptr<f32, noalias, nonnull, align=64>,
+        n: int<2..9>) -> int<0..9> {
+    return n
+}
+fn caller(a: ptr<f32, noalias, nonnull, align=64>,
+          n: int<2..9>) -> i32 {
+    return pick(a, n)
+}
+"""
+for _v, _cap, _range in [(18, "nocapture", False),
+                         (19, "nocapture", True),
+                         (20, "nocapture", True),
+                         (21, "captures(none)", True)]:
+    _ir = expect_ok(f"llvm-version {_v}", _LLVM_SRC, llvm_version=_v)
+    _other = "captures(none)" if _cap == "nocapture" else "nocapture"
+    if _cap in _ir and _other not in _ir \
+            and (("range(i32" in _ir) == _range) \
+            and "memory(read)" in _ir:
+        print(f"ok: llvm-version {_v} attribute spelling")
+    else:
+        FAILED.append(f"llvm-version {_v} spelling")
+        print(f"FAIL llvm-version {_v} spelling")
+# 18では範囲前提を assume で補う（引数の下限・上限、戻り値の両端）
+_ir18 = compile_src(_LLVM_SRC, llvm_version=18)
+if "icmp sge i32 %n, 2" in _ir18 and "icmp sle i32 %n, 9" in _ir18 \
+        and "icmp sge i32 %call" in _ir18 \
+        and "icmp sle i32 %call" in _ir18:
+    print("ok: llvm-version 18 range premise via assume")
+else:
+    FAILED.append("llvm-version 18 assume")
+    print("FAIL llvm-version 18 assume")
+expect_error("llvm-version 17 unsupported", _LLVM_SRC, llvm_version=17)
+# clang --version の版判定（Ubuntu/Debian/素の形式）
+if parse_clang_version("Ubuntu clang version 23.1.8 (++2026)") == 23 \
+        and parse_clang_version("Debian clang version 18.1.3") == 18 \
+        and parse_clang_version("clang version 19.1.0") == 19 \
+        and parse_clang_version("gcc version 13") is None:
+    print("ok: parse clang version")
+else:
+    FAILED.append("parse clang version")
+    print("FAIL parse clang version")
+# hello/lev を --llvm-version=18 で生成し、18で読めない書き方が
+# 残っていないことを照合する。clang-18 があれば実機でも通す。
+_CLANG18 = shutil.which("clang-18") or "/usr/lib/llvm-18/bin/clang"
+with tempfile.TemporaryDirectory() as td:
+    for _name in ("hello", "lev"):
+        _ll = os.path.join(td, f"{_name}18.ll")
+        _r = subprocess.run(
+            [sys.executable, os.path.join(_here, "dragster.py"),
+             "--llvm-version=18",
+             os.path.join(_here, "examples", f"{_name}.dsr"), _ll],
+            capture_output=True, text=True)
+        if _r.returncode != 0:
+            FAILED.append(f"{_name} llvm-version=18 generate")
+            print(f"FAIL {_name} llvm-version=18: {_r.stderr}")
+            continue
+        with open(_ll) as _f:
+            _ir = _f.read()
+        if "captures(" not in _ir and "range(i32" not in _ir \
+                and "nocapture" in _ir:
+            print(f"ok: {_name}.dsr llvm-version=18 syntax")
+        else:
+            FAILED.append(f"{_name} llvm-version=18 syntax")
+            print(f"FAIL {_name} llvm-version=18 syntax")
+        if os.path.exists(_CLANG18):
+            if _name == "hello":
+                _exe = os.path.join(td, "hello18")
+                _r = subprocess.run([_CLANG18, _ll, "-o", _exe],
+                                    capture_output=True, text=True)
+                if _r.returncode == 0:
+                    _r = subprocess.run([_exe, "a"], capture_output=True,
+                                        text=True, timeout=60)
+                if _r.returncode == 0 \
+                        and "hello, Dragster" in _r.stdout \
+                        and "argc=2" in _r.stdout:
+                    print("ok: hello.dsr with clang-18")
+                else:
+                    FAILED.append("hello clang-18")
+                    print(f"FAIL hello clang-18 rc={_r.returncode} "
+                          f"out={_r.stdout} err={_r.stderr}")
+            else:
+                _r = subprocess.run(
+                    [_CLANG18, "-O2", "-c", _ll,
+                     "-o", os.path.join(td, "lev18.o")],
+                    capture_output=True, text=True)
+                if _r.returncode == 0:
+                    print("ok: lev.dsr with clang-18")
+                else:
+                    FAILED.append("lev clang-18")
+                    print(f"FAIL lev clang-18: {_r.stderr}")
+    # CLI の不正な版指定はエラーで止まる
+    for _bad in ("--llvm-version=17", "--llvm-version=abc"):
+        _r = subprocess.run(
+            [sys.executable, os.path.join(_here, "dragster.py"), _bad,
+             os.path.join(_here, "examples", "hello.dsr"),
+             os.path.join(td, "bad.ll")],
+            capture_output=True, text=True)
+        if _r.returncode != 0 and "llvm-version" in _r.stderr:
+            print(f"ok: CLI rejects {_bad}")
+        else:
+            FAILED.append(f"CLI {_bad}")
+            print(f"FAIL CLI {_bad} rc={_r.returncode} err={_r.stderr}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
