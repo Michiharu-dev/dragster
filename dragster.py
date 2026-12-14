@@ -2506,11 +2506,14 @@ class Codegen:
                 raise
 
     def convert_for_assignment(self, name, val, node, ty=None,
-                               decl=False):
+                               decl=False, defer_range_check=False):
         """宣言・代入・@branchless の各辺で共通の型変換。
 
         型注釈がある変数は宣言型に収まること（int<lo..hi> は範囲
-        検査、u8 等は暗黙切り捨て禁止）。型注釈が無い既存変数は
+        検査、u8 等は暗黙切り捨て禁止）。ただし @branchless の各辺
+        では defer_range_check で int<lo..hi> の範囲検査だけを
+        select 後に回す（選ばれない側の値が範囲外でも止めない。
+        clamp の形を書けるようにするため）。型注釈が無い既存変数は
         従来通り既存の型を維持するが、その変換でも範囲が収まら
         ない整数・浮動小数点→整数の暗黙変換はエラーにする
         （先に coerce してから検査すると、リテラル 300 が u8 に
@@ -2523,10 +2526,11 @@ class Codegen:
                     else f"assignment to {name}")
             if ty.kind == "int":
                 val = self.coerce_checked(val, "i32", node, ty, what)
-                self.check_range(
-                    val[0], ty.lo, ty.hi,
-                    f"{'decl' if decl else 'assign'} {name} "
-                    f"in {self.fn_name}")
+                if not defer_range_check:
+                    self.check_range(
+                        val[0], ty.lo, ty.hi,
+                        f"{'decl' if decl else 'assign'} {name} "
+                        f"in {self.fn_name}")
                 return val
             return self.coerce_checked(
                 val, self.kind_of(ty), node, ty, what)
@@ -2682,10 +2686,15 @@ class Codegen:
         複数文）は分岐のまま書くこと。両辺は条件によらず評価
         されるので、範囲外読み・0除算などが片側で起きうる書き方は
         前提違反（書き手が両辺の安全性を保証する）。--check では
-        選ばれない側の危険演算・前提違反も実行前に止める。
+        選ばれない側の危険演算（0除算・範囲外シフト・配列の
+        範囲外読み等）も実行前に止める。
         各辺の値は通常の宣言・代入と同じ型変換を通す（型注釈付き
         変数への暗黙切り捨てはコンパイルエラー、float 変数への
-        整数リテラル代入は float に変換される）。
+        整数リテラル代入は float に変換される）。ただし代入先が
+        int<lo..hi> のとき、その範囲検査は各辺では行わず select
+        で選んだ後の値に一度だけ行う（clamp の形
+        if v > 127 { y = 127 } else { y = v } が v=200 で
+        選ばれない側の v に止められないようにするため）。
         """
         def single_assign(stmts):
             if len(stmts) == 1 and stmts[0].op in ("assign", "decl"):
@@ -2726,12 +2735,15 @@ class Codegen:
 
         def gen_side(st):
             # 辺の評価中であることを記録し、--check の検査
-            # （除算ゼロ・境界・範囲など）に理由を付けさせる。
+            # （除算ゼロ・範囲外シフト・配列境界など、辺の式内部の
+            # 危険）に理由を付けさせる。代入先 int<lo..hi> の範囲
+            # 検査だけは select 後に回す（defer_range_check）。
             self.branchless_depth += 1
             try:
                 return self.convert_for_assignment(
                     t.value, self.gen_expr(st.args[-1]), st.args[-1],
-                    target_ty, decl=(st.op == "decl"))
+                    target_ty, decl=(st.op == "decl"),
+                    defer_range_check=True)
             finally:
                 self.branchless_depth -= 1
 
@@ -2741,13 +2753,14 @@ class Codegen:
         else:
             b = self.env[t.value]
             if target_ty is not None:
-                # else 省略時は現在の値がもう一方の辺になるので、
-                # 宣言型へ収まることも同じ変換で確かめる。
+                # else 省略時は現在の値がもう一方の辺になる。
+                # 型変換は同じく通すが、int<lo..hi> の範囲検査は
+                # select 後に一度だけ行う。
                 self.branchless_depth += 1
                 try:
                     b = self.convert_for_assignment(
                         t.value, b, Node("var", [], t.value),
-                        target_ty)
+                        target_ty, defer_range_check=True)
                 finally:
                     self.branchless_depth -= 1
         if a[1].startswith("ptr") or b[1].startswith("ptr") \
@@ -2770,6 +2783,13 @@ class Codegen:
         r = self.fresh(t.value + ".sel")
         self.cur.emit(f"  {r} = select i1 {cond[0]}, "
                       f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
+        if target_ty is not None and target_ty.kind == "int":
+            # 代入先 int<lo..hi> の範囲検査は選んだ後の値に一度だけ。
+            # 辺の評価は終わっている（branchless_depth は戻っている）
+            # ので、表示は通常の代入と同じ
+            # 「assign y in <fn> above 127」になる。
+            self.check_range(r, target_ty.lo, target_ty.hi,
+                             f"assign {t.value} in {self.fn_name}")
         if decl_ty is not None:
             self.var_types[t.value] = decl_ty
         self.env[t.value] = (r, k, None)

@@ -19,7 +19,8 @@
   フォールバック警告・size=式・読み取り同士のnoalias許容
 - @likely/@unlikely 分岐重み・@branchless select 化と形のエラー
   （if前の@assume併用・各辺の型変換/暗黙切り捨て禁止・
-  --checkの選ばれない側の危険演算検査を含む）
+  --checkの選ばれない側の危険演算検査・int<lo..hi>代入先の
+  範囲検査はselect後1回だけ＝clamp形を含む）
 - const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
   完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
 
@@ -1195,6 +1196,113 @@ fn bh(x: i32) -> i32 {
                 else:
                     print(f"ok: --check stops unsafe @branchless "
                           f"side mode={mode} x={x}")
+
+# @branchless の int<lo..hi> 代入先は各辺で範囲検査せず、
+# select で選んだ後の値に一度だけ通常の代入表示で検査する。
+# clamp の形（v=200 では else 側の v が選ばれない）が止まらないこと。
+clamp_src = """
+fn clamp_hi(v: i32) -> i32 {
+    y: int<0..127> = 0
+    @branchless
+    if v > 127 { y = 127 } else { y = v }
+    return y
+}
+fn clamp_decl(v: i32) -> i32 {
+    @branchless
+    if v > 127 { y: int<0..127> = 127 } else { y: int<0..127> = v }
+    return y
+}
+fn selected_bad(v: i32) -> i32 {
+    y: int<0..127> = 0
+    @branchless
+    if v > 127 { y = v } else { y = 0 }
+    return y
+}
+"""
+ir = expect_ok("branchless clamp check mode", clamp_src, check=True)
+if (ir.count("assign y in clamp_hi above 127") == 1
+        and ir.count("assign y in clamp_hi below 0") == 1
+        and ir.count("assign y in clamp_decl above 127") == 1
+        and ir.count("assign y in selected_bad above 127") == 1
+        and "branchless：反対側が安全でない: assign" not in ir):
+    print("ok: @branchless int range check once after select")
+else:
+    FAILED.append("branchless clamp range check IR")
+    print("FAIL branchless clamp range check IR")
+# 配列の範囲外読みは今まで通り両辺で検査し、反対側表示になる
+ir = expect_ok("branchless array index check mode", """
+fn f(a: ptr<i32, noalias, nonnull, align=64, size=16>,
+     x: i32) -> i32 {
+    s = 0
+    @branchless
+    if x < 16 { s = a[x] } else { s = 0 }
+    return s
+}
+""", check=True)
+if "branchless：反対側が安全でない: ptr index" in ir:
+    print("ok: --check still guards @branchless array index")
+else:
+    FAILED.append("branchless array index check IR")
+    print("FAIL branchless array index check IR")
+if os.path.exists(CLANG):
+    harness = r"""
+#include <cstdio>
+#include <cstdlib>
+extern "C" { int clamp_hi(int); int clamp_decl(int);
+             int selected_bad(int); }
+int main(int argc, char** argv) {
+    int mode = std::atoi(argv[1]);
+    int x = std::atoi(argv[2]);
+    int r = mode == 0 ? clamp_hi(x)
+          : mode == 1 ? clamp_decl(x) : selected_bad(x);
+    printf("%d\n", r);
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "h.cpp"), "w") as fh:
+            fh.write(harness)
+        ir_path = os.path.join(td, "h.ll")
+        with open(ir_path, "w") as fh:
+            fh.write(compile_src(clamp_src, check=True))
+        exe = os.path.join(td, "h")
+        r = subprocess.run([CLANG, "-O2", "-march=native",
+                            os.path.join(td, "h.cpp"), ir_path,
+                            "-o", exe], capture_output=True, text=True)
+        if r.returncode != 0:
+            FAILED.append("branchless clamp runtime build")
+            print(f"FAIL branchless clamp runtime build:\n{r.stderr}")
+        else:
+            # clamp: 選ばれない側が範囲外（200）でも止まらない
+            for mode, x, want in ((0, 200, "127"), (0, 50, "50"),
+                                  (1, 200, "127"), (1, 50, "50"),
+                                  (2, 50, "0")):
+                r = subprocess.run([exe, str(mode), str(x)],
+                                   capture_output=True, text=True,
+                                   timeout=60)
+                if r.returncode != 0 or r.stdout.strip() != want:
+                    FAILED.append(f"branchless clamp good {mode} {x}")
+                    print(f"FAIL branchless clamp good mode={mode} "
+                          f"x={x} rc={r.returncode} out={r.stdout} "
+                          f"err={r.stderr}")
+                else:
+                    print(f"ok: --check @branchless clamp "
+                          f"mode={mode} x={x} -> {want}")
+            # 選ばれた値が範囲外なら通常の代入表示で止まる
+            r = subprocess.run([exe, "2", "200"],
+                               capture_output=True, text=True,
+                               timeout=60)
+            out = r.stdout + r.stderr
+            if r.returncode == 0 \
+                    or "assign y in selected_bad above 127" not in out \
+                    or "branchless：反対側が安全でない" in out:
+                FAILED.append("branchless selected range violation")
+                print(f"FAIL branchless selected range violation "
+                      f"rc={r.returncode} out={r.stdout} "
+                      f"err={r.stderr}")
+            else:
+                print("ok: --check stops selected @branchless value "
+                      "with plain assign message")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
