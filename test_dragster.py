@@ -23,6 +23,9 @@
   範囲検査はselect後1回だけ＝clamp形を含む）
 - const サイズ決め打ち / ptr size・padded 前提（dereferenceable・
   完全展開メタデータ・--check の詰め物ゼロ/境界検査・形照合エラー）
+- bitcast<T>(x) 同ビット幅読み替え（vec幅変換・f32<->i32・
+  スカラー<->vec・符号違いは命令なし・幅違いは行番号付きエラー）。
+  broadcast はスカラーの vec 代入（全レーン複製）で足りること
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -1303,6 +1306,154 @@ int main(int argc, char** argv) {
             else:
                 print("ok: --check stops selected @branchless value "
                       "with plain assign message")
+
+# --- bitcast<T>(x): 同ビット幅の読み替え（本体組み込み） ---
+bitcast_src = """
+fn pack(key: i32, out: ptr<u8, noalias, nonnull, align=64, mut>) -> void {
+    kv: vec<i32,16> = key
+    vstore(out, 0, bitcast<vec<u8,64>>(kv))
+}
+fn unpack(p: ptr<u8, noalias, nonnull, align=64>,
+          out: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    v = vload(p, 0)
+    w: vec<i32,16> = bitcast<vec<i32,16>>(v)
+    vstore(out, 0, w)
+}
+fn f2i(x: f32) -> i32 { return bitcast<i32>(x) }
+fn i2f(x: i32) -> f32 { return bitcast<f32>(x) }
+fn d2u(x: f64) -> u64 { return bitcast<u64>(x) }
+fn u2bytes(x: u64) -> vec<u8,8> { return bitcast<vec<u8,8>>(x) }
+fn sign(x: vec<u8,64>) -> vec<i8,64> { return bitcast<vec<i8,64>>(x) }
+fn lit() -> vec<u8,4> { return bitcast<vec<u8,4>>(16909060) }
+fn zero() -> vec<u8,64> { return bitcast<vec<u8,64>>(0) }
+"""
+ir = expect_ok("bitcast vec/scalar", bitcast_src)
+expect_ok("bitcast vec/scalar check mode", bitcast_src, check=True)
+for needle in ("bitcast <16 x i32>", "to <64 x i8>",
+               "bitcast <64 x i8>", "to <16 x i32>",
+               "bitcast float", "to i32",
+               "bitcast i32", "to float",
+               "bitcast double", "to i64",
+               "bitcast i64", "to <8 x i8>",
+               "bitcast i32 16909060 to <4 x i8>",
+               "ret <64 x i8> zeroinitializer",
+               "shufflevector <16 x i32>"):
+    if needle not in ir:
+        FAILED.append(f"bitcast IR {needle}")
+        print(f"FAIL bitcast IR missing: {needle}")
+# 符号違いだけの読み替えは命令を出さない（sign 関数内に bitcast なし）
+if "bitcast" in ir.split("@sign", 1)[1].split("define", 1)[0]:
+    FAILED.append("bitcast sign-only emits instruction")
+    print("FAIL bitcast sign-only should be a relabel")
+else:
+    print("ok: bitcast sign-only is a relabel (no instruction)")
+
+# 幅違い・対象型違いは行番号付きエラー
+expect_error("bitcast width mismatch vec", """
+fn f(x: vec<i32,16>) -> vec<u8,32> {
+    return bitcast<vec<u8,32>>(x)
+}
+""")
+expect_error("bitcast width mismatch scalar", """
+fn f(x: f32) -> u64 { return bitcast<u64>(x) }
+""")
+expect_error("bitcast width mismatch scalar-vec", """
+fn f(x: i32) -> vec<u8,8> { return bitcast<vec<u8,8>>(x) }
+""")
+expect_error("bitcast needs target type", """
+fn f(x: i32) -> i32 { return bitcast(x) }
+""")
+expect_error("bitcast ptr target", """
+fn f(x: i32) -> i32 { return bitcast<ptr<i32>>(x) }
+""")
+expect_error("bitcast range target", """
+fn f(x: i32) -> i32 { return bitcast<int<0..127>>(x) }
+""")
+expect_error("bitcast ptr source", """
+fn f(p: ptr<i32, noalias, nonnull>) -> i32 {
+    return bitcast<i32>(p)
+}
+""")
+expect_error("bitcast literal too wide", """
+fn f() -> i8 { return bitcast<i8>(300) }
+""")
+expect_error("bitcast float literal wide vec", """
+fn f() -> vec<u8,64> { return bitcast<vec<u8,64>>(1.5) }
+""")
+expect_error("fn bitcast reserved", """
+fn bitcast(x: i32) -> i32 { return x }
+""")
+try:
+    compile_src("""
+fn f(x: vec<i32,16>) -> vec<u8,32> {
+    return bitcast<vec<u8,32>>(x)
+}
+""")
+    FAILED.append("bitcast error line number")
+    print("FAIL bitcast width mismatch should error")
+except (ValueError, SyntaxError) as e:
+    if "line 3" in str(e) and "512 bits" in str(e) \
+            and "256 bits" in str(e):
+        print(f"ok: bitcast width error has line number: {e}")
+    else:
+        FAILED.append("bitcast error line number")
+        print(f"FAIL bitcast error line number: {e}")
+
+if os.path.exists(CLANG):
+    harness = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+extern "C" {
+void pack(int, unsigned char*);
+void unpack(const unsigned char*, int*);
+int f2i(float);
+float i2f(int);
+unsigned long long d2u(double);
+}
+alignas(64) static unsigned char buf[64];
+alignas(64) static int ibuf[16];
+int main() {
+    int bad = 0;
+    // 4バイト broadcast + bitcast: key のバイト列が全レーンに複製
+    pack(0x04030201, buf);
+    for (int i = 0; i < 64; i++)
+        if (buf[i] != (unsigned char)(i % 4 + 1)) bad++;
+    unpack(buf, ibuf);
+    for (int i = 0; i < 16; i++)
+        if (ibuf[i] != 0x04030201) bad++;
+    if (f2i(1.0f) != 1065353216) bad++;
+    if (f2i(1.5f) != 1069547520) bad++;
+    if (i2f(1065353216) != 1.0f) bad++;
+    if (d2u(1.0) != 4607182418800017408ULL) bad++;
+    printf(bad ? "bad %d\n" : "ok\n", bad);
+    return bad != 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "h.cpp"), "w") as fh:
+            fh.write(harness)
+        for check in (False, True):
+            ir_path = os.path.join(td, "h.ll")
+            with open(ir_path, "w") as fh:
+                fh.write(compile_src(bitcast_src, check=check))
+            exe = os.path.join(td, "h")
+            r = subprocess.run([CLANG, "-O2", "-march=native",
+                                os.path.join(td, "h.cpp"), ir_path,
+                                "-o", exe], capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"bitcast runtime build check={check}")
+                print(f"FAIL bitcast runtime build check={check}:\n"
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0 or r.stdout.strip() != "ok":
+                FAILED.append(f"bitcast runtime check={check}")
+                print(f"FAIL bitcast runtime check={check} "
+                      f"rc={r.returncode} out={r.stdout} err={r.stderr}")
+            else:
+                print(f"ok: bitcast runtime values check={check}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

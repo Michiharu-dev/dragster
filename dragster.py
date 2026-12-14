@@ -131,7 +131,8 @@ BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
             "vpdpbusd", "vpdpbusd_fallback",
-            "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz")
+            "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz",
+            "bitcast")
 
 
 def is_builtin(name):
@@ -298,6 +299,18 @@ class Parser:
             return True
         return False
 
+    def _split_gt(self):
+        # bitcast<vec<u8,64>>(v) の >> はシフトではなく閉じ括弧2つ。
+        # 型の閉じ位置でだけ >> を > > に割る（式中の >> は不変）。
+        t = self.peek()
+        if t.text == ">>":
+            self.toks[self.pos] = Tok(t.kind, ">", t.line)
+            self.toks.insert(self.pos + 1, Tok(t.kind, ">", t.line))
+
+    def expect_gt(self):
+        self._split_gt()
+        return self.expect(">")
+
     def parse_annotations(self):
         anns = []
         while self.peek().text == "@":
@@ -414,6 +427,13 @@ class Parser:
                 raise self.error("unterminated size expression", t)
             if depth == 0 and t.text in terminators:
                 break
+            if depth == 0 and t.text == ">>" and ">" in terminators \
+                    and self.peek(1).text == "(":
+                # bitcast<vec<u8,64>>(v): >> は閉じ括弧2つ。
+                # サイズ式中のシフト（64>>2 等、次が数値/名前）は
+                # ここでは割らない。
+                self._split_gt()
+                break
             if t.text == "(":
                 depth += 1
             elif t.text == ")":
@@ -432,7 +452,7 @@ class Parser:
             lo = self.parse_const_bound()
             self.expect("..")
             hi = self.parse_const_bound()
-            self.expect(">")
+            self.expect_gt()
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
             return Type("u64")
@@ -445,7 +465,7 @@ class Parser:
                     attrs.append(self.next().text)
                     if not self.accept(","):
                         break
-                self.expect(">")
+                self.expect_gt()
             return Type(t.text, attrs=attrs)
         if t.text == "vec":
             # vec<f32,16> 明示幅 / vec<f32> ネイティブ幅（--simd-bits）
@@ -456,7 +476,7 @@ class Parser:
                 # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅 /
                 # vec<f32,LANES> const幅 / vec<f32,LANES*2> 式幅
                 size = self.parse_size_expr((">",))
-            self.expect(">")
+            self.expect_gt()
             return Type("vec", elem=elem, size=size)
         if t.text == "void":
             return Type("void")
@@ -470,8 +490,8 @@ class Parser:
                                         "i8", "u8", "i16", "u16", "i32",
                                         "u32"):
                     elem = self.parse_type()
-                    if self.peek().text == ">":
-                        self.next()
+                    if self.peek().text in (">", ">>"):
+                        self.expect_gt()
                         return Type("ptr", attrs=attrs, elem=elem)
                     self.expect(",")
                 while True:
@@ -483,7 +503,7 @@ class Parser:
                     attrs.append(a)
                     if not self.accept(","):
                         break
-                self.expect(">")
+                self.expect_gt()
             return Type("ptr", attrs=attrs, elem=elem)
         if t.text == "array":
             # array<f32,1024> / array<f32,IN>（const名、生成側で解決）
@@ -491,7 +511,7 @@ class Parser:
             elem = self.parse_type()
             self.expect(",")
             size = self.parse_size_expr((">",))
-            self.expect(">")
+            self.expect_gt()
             return Type("array", elem=elem, size=size)
         raise self.error(f"unknown type {t.text!r}", t)
 
@@ -537,7 +557,12 @@ class Parser:
         anns = self.parse_annotations()
         self.check_annotation_placement(anns, "fn")
         fn_tok = self.expect("fn")
-        name = self.next().text
+        name_tok = self.next()
+        name = name_tok.text
+        if is_builtin(name):
+            raise self.error(
+                f"function name {name!r} is reserved for a builtin",
+                name_tok)
         self.expect("(")
         params = []
         while self.peek().text != ")":
@@ -639,7 +664,8 @@ class Parser:
             return Node("return", [self.parse_expr()])
         # 関数呼び出し文: foo(args)（戻り値は捨てる）
         if t.kind == "ident" and (t.text in self.func_names or is_builtin(t.text)) \
-                and self.peek(1).text == "(":
+                and (self.peek(1).text == "("
+                     or (t.text == "bitcast" and self.peek(1).text == "<")):
             return Node("expr_stmt", [self.parse_expr()])
         if t.text == "swap":
             self.next()
@@ -741,11 +767,26 @@ class Parser:
 
     def parse_atom(self):
         t = self.next()
-        if t.kind == "num":
+        if t.kind == "ident" and t.text == "bitcast":
+            # bitcast<vec<u8,64>>(v): 同ビット幅の読み替え。
+            # 対象型は明示必須（推論しない）。幅の照合は生成側
+            # （vec幅が const/tune/simd-bits で決まるため）。
+            if self.peek().text != "<":
+                raise self.error(
+                    "bitcast needs an explicit target type: "
+                    "bitcast<vec<u8,64>>(v)", t)
+            self.next()
+            ty = self.parse_type()
+            self.expect_gt()
+            self.expect("(")
+            arg = self.parse_expr()
+            self.expect(")")
+            node = Node("bitcast", [arg], ty, line=t.line)
+        elif t.kind == "num":
             return Node("num", [], int(t.text))
-        if t.kind == "fnum":
+        elif t.kind == "fnum":
             return Node("fnum", [], float(t.text.rstrip("f")))
-        if t.text == "(":
+        elif t.text == "(":
             e = self.parse_expr()
             self.expect(")")
             node = e
@@ -1181,6 +1222,14 @@ class Codegen:
             if name in self.signatures:
                 return self.type_range(self.signatures[name][1])
             return None
+        if op == "bitcast":
+            # 読み替え後の型の全域（ビット列は任意なので狭く見ない）
+            try:
+                k = self.kind_of(node.value)
+            except Exception:  # noqa: BLE001
+                return None
+            elem = vec_parts(k)[0] if is_vec(k) else k
+            return self.kind_range(elem)
         if op == "ternary":
             ra = self.infer_range(node.args[1])
             rb = self.infer_range(node.args[2])
@@ -1838,6 +1887,8 @@ class Codegen:
             return (r, k, None)
         if op == "call":
             return self.gen_call(node)
+        if op == "bitcast":
+            return self.gen_bitcast(node)
         raise ValueError(f"unknown expr {op}")
 
     def _check_all_lanes(self, cmp_ssa, cmp_kind, message):
@@ -2217,6 +2268,113 @@ class Codegen:
                 return (r, acc[1], None)
             return self._vpdpbusd_fallback(acc, a, b)
         raise ValueError(f"unknown int dot {name}")
+
+    # ----- bitcast（同ビット幅の読み替え） -----
+    # Dragster自身では書けず、型検査をコンパイラが持つ必要がある
+    # 汎用部品なので本体組み込み。値変換（キャスト）とは別物で、
+    # ビット列はそのまま、型だけが変わる。同ビット幅のみ許可し、
+    # 幅が違う場合は行番号付きエラー（拡幅・縮小はキャスト/clamp_*）。
+    # broadcast は専用組み込みを持たない: スカラーの vec 代入
+    # （kv: vec<i32,16> = key）が全レーン複製になり、機械語では
+    # vpbroadcastd / vbroadcastss 1命令に畳まれるため。
+    @staticmethod
+    def _kind_desc(kind):
+        if is_vec(kind):
+            elem, n = vec_parts(kind)
+            return f"vec<{Codegen._kind_desc(elem)},{n}>"
+        return {"i64": "u64", "float": "f32", "double": "f64",
+                "const": "integer literal",
+                "fconst": "float literal"}.get(kind, kind)
+
+    @staticmethod
+    def _kind_total_bits(kind):
+        if is_vec(kind):
+            elem, n = vec_parts(kind)
+            return elem_bits(elem) * n
+        return elem_bits(kind)
+
+    def gen_bitcast(self, node):
+        ty = node.value
+        line = node.line or 0
+        scalar_kinds = ("i8", "u8", "i16", "u16", "i32", "u32",
+                        "u64", "f32", "f64")
+        if ty.kind == "vec":
+            if ty.elem.kind not in scalar_kinds or ty.elem.attrs:
+                raise ValueError(
+                    f"line {line}: bitcast target element must be a "
+                    f"numeric scalar type, got vec<{ty.elem.kind},...>")
+        elif ty.kind not in scalar_kinds or ty.attrs:
+            raise ValueError(
+                f"line {line}: bitcast target must be a numeric scalar "
+                f"or vec type, got {ty.kind} "
+                "(range/ptr/array types are not bitcast targets; "
+                "bitcast to i32 etc. first, then assign)")
+        target = self.kind_of(ty)
+        target_bits = self._kind_total_bits(target)
+        v = self.gen_expr(node.args[0])
+        kind = v[1]
+        if kind in ("const", "fconst"):
+            return self._bitcast_literal(v, target, target_bits, line)
+        elem = vec_parts(kind)[0] if is_vec(kind) else kind
+        if elem not in tuple(INT_KINDS) + ("float", "double"):
+            raise ValueError(
+                f"line {line}: bitcast source must be a numeric scalar "
+                f"or vec, got {self._kind_desc(kind)}")
+        src_bits = self._kind_total_bits(kind)
+        if src_bits != target_bits:
+            raise ValueError(
+                f"line {line}: bitcast width mismatch: "
+                f"{self._kind_desc(kind)} is {src_bits} bits, "
+                f"{self._kind_desc(target)} is {target_bits} bits "
+                "(bitcast only reinterprets same-width bits; "
+                "use a cast or clamp_* to change width)")
+        if llvm_of_kind(kind) == llvm_of_kind(target):
+            # 同幅・符号違いのみ: 命令なしの読み替え
+            return (v[0], target, None)
+        r = self.fresh("bitcast")
+        self.cur.emit(f"  {r} = bitcast {llvm_of_kind(kind)} {v[0]} "
+                      f"to {llvm_of_kind(target)}")
+        return (r, target, None)
+
+    def _bitcast_literal(self, v, target, target_bits, line):
+        # リテラルは幅を持たないので対象幅で実体化する。
+        # ただし対象幅に収まらない値は黙って切り捨てない。
+        if v[1] == "const":
+            val = int(v[0])
+            if val == 0:
+                return ("zeroinitializer", target, None)
+            if target_bits not in (8, 16, 32, 64):
+                raise ValueError(
+                    f"line {line}: bitcast of an integer literal to "
+                    f"{self._kind_desc(target)} ({target_bits} bits) "
+                    "is not supported; bitcast a variable instead")
+            if not (-(1 << (target_bits - 1)) <= val
+                    < (1 << target_bits)):
+                raise ValueError(
+                    f"line {line}: integer literal {val} does not fit "
+                    f"in {target_bits} bits for bitcast to "
+                    f"{self._kind_desc(target)}")
+            signed = ((val + (1 << (target_bits - 1)))
+                      % (1 << target_bits)) - (1 << (target_bits - 1))
+            src = {8: "i8", 16: "i16", 32: "i32", 64: "i64"}[target_bits]
+            ssa = str(signed)
+        else:
+            val = float(v[0])
+            if val == 0.0:
+                return ("zeroinitializer", target, None)
+            if target_bits not in (32, 64):
+                raise ValueError(
+                    f"line {line}: bitcast of a float literal to "
+                    f"{self._kind_desc(target)} ({target_bits} bits) "
+                    "is not supported; bitcast a variable instead")
+            src = "float" if target_bits == 32 else "double"
+            ssa = fmt_float(val, src)
+        if llvm_of_kind(src) == llvm_of_kind(target):
+            return (ssa, target, None)
+        r = self.fresh("bitcast")
+        self.cur.emit(f"  {r} = bitcast {llvm_of_kind(src)} {ssa} "
+                      f"to {llvm_of_kind(target)}")
+        return (r, target, None)
 
     def gen_call(self, node):
         name = node.value
