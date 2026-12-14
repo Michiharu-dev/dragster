@@ -1,3 +1,5 @@
+![Dragster](banner.jpg)
+
 # Dragster
 
 **The World's Fastest Programming Language**
@@ -51,9 +53,13 @@
 - `examples/nn_int8.dsr` — int8積和の第1層風カーネル（合成データ。
   maddubs/VNNI 256/512bit比較、整数完全一致照合）
 - `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
-- `examples/stdlib_search_sort.dsr` — 標準ライブラリ（SIMD線形探索、
-  分岐なしlower_bound、Eytzinger配置、固定ソートネットワーク、
-  LSD基数ソート、イントロソート。おまけにスターリンソート）
+- `stdlib.dsrh` — 標準ライブラリ（ヘッダ。`import "stdlib.dsrh";` で
+  読み込む。SIMD線形探索、分岐なしlower_bound、Eytzinger配置、
+  固定ソートネットワーク、LSD基数ソート、イントロソート。
+  おまけにスターリンソート）
+- `examples/stdlib_import.dsr` — import の使用例（標準ライブラリを
+  読み込んでソート+探索）。`examples/stdlib_search_sort.dsr` は
+  照合・ベンチ用の import シム
 - `bench*.cpp` — ベンチマーク・照合テスト（`bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench_simd.cpp` がSIMD版の

@@ -1,0 +1,12 @@
+// import の使用例: 標準ライブラリ（stdlib.dsrh）を読み込んで使う。
+// パスはこのファイルの場所からの相対解決（../stdlib.dsrh）。
+// 名前空間はないので、ヘッダの関数をそのまま呼べる。
+import "../stdlib.dsrh";
+
+// イントロソートで整列してから、分岐なし lower_bound で key の位置を返す。
+// 前提は stdlib.dsrh 側の各関数の前提（align=64・noalias・n の上限）に従う。
+fn sort_and_find(a: ptr<i32, noalias, nonnull, align=64, mut>,
+                 n: int<0..131072>, key: i32) -> i32 {
+    introsort_i32(a, n)
+    return lower_bound_i32(a, n, key)
+}

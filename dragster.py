@@ -65,8 +65,22 @@ fast-math は関数境界の型（引数・戻り値・宣言）に <fast> が�
 単一代入（else 省略可）のときだけ、両辺を常に評価して select にする
 （分岐予測ミスなし。両辺が安全に評価できる前提は書き手の責任）。
 三項演算子 cond ? a : b も両辺評価 + select である。
+import "path.dsrh"; でヘッダ（.dsrh = DragsterHeader）を読み込める。
+パスは import するファイルの場所からの相対解決（実行時のカレント
+ディレクトリに依存しない）。絶対パスも可。import はトップレベル
+（関数・const と同じ階層）でのみ書け、その位置にヘッダの中身が
+展開される（const の宣言順は展開順。関数は前方参照可）。
+同じファイルの重複 import は2回目以降を黙って飛ばす
+（インクルードガード相当。実パスで判定するので ./ 経由や
+シンボリックリンク経由でも同じファイルは1回だけ）。
+循環 import は経路付きエラー。import できるのは .dsrh のみ
+（拡張子で「ヘッダである」ことが見えるようにするため）。
+名前空間はない: ヘッダの関数・const は読み込み側と同じ名前空間に
+入る（同名関数の重複定義・同名 const はエラー）。
+文字列リテラルは import のパス専用（式の中では使えない）。
 """
 import json
+import os
 import re
 import struct
 import sys
@@ -79,6 +93,7 @@ TOKEN_RE = re.compile(r"""
   | (?P<op>\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
   | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
+  | (?P<string>"(?:[^"\\\n]|\\.)*")
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<punct>.)
 """, re.X)
@@ -89,9 +104,10 @@ class Tok:
     kind: str
     text: str
     line: int = 1
+    file: str = ""      # 由来ファイル（import 展開後のエラー表示用）
 
 
-def tokenize(src):
+def tokenize(src, filename=""):
     toks = []
     line = 1
     for m in TOKEN_RE.finditer(src):
@@ -101,9 +117,14 @@ def tokenize(src):
         line += text.count("\n")
         if kind in ("comment", "ws"):
             continue
-        toks.append(Tok(kind, text, tok_line))
-    toks.append(Tok("eof", "", line))
+        toks.append(Tok(kind, text, tok_line, filename))
+    toks.append(Tok("eof", "", line, filename))
     return toks
+
+
+def _loc(file, line):
+    """エラー位置表示。ファイル名があれば付け、なければ従来形式。"""
+    return f"{file}: line {line}" if file else f"line {line}"
 
 
 # ---------- AST ----------
@@ -123,6 +144,7 @@ class Node:
     args: list = field(default_factory=list)
     value: object = None
     line: int = 0
+    file: str = ""      # 由来ファイル（import 展開後のエラー表示用）
 
 
 # ---------- パーサー ----------
@@ -146,6 +168,122 @@ class Program(list):
     def __init__(self, fns, consts):
         super().__init__(fns)
         self.consts = dict(consts)
+
+
+# ---------- import（.dsrh ヘッダ） ----------
+def _import_path_value(tok):
+    """import の文字列トークンをパス文字列にする。
+
+    使えるエスケープは \\" と \\\\ のみ（パス区切りは / 推奨。
+    Windows 形式の \\ 区切りを書くなら \\\\ と書く）。
+    """
+    body = tok.text[1:-1]
+    out = []
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\":
+            nxt = body[i + 1] if i + 1 < len(body) else ""
+            if nxt not in ('"', "\\"):
+                raise SyntaxError(
+                    f"{_loc(tok.file, tok.line)}: bad escape "
+                    f"\\{nxt} in import path (only \\\" and \\\\; "
+                    "use / as the path separator)")
+            out.append(nxt)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _expand_imports(toks, importer_path, stack, done):
+    """トークン列中のトップレベル import を展開する。
+
+    importer_path: このトークン列の由来ファイル（相対解決の基準）。
+    stack: 展開中のファイル（実パス）の列。循環検出用。
+    done: 展開済みファイル（実パス）の集合。重複 import は飛ばす
+    （ダイヤモンド import でも定義は1回だけ入る）。
+    戻り値: eof を除いた展開済みトークン列。
+    """
+    out = []
+    depth = 0
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.kind == "eof":
+            break
+        if t.kind == "ident" and t.text == "import":
+            if depth > 0:
+                raise SyntaxError(
+                    f"{_loc(t.file, t.line)}: import is only allowed "
+                    "at the top level (outside functions)")
+            nxt = toks[i + 1] if i + 1 < len(toks) else t
+            if nxt.kind != "string":
+                raise SyntaxError(
+                    f"{_loc(t.file, t.line)}: import needs a string "
+                    'path: import "name.dsrh";')
+            rel = _import_path_value(nxt)
+            if not rel.endswith(".dsrh"):
+                raise SyntaxError(
+                    f"{_loc(t.file, t.line)}: import target must be "
+                    f"a .dsrh header, got {rel!r} "
+                    "(rename the header to .dsrh)")
+            # 相対パスは import するファイルの場所から解決する
+            # （カレントディレクトリに依存しない）。
+            target = rel if os.path.isabs(rel) else os.path.join(
+                os.path.dirname(os.path.abspath(importer_path)), rel)
+            target = os.path.normpath(target)
+            real = os.path.realpath(target)
+            if real in stack:
+                chain = " -> ".join(
+                    [os.path.basename(p) for p in stack]
+                    + [os.path.basename(real)])
+                raise SyntaxError(
+                    f"{_loc(t.file, t.line)}: circular import: {chain}")
+            if real not in done:
+                try:
+                    with open(target, encoding="utf-8") as f:
+                        src = f.read()
+                except OSError as e:
+                    raise SyntaxError(
+                        f"{_loc(t.file, t.line)}: cannot import "
+                        f"{rel!r} (looked for {target}): "
+                        f"{e.strerror or e}") from e
+                # 表示名は解決後のパス（エラーで実ファイルが分かる）。
+                sub = tokenize(src, filename=target)
+                out.extend(_expand_imports(
+                    sub, target, stack + [real], done))
+                done.add(real)
+            i += 2
+            if i < len(toks) and toks[i].text == ";":
+                i += 1      # import 文末のセミコロンは任意
+            continue
+        if t.text == "{":
+            depth += 1
+        elif t.text == "}":
+            depth -= 1
+        out.append(t)
+        i += 1
+    return out
+
+
+def load_program(path):
+    """ソースファイル（.dsr / .dsrh）を import 展開してパースする。
+
+    import の相対解決・循環検出・重複防止はここが担当。
+    文字列から直接パースする Parser(tokenize(src)) は import を
+    解決できない（基準ディレクトリが無い）ので、import を含む
+    ソースは必ずこちらを通すこと。
+    """
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    toks = tokenize(src, filename=path)
+    real = os.path.realpath(path)
+    expanded = _expand_imports(toks, path, [real], set())
+    eof_line = toks[-1].line if toks else 1
+    expanded.append(Tok("eof", "", eof_line, path))
+    return Parser(expanded).parse_program()
 
 
 def _trunc_div(a, b):
@@ -273,6 +411,7 @@ class Parser:
             if t.text == "fn" and toks[i + 1].kind == "ident":
                 self.func_names.add(toks[i + 1].text)
         self.consts = {}   # const NAME = 式（宣言順に評価）
+        self.const_locs = {}   # const名 -> 定義位置（重複エラー用）
 
     def peek(self, ahead=0):
         return self.toks[min(self.pos + ahead, len(self.toks) - 1)]
@@ -286,12 +425,13 @@ class Parser:
         t = self.next()
         if t.text != text:
             raise SyntaxError(
-                f"line {t.line}: expected {text!r}, got {t.text!r}")
+                f"{_loc(t.file, t.line)}: expected {text!r}, "
+                f"got {t.text!r}")
         return t
 
     def error(self, msg, tok=None):
         tok = tok or self.peek()
-        return SyntaxError(f"line {tok.line}: {msg}")
+        return SyntaxError(f"{_loc(tok.file, tok.line)}: {msg}")
 
     def accept(self, text):
         if self.peek().text == text:
@@ -518,7 +658,14 @@ class Parser:
     def parse_program(self):
         fns = []
         while self.peek().kind != "eof":
-            if self.peek().text == "const":
+            t = self.peek()
+            if t.kind == "ident" and t.text == "import":
+                # import は load_program が展開済みのはず。ここに残る
+                # のは文字列から直接パースした場合（基準パスが無い）。
+                raise self.error(
+                    "import cannot be resolved from a source string; "
+                    "parse the file with load_program(path) instead", t)
+            if t.text == "const":
                 self.parse_const_decl()
             else:
                 fns.append(self.parse_function())
@@ -528,17 +675,22 @@ class Parser:
 
     def parse_const_decl(self):
         # const IN = 1024 / const W = OUT * IN（先行 const のみ参照可）
-        self.expect("const")
+        const_tok = self.expect("const")
         name = self.next().text
+        loc = _loc(const_tok.file, const_tok.line)
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            raise SyntaxError(f"bad const name {name!r}")
+            raise SyntaxError(f"{loc}: bad const name {name!r}")
         if name.startswith("tune_"):
             raise SyntaxError(
-                f"const name {name!r} is reserved for @tune constants")
+                f"{loc}: const name {name!r} is reserved for "
+                "@tune constants")
         if name in self.consts:
-            raise SyntaxError(f"duplicate const {name}")
+            raise SyntaxError(
+                f"{loc}: duplicate const {name} "
+                f"(first defined at {self.const_locs[name]})")
         if name in self.func_names or is_builtin(name):
-            raise SyntaxError(f"const {name} collides with a function name")
+            raise SyntaxError(
+                f"{loc}: const {name} collides with a function name")
         self.expect("=")
         expr = self.parse_expr()
         try:
@@ -552,6 +704,7 @@ class Parser:
         if not (-(1 << 31) <= value < (1 << 31)):
             raise SyntaxError(f"const {name}={value} does not fit i32")
         self.consts[name] = value
+        self.const_locs[name] = loc
 
     def parse_function(self):
         anns = self.parse_annotations()
@@ -578,7 +731,7 @@ class Parser:
         body = self.parse_block()
         self.expect("}")
         return Node("fn", [params, ret, body], (name, anns),
-                    line=fn_tok.line)
+                    line=fn_tok.line, file=fn_tok.file)
 
     def parse_block(self):
         stmts = []
@@ -591,6 +744,7 @@ class Parser:
         start = self.peek()
         stmt = self._parse_stmt_inner(anns)
         stmt.line = anns[0][2] if anns else start.line
+        stmt.file = start.file
         if anns and stmt.op == "if":
             self.check_annotation_placement(anns, "if")
             names = [a for a, _arg, _ln in anns]
@@ -615,10 +769,10 @@ class Parser:
             # for / if 以外の文に付けられるのは @assume のみ。
             # @assume(cond) 文; の形で、前提を文の前に置く。
             self.check_annotation_placement(anns, "stmt")
-            seq = [Node("assume", [arg], line=ln)
+            seq = [Node("assume", [arg], line=ln, file=stmt.file)
                    for _n, arg, ln in anns]
             seq.append(stmt)
-            return Node("seq", [seq], line=stmt.line)
+            return Node("seq", [seq], line=stmt.line, file=stmt.file)
         if stmt.op == "for":
             self.check_annotation_placement(anns, "for")
         return stmt
@@ -767,6 +921,10 @@ class Parser:
 
     def parse_atom(self):
         t = self.next()
+        if t.kind == "string":
+            raise self.error(
+                "string literals are only for import paths: "
+                'import "name.dsrh";', t)
         if t.kind == "ident" and t.text == "bitcast":
             # bitcast<vec<u8,64>>(v): 同ビット幅の読み替え。
             # 対象型は明示必須（推論しない）。幅の照合は生成側
@@ -1006,11 +1164,16 @@ class Codegen:
         self.declares = set()    # 使ったintrinsicのdeclare行
         # 関数シグネチャ登録（前方参照・再帰のため先に全部集める）
         self.signatures = {}
+        fn_locs = {}
         for fn in fns:
             params, ret, _ = fn.args
             name, anns = fn.value
             if name in self.signatures:
-                raise ValueError(f"duplicate function {name}")
+                raise ValueError(
+                    f"{_loc(getattr(fn, 'file', ''), fn.line)}: "
+                    f"duplicate function {name} "
+                    f"(first defined at {fn_locs[name]})")
+            fn_locs[name] = _loc(getattr(fn, "file", ""), fn.line)
             self.signatures[name] = (params, ret, anns)
         # @parallel 本体から（推移的に）呼ばれる関数の static は
         # thread_local にする（ワーカ間で共有して競合しないため）。
@@ -2660,7 +2823,9 @@ class Codegen:
                 self.gen_stmt(s)
             except (ValueError, SyntaxError) as e:
                 if getattr(s, "line", 0) and "line " not in str(e):
-                    raise type(e)(f"line {s.line}: {e}") from e
+                    raise type(e)(
+                        f"{_loc(getattr(s, 'file', ''), s.line)}: {e}"
+                    ) from e
                 raise
 
     def convert_for_assignment(self, name, val, node, ty=None,
@@ -4259,10 +4424,10 @@ def main():
         else:
             rest.append(a)
     src_path = rest[0] if len(rest) > 0 else "lev.dsr"
-    with open(src_path) as f:
-        src = f.read()
     try:
-        fns = Parser(tokenize(src)).parse_program()
+        fns = load_program(src_path)
+    except OSError as e:
+        raise SystemExit(f"{src_path}: error: {e}") from e
     except (SyntaxError, ValueError) as e:
         raise SystemExit(f"{src_path}: error: {e}") from e
     if list_tunes:

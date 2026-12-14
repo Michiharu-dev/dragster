@@ -66,7 +66,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
+from dragster import Codegen, collect_tunes, load_program  # noqa: E402
 
 # 実測対象の登録簿。score_label はハーネス出力の行頭ラベルで、
 # その行の "best X ms" を候補のスコアにする。verify は照合行の正規表現。
@@ -654,8 +654,7 @@ def find_clang():
 
 
 def gen_ir(src_path, tune_values, target, check=False):
-    with open(src_path) as f:
-        fns = Parser(tokenize(f.read())).parse_program()
+    fns = load_program(src_path)  # import ".dsrh" も展開する
     # つまみは対象ソース側の宣言分だけ渡す（補助ソースに宣言が無くてもよい）
     declared = collect_tunes(fns)
     values = {k: v for k, v in tune_values.items() if k in declared}
@@ -757,8 +756,8 @@ def run_target(args):
     cache_path = os.path.join(cache_dir,
                               f"tune-{args.target}{suffix}.json")
 
-    with open(os.path.join(HERE, spec["src"])) as f:
-        raw_knobs = collect_tunes(Parser(tokenize(f.read())).parse_program())
+    raw_knobs = collect_tunes(
+        load_program(os.path.join(HERE, spec["src"])))
     knobs, excluded = filter_knobs(raw_knobs, spec, data_size=data_size)
     for e in excluded:
         print(f"excluded candidate {e['knob']}={e['value']}: "

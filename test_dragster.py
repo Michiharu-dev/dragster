@@ -26,6 +26,9 @@
 - bitcast<T>(x) 同ビット幅読み替え（vec幅変換・f32<->i32・
   スカラー<->vec・符号違いは命令なし・幅違いは行番号付きエラー）。
   broadcast はスカラーの vec 代入（全レーン複製）で足りること
+- import ".dsrh" ヘッダ（相対解決・入れ子・ダイヤモンド・重複防止・
+  循環検出・欠落/拡張子/配置エラー・ヘッダ内エラーのファイル名表示・
+  stdlib.dsrh と examples の import 例）
 
 実行: python3 test_dragster.py
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
@@ -37,7 +40,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dragster import Codegen, Parser, collect_tunes, tokenize  # noqa: E402
+from dragster import (Codegen, Parser, collect_tunes,  # noqa: E402
+                      load_program, tokenize)
 from tune import (alpha_per_look, filter_knobs, make_combos,  # noqa: E402
                   paired_decision, t_quantile)
 
@@ -1454,6 +1458,218 @@ int main() {
                       f"rc={r.returncode} out={r.stdout} err={r.stderr}")
             else:
                 print(f"ok: bitcast runtime values check={check}")
+
+# ---------- import ".dsrh" ヘッダ ----------
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    return path
+
+
+def expect_import_error(name, main_path, needle):
+    try:
+        fns = load_program(main_path)
+        Codegen(fns).generate()
+    except (ValueError, SyntaxError, OSError) as e:
+        if needle in str(e):
+            print(f"ok (error as expected): {name}: {e}")
+        else:
+            FAILED.append(name)
+            print(f"FAIL {name}: error lacks {needle!r}: {e}")
+        return
+    FAILED.append(name)
+    print(f"FAIL (compiled but should error): {name}")
+
+
+with tempfile.TemporaryDirectory() as td:
+    _write(os.path.join(td, "lib.dsrh"),
+           "const K = 41\n"
+           "fn helper(x: i32) -> i32 { return x + K }\n")
+    _write(os.path.join(td, "sub", "mid.dsrh"),
+           'import "../lib.dsrh";\n'
+           "fn mid(x: i32) -> i32 { return helper(x) * 2 }\n")
+    # 相対解決・入れ子・重複 import（./ 経由でも1回だけ）・
+    # セミコロン有無の両方・const の共有
+    main_path = _write(
+        os.path.join(td, "main.dsr"),
+        'import "lib.dsrh";\n'
+        'import "./lib.dsrh"\n'
+        'import "sub/mid.dsrh";\n'
+        "fn main_fn(x: i32) -> i32 { return mid(x) + helper(0) }\n")
+    try:
+        ir = Codegen(load_program(main_path)).generate()
+        if ir.count("@helper(") >= 1 and \
+                ir.count("define dso_local noundef i32 @helper") == 1 and \
+                "@mid" in ir and "@main_fn" in ir:
+            print("ok: import relative/nested/dedup")
+        else:
+            FAILED.append("import relative/nested/dedup")
+            print("FAIL import relative/nested/dedup: defines missing")
+    except Exception as e:  # noqa: BLE001
+        FAILED.append("import relative/nested/dedup")
+        print(f"FAIL import relative/nested/dedup: {e}")
+
+    # カレントディレクトリに依存しない（絶対パスで開けば相対解決は
+    # import するファイル基準）
+    cwd = os.getcwd()
+    try:
+        os.chdir(tempfile.gettempdir())
+        Codegen(load_program(os.path.abspath(main_path))).generate()
+        print("ok: import resolution is cwd-independent")
+    except Exception as e:  # noqa: BLE001
+        FAILED.append("import cwd-independent")
+        print(f"FAIL import cwd-independent: {e}")
+    finally:
+        os.chdir(cwd)
+
+    # ダイヤモンド: 共通ヘッダは1回だけ入る
+    _write(os.path.join(td, "common.dsrh"),
+           "fn common() -> i32 { return 7 }\n")
+    _write(os.path.join(td, "left.dsrh"),
+           'import "common.dsrh";\n'
+           "fn left() -> i32 { return common() + 1 }\n")
+    _write(os.path.join(td, "right.dsrh"),
+           'import "common.dsrh";\n'
+           "fn right() -> i32 { return common() + 2 }\n")
+    dia = _write(os.path.join(td, "dia.dsr"),
+                 'import "left.dsrh";\nimport "right.dsrh";\n'
+                 "fn dia() -> i32 { return left() + right() }\n")
+    try:
+        ir = Codegen(load_program(dia)).generate()
+        if ir.count("define dso_local noundef i32 @common") == 1:
+            print("ok: import diamond included once")
+        else:
+            FAILED.append("import diamond")
+            print("FAIL import diamond: common defined more than once")
+    except Exception as e:  # noqa: BLE001
+        FAILED.append("import diamond")
+        print(f"FAIL import diamond: {e}")
+
+    # 循環・自己 import
+    _write(os.path.join(td, "a.dsrh"),
+           'import "b.dsrh";\nfn fa() -> i32 { return 1 }\n')
+    _write(os.path.join(td, "b.dsrh"),
+           'import "a.dsrh";\nfn fb() -> i32 { return 2 }\n')
+    expect_import_error(
+        "import circular",
+        _write(os.path.join(td, "cyc.dsr"),
+               'import "a.dsrh";\nfn m() -> i32 { return fa() }\n'),
+        "circular import: cyc.dsr -> a.dsrh -> b.dsrh -> a.dsrh")
+    _write(os.path.join(td, "self.dsrh"),
+           'import "self.dsrh";\nfn fs() -> i32 { return 1 }\n')
+    expect_import_error(
+        "import self circular",
+        _write(os.path.join(td, "selfmain.dsr"),
+               'import "self.dsrh";\nfn m() -> i32 { return fs() }\n'),
+        "circular import")
+
+    # 欠落・拡張子・配置・文法
+    expect_import_error(
+        "import missing file",
+        _write(os.path.join(td, "miss.dsr"),
+               'import "nope.dsrh";\nfn m() -> i32 { return 1 }\n'),
+        "cannot import 'nope.dsrh'")
+    expect_import_error(
+        "import non-dsrh",
+        _write(os.path.join(td, "ext.dsr"),
+               'import "lib.dsr";\nfn m() -> i32 { return 1 }\n'),
+        "must be a .dsrh header")
+    expect_import_error(
+        "import inside function",
+        _write(os.path.join(td, "inner.dsr"),
+               'fn m() -> i32 {\n    import "lib.dsrh";\n'
+               "    return 1\n}\n"),
+        "only allowed at the top level")
+    expect_import_error(
+        "import needs string",
+        _write(os.path.join(td, "nostr.dsr"),
+               "import lib\nfn m() -> i32 { return 1 }\n"),
+        "import needs a string path")
+
+    # 同名関数・同名 const の衝突（両方の定義位置が出る）
+    expect_import_error(
+        "import duplicate function",
+        _write(os.path.join(td, "dupfn.dsr"),
+               'import "lib.dsrh";\n'
+               "fn helper(x: i32) -> i32 { return x }\n"),
+        "duplicate function helper")
+    expect_import_error(
+        "import duplicate const",
+        _write(os.path.join(td, "dupconst.dsr"),
+               'import "lib.dsrh";\nconst K = 1\n'
+               "fn m() -> i32 { return K }\n"),
+        "duplicate const K")
+
+    # ヘッダ内のエラーはヘッダのファイル名と行番号で出る
+    _write(os.path.join(td, "bad.dsrh"),
+           "fn ok_fn() -> i32 { return 1 }\n"
+           "fn bad_fn() -> i32 { return missing_var }\n")
+    expect_import_error(
+        "import header error location",
+        _write(os.path.join(td, "badmain.dsr"),
+               'import "bad.dsrh";\nfn m() -> i32 { return ok_fn() }\n'),
+        "bad.dsrh: line 2")
+
+    # 実行時: ヘッダ越しの値が通常版・--check 版とも一致
+    if os.path.exists(CLANG):
+        harness = (
+            "#include <cstdio>\n"
+            'extern "C" int main_fn(int);\n'
+            "int main() {\n"
+            "    int bad = 0;\n"
+            "    if (main_fn(0) != 123) bad++;\n"   # (0+41)*2 + 41
+            "    if (main_fn(1) != 125) bad++;\n"
+            '    printf(bad ? "bad %d\\n" : "ok\\n", bad);\n'
+            "    return bad != 0;\n}\n")
+        _write(os.path.join(td, "h.cpp"), harness)
+        for check in (False, True):
+            ir_path = os.path.join(td, "h.ll")
+            with open(ir_path, "w") as fh:
+                fh.write(Codegen(load_program(main_path),
+                                 check=check).generate())
+            exe = os.path.join(td, "h")
+            r = subprocess.run([CLANG, "-O2", "-march=native",
+                                os.path.join(td, "h.cpp"), ir_path,
+                                "-o", exe], capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"import runtime build check={check}")
+                print(f"FAIL import runtime build check={check}:\n"
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0 or r.stdout.strip() != "ok":
+                FAILED.append(f"import runtime check={check}")
+                print(f"FAIL import runtime check={check} "
+                      f"rc={r.returncode} out={r.stdout} err={r.stderr}")
+            else:
+                print(f"ok: import runtime values check={check}")
+
+# 文字列リテラルは import 専用。文字列ソースからの import は案内エラー
+expect_error("string literal in expr",
+             'fn f() -> i32 { return "x" }\n')
+expect_error("import from source string",
+             'import "lib.dsrh";\nfn f() -> i32 { return 1 }\n')
+
+# stdlib.dsrh と examples の import 例が読めること
+_here = os.path.dirname(os.path.abspath(__file__))
+try:
+    _names = [fn.value[0] for fn in load_program(
+        os.path.join(_here, "examples", "stdlib_import.dsr"))]
+    _shim = [fn.value[0] for fn in load_program(
+        os.path.join(_here, "examples", "stdlib_search_sort.dsr"))]
+    if "sort_and_find" in _names and "introsort_i32" in _names and \
+            "lower_bound_i32" in _names and \
+            "stalin_sort_i32" in _shim and len(_shim) == 21:
+        print(f"ok: stdlib.dsrh via examples "
+              f"(import example {len(_names)} fns, shim {len(_shim)} fns)")
+    else:
+        FAILED.append("stdlib.dsrh examples")
+        print(f"FAIL stdlib.dsrh examples: {_names} / {_shim}")
+except Exception as e:  # noqa: BLE001
+    FAILED.append("stdlib.dsrh examples")
+    print(f"FAIL stdlib.dsrh examples: {e}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
