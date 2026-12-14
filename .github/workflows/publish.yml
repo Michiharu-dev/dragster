@@ -1,0 +1,57 @@
+# v* タグの push で sdist と wheel を作り、PyPI に公開する。
+# API トークンは使わず Trusted Publishing（OIDC）で公開する。
+# 事前に PyPI 側で公開元を一度だけ登録しておくこと:
+#   オーナー Michiharu-dev / リポジトリ dragster /
+#   ワークフロー publish.yml / 環境 pypi
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # バージョンをタグから決めるので履歴とタグが要る
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Smoke test the wheel
+        # 照合テストは AVX-512/VNNI のある CPU 前提のものがあるので、
+        # ここではインストールした dragster コマンドで hello を作って動かすだけ。
+        run: |
+          python -m pip install dist/*.whl
+          clang --version
+          cd "$RUNNER_TEMP"
+          dragster -o hello "$GITHUB_WORKSPACE/examples/hello.dsr"
+          ./hello
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/dragster/
+    permissions:
+      id-token: write   # Trusted Publishing に必要
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

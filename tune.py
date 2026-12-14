@@ -65,7 +65,11 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+if not __package__:
+    # チェックアウトから直接使うとき（python3 tune.py / import tune）は
+    # 隣の dragster.py を読む。pip install 後は dragster パッケージの
+    # 一部（dragster.tune）なので sys.path を触らない。
+    sys.path.insert(0, HERE)
 from dragster import Codegen, collect_tunes, load_program  # noqa: E402
 
 # 実測対象の登録簿。score_label はハーネス出力の行頭ラベルで、
