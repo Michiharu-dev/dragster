@@ -3796,7 +3796,7 @@ class Codegen:
 
         if then_live and else_live:
             merged = {}
-            for v in set(then_env) | set(else_env):
+            for v in sorted(set(then_env) | set(else_env)):
                 if v not in then_env or v not in else_env:
                     continue  # 片側でだけ定義された変数は持ち出さない
                 tv, ev = then_env[v], else_env[v]

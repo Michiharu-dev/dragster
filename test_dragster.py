@@ -540,6 +540,24 @@ if (re.search(r"%i\.next\d* = add nsw i32", _ivf)
     print("ok: loop IV increment has nuw only when the start is >= 0")
 else:
     FAILED.append("loop IV nuw")
+
+# --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
+_lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "examples", "lev2.dsr")
+with tempfile.TemporaryDirectory() as _td:
+    _outs = []
+    for _seed in ("1", "2", "3"):
+        _ll = os.path.join(_td, f"l{_seed}.ll")
+        subprocess.run([sys.executable, os.path.abspath(__file__).replace(
+            "test_dragster.py", "dragster.py"), _lev2, _ll],
+            env=dict(os.environ, PYTHONHASHSEED=_seed),
+            check=True, capture_output=True)
+        with open(_ll) as _f:
+            _outs.append(_f.read())
+if len(set(_outs)) == 1:
+    print("ok: IR is identical across PYTHONHASHSEED values")
+else:
+    FAILED.append("deterministic IR")
     print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 
