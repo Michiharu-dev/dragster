@@ -1552,6 +1552,8 @@ class Codegen:
         # 並列と無関係な関数の static は従来通り共有グローバル
         # （TLSアクセスのコストを本番ホットパスに持ち込まない）。
         self.thread_local_fns = self._parallel_reachable_fns(fns)
+        # willreturn / nounwind を付けてよい関数（嘘の属性を付けない）
+        self.may_not_return, self.may_unwind = self._fn_effects(fns)
         # モジュール全体で共有
         self.globals = []
         self.metadata = []       # (id, text)
@@ -2138,6 +2140,59 @@ class Codegen:
                     reachable.add(callee)
                     stack.append(callee)
         return reachable
+
+    def _fn_effects(self, fns):
+        """戻らないかもしれない関数と、例外が通るかもしれない関数の集合。
+
+        Dragster の for は範囲ループなので必ず終わる。戻らない元は
+        extern 呼び出し（C 側は exit/longjmp/無限待ちがありうる）、
+        @parallel（スレッド待ち）、再帰。例外が通る元は extern
+        呼び出し（C++ 側が投げうる）。呼び出し先から推移的に広げる。
+        """
+        graph = {}
+        direct_nr, direct_uw = set(), set()
+
+        def scan(x, name):
+            if isinstance(x, Node):
+                if x.op == "call" and x.value in self.signatures:
+                    if x.value in self.extern_names:
+                        direct_nr.add(name)
+                        direct_uw.add(name)
+                    else:
+                        graph[name].add(x.value)
+                if x.op == "for" and any(
+                        a == "parallel" for a, *_ in x.value[1]):
+                    direct_nr.add(name)
+                for a in x.args:
+                    scan(a, name)
+                if isinstance(x.value, (list, tuple)):
+                    scan(x.value, name)
+            elif isinstance(x, (list, tuple)):
+                for a in x:
+                    scan(a, name)
+
+        for fn in fns:
+            graph[fn.value[0]] = set()
+        for fn in fns:
+            scan(fn.args[2], fn.value[0])
+
+        def reach(start):
+            seen, stack = set(), list(graph.get(start, ()))
+            while stack:
+                f = stack.pop()
+                if f not in seen:
+                    seen.add(f)
+                    stack.extend(graph.get(f, ()))
+            return seen
+
+        nr, uw = set(), set()
+        for f in graph:
+            r = reach(f)
+            if f in r or f in direct_nr or r & direct_nr:
+                nr.add(f)   # 再帰・extern・@parallel に届く
+            if f in direct_uw or r & direct_uw:
+                uw.add(f)
+        return nr, uw
 
     # ----- 前提検査モード（--check） -----
     # 本番出力には一切付けない。検査版では前提違反で
@@ -5299,7 +5354,11 @@ finish:
             else:
                 self.cur.term = "  unreachable"
 
-        fn_attrs = ["nounwind", "willreturn", "mustprogress"]
+        # 検査版は前提違反で abort するので willreturn は嘘になる
+        fn_attrs = [] if name in self.may_unwind else ["nounwind"]
+        if not self.check and name not in self.may_not_return:
+            fn_attrs.append("willreturn")
+        fn_attrs.append("mustprogress")
         if any(a == "hot" for a, *_ in anns):
             fn_attrs.append("hot")
         if any(a == "cold" for a, *_ in anns):

@@ -584,6 +584,41 @@ if ("nocapture %pp" in _cap["keep"] and "nocapture %p," not in _cap["keep"]
     print("ok: nocapture only on pointer params that are only read/written through")
 else:
     FAILED.append("nocapture")
+
+# --- willreturn / nounwind は本当に言える関数にだけ ---
+_eff_src = """
+extern fn puts(s: ptr<u8>) -> i32
+fn say() -> void {
+    r: i32 = puts("hi")
+}
+fn wrap() -> void {
+    say()
+}
+fn fact(n: i32) -> i32 {
+    if n <= 1 {
+        return 1
+    }
+    return n * fact(n - 1)
+}
+fn add1(x: i32) -> i32 {
+    return x + 1
+}
+"""
+_eff = {l.split("@")[1].split("(")[0]: l
+        for l in compile_src(_eff_src).splitlines() if l.startswith("define")}
+_effc = {l.split("@")[1].split("(")[0]: l
+         for l in compile_src(_eff_src, check=True).splitlines()
+         if l.startswith("define") and "@dragster." not in l}
+if ("nounwind" not in _eff["say"] and "willreturn" not in _eff["say"]
+        and "nounwind" not in _eff["wrap"]
+        and "willreturn" not in _eff["wrap"]
+        and "nounwind" in _eff["fact"] and "willreturn" not in _eff["fact"]
+        and "nounwind willreturn" in _eff["add1"]
+        and "willreturn" not in _effc["add1"]):
+    print("ok: willreturn/nounwind only where extern calls, recursion "
+          "and --check aborts cannot break them")
+else:
+    FAILED.append("willreturn/nounwind")
     print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 
