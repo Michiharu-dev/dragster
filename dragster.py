@@ -2698,8 +2698,21 @@ class Codegen:
             r = self.fresh("farith")
             self.cur.emit(f"  {r} = {ins} {llvm_of_kind(k)} {a[0]}, {b[0]}")
             return (r, k, None)
-        if oper == "+":
-            ins = "add nuw nsw" if elem == "i32" and not self.check else "add"
+        if oper in ("+", "*") and elem == "i32" and not self.check:
+            # nsw は言語の前提（符号付きオーバーフローなし）。nuw は
+            # 「符号なしで見て桁あふれしない」で、負の値が混じると
+            # -5 + 5 のような普通の式でも破れる（LLVM が a + 5 == 0 を
+            # 常に偽に畳む）。両辺の値域が非負と分かる時だけ付ける。
+            # mul にも nsw を付けると、添字 k * 64 の符号拡張が
+            # ループの外に出せる（毎回の movslq/sar が消える）。
+            ra = self.infer_range(node.args[0])
+            rb = self.infer_range(node.args[1])
+            nonneg = all(r is not None and r[0] is not None and r[0] >= 0
+                         for r in (ra, rb))
+            base = "add" if oper == "+" else "mul"
+            ins = f"{base} nuw nsw" if nonneg else f"{base} nsw"
+        elif oper == "+":
+            ins = "add"
         elif oper == "-":
             ins = "sub nsw" if elem == "i32" and not self.check else "sub"
         elif oper == "*":

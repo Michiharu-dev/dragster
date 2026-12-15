@@ -11,6 +11,8 @@
   （ロックフリー起床の Dekker型起こし忘れ回帰。fence seq_cst 必須。
   眠り/起床の経路を通すため、短いスピン上限でビルドして回す）
 - @parallel プールのスピン上限が時間（readcyclecounter）で数えられること
+- i32 の加算は値域が非負と分かる時だけ nuw（負の値で a + 5 == 0 が
+  常に偽に畳まれる誤コンパイルの回帰）、乗算は nsw 付き
 - @tune つまみ（定数焼き込み・候補外/未宣言/書き込み/候補衝突のエラー）
 - tune.py の統計判定（t分位点・対差の採用/棄却/保留・候補除外）
 - target-cpu 等の関数属性（指定時のみ付く）
@@ -485,6 +487,34 @@ if ("call i64 @llvm.readcyclecounter()" in _spin_ir
 else:
     FAILED.append("pool spin by time")
     print("FAIL @parallel pool spin bound is not time-based")
+
+
+# --- i32 の add/mul のラップ前提: nsw は常に、nuw は両辺が非負の時だけ ---
+_wrap_ir = compile_src("""
+fn g(a: i32) -> i32 {
+    b = a + 5
+    if b == 0 {
+        return 1
+    }
+    return 0
+}
+fn h(p: ptr<f32, noalias, nonnull>, n: int<0..4096>) -> f32 {
+    s: f32 = 0.0
+    for k in 0..n / 64 {
+        s = s + p[k * 64]
+    }
+    return s
+}
+""")
+_g_ir = _wrap_ir.split("define")[1]
+_h_ir = _wrap_ir.split("define")[2]
+if ("add nsw i32 %a, 5" in _g_ir and "nuw" not in _g_ir
+        and "mul nsw i32 %k" in _h_ir):
+    print("ok: i32 add of possibly-negative value has no nuw; "
+          "index mul gets nsw")
+else:
+    FAILED.append("i32 wrap flags")
+    print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 
 # --- 整数SIMD / int8積和 / 飽和変換 ---
