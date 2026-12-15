@@ -2232,6 +2232,29 @@ class Codegen:
         self.cur.emit(f"  {c2} = icmp sle i32 {ssa}, {hi}")
         self.gen_check(c2, f"{what} above {hi}")
 
+    def trust_range(self, ssa, lo, hi, what):
+        """宣言範囲 int<lo..hi> への代入・return の値の扱い。
+
+        --check では実行時に検査する。本番では宣言を事実として
+        llvm.assume で渡す（clamp や境界の計算を LLVM が消せるように）。
+        @branchless の辺は select 後にだけ呼ぶこと（選ばれない辺に
+        付けると誤りになる）。
+        """
+        if self.check:
+            self.check_range(ssa, lo, hi, what)
+            return
+        if not str(ssa).startswith("%"):
+            return   # 定数はLLVMが値を知っている
+        self.declare("declare void @llvm.assume(i1 noundef)")
+        for pred, bound, limit in (("sge", lo, -(1 << 31)),
+                                   ("sle", hi, (1 << 31) - 1)):
+            if bound is None or (bound <= limit if pred == "sge"
+                                 else bound >= limit):
+                continue
+            c = self.fresh("range.fact")
+            self.cur.emit(f"  {c} = icmp {pred} i32 {ssa}, {bound}")
+            self.cur.emit(f"  call void @llvm.assume(i1 {c})")
+
     def check_index(self, idx_ssa, size, what):
         if not self.check:
             return
@@ -3571,7 +3594,7 @@ class Codegen:
             if ty.kind == "int":
                 val = self.coerce_checked(val, "i32", node, ty, what)
                 if not defer_range_check:
-                    self.check_range(
+                    self.trust_range(
                         val[0], ty.lo, ty.hi,
                         f"{'decl' if decl else 'assign'} {name} "
                         f"in {self.fn_name}")
@@ -3676,7 +3699,7 @@ class Codegen:
                 ty = self.var_types.get(lhs.value)
                 if ty is not None and ty.kind == "int":
                     result = self.coerce(result, "i32")
-                    self.check_range(result[0], ty.lo, ty.hi,
+                    self.trust_range(result[0], ty.lo, ty.hi,
                                      f"assign {lhs.value} in {self.fn_name}")
                 self.env[lhs.value] = result
             else:
@@ -3712,7 +3735,7 @@ class Codegen:
                 f"return from {self.fn_name}")
             if getattr(self, "ret_type", None) is not None \
                     and self.ret_type.kind == "int":
-                self.check_range(val[0], self.ret_type.lo, self.ret_type.hi,
+                self.trust_range(val[0], self.ret_type.lo, self.ret_type.hi,
                                  f"return value of {self.fn_name}")
             self.cur.term = f"  ret {llvm_of_kind(self.ret_kind)} {val[0]}"
             return
@@ -3845,7 +3868,7 @@ class Codegen:
             # 辺の評価は終わっている（branchless_depth は戻っている）
             # ので、表示は通常の代入と同じ
             # 「assign y in <fn> above 127」になる。
-            self.check_range(r, target_ty.lo, target_ty.hi,
+            self.trust_range(r, target_ty.lo, target_ty.hi,
                              f"assign {t.value} in {self.fn_name}")
         if decl_ty is not None:
             self.var_types[t.value] = decl_ty

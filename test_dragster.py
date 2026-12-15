@@ -651,6 +651,37 @@ if ("icmp ule i32 %x" not in _neg_fn and "icmp sge i32 %x, -127" in _neg_fn
     print("ok: LLVM 19+ param assume uses ule only when lo >= 0")
 else:
     FAILED.append("LLVM 19 negative-range param assume")
+# --- 宣言範囲は本番で事実（assume）、--check では実行時検査 ---
+_rt_src = """
+fn bucket(a: i32, b: i32) -> i32 {
+    q: int<0..100000> = a - b
+    return q / 16
+}
+fn clamp7(v: i32) -> i32 {
+    y: int<0..127> = 0
+    @branchless
+    if v > 127 {
+        y = 127
+    } else {
+        y = v
+    }
+    return y
+}
+"""
+_rt = compile_src(_rt_src)
+_rtc = compile_src(_rt_src, check=True)
+_rt_b = _rt.split("define")[1]
+_rt_c = _rt.split("define")[2]
+_sel = re.search(r"(%y\.sel\d*) = select", _rt_c)
+if (re.search(r"icmp sge i32 %\S+, 0\n\s+call void @llvm.assume", _rt_b)
+        and "icmp sle i32" in _rt_b and "100000" in _rt_b
+        and _sel and _rt_c.count("= icmp s") == 3
+        and _rt_c.index("range.fact") > _rt_c.index(_sel.group(1) + " =")
+        and "range.fact" not in _rtc and "check.hi" in _rtc):
+    print("ok: int<lo..hi> assignments are assumed in production "
+          "(after the @branchless select), checked under --check")
+else:
+    FAILED.append("declared range as fact")
 expect_ok("readonly ptr into readonly slot, mut ptr into mut slot", """
 fn a(p: ptr<i32, nonnull>, out: ptr<ptr<i32>, mut, nonnull>) -> void {
     out[0] = p
