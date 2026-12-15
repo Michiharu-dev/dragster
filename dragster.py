@@ -3523,6 +3523,10 @@ class Codegen:
                     ) from e
                 raise
 
+    def _expr_name(self, node):
+        base = node.args[0] if node.op == "index" else node
+        return base.value if base.op == "var" else "pointer"
+
     def convert_for_assignment(self, name, val, node, ty=None,
                                decl=False, defer_range_check=False):
         """宣言・代入・@branchless の各辺で共通の型変換。
@@ -3643,9 +3647,15 @@ class Codegen:
         if s.op == "store":
             addr, elem, scope = self.gen_addr(s.args[0], write=True)
             elem_ty = getattr(self, "_addr_elem_ty", None)
-            val = self.coerce_checked(
-                self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
-                "store to array/pointer element")
+            if elem_ty is not None and elem_ty.kind == "ptr":
+                # ポインタの置き場へ: readonly を mut の置き場に入れない
+                val = self.convert_for_assignment(
+                    "element of " + self._expr_name(s.args[0]),
+                    self.gen_expr(s.args[1]), s.args[1], elem_ty)
+            else:
+                val = self.coerce_checked(
+                    self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
+                    "store to array/pointer element")
             align = align_of(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(

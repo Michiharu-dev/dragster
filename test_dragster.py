@@ -515,6 +515,7 @@ if ("add nsw i32 %a, 5" in _g_ir and "nuw" not in _g_ir
           "index mul gets nsw")
 else:
     FAILED.append("i32 wrap flags")
+    print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 # --- ループ変数の増分: 開始値が負になりうるなら nuw を付けない ---
 _iv_ir = compile_src("""
@@ -619,7 +620,28 @@ if ("nounwind" not in _eff["say"] and "willreturn" not in _eff["say"]
           "and --check aborts cannot break them")
 else:
     FAILED.append("willreturn/nounwind")
-    print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
+
+# --- readonly のポインタを mut の置き場へ格納するのはエラー（行番号つき） ---
+try:
+    compile_src("""fn cp(p: ptr<i32, nonnull>,
+      out: ptr<ptr<i32, mut>, mut, nonnull>) -> void {
+    out[0] = p
+}
+""")
+    FAILED.append("readonly ptr stored into mut slot")
+except ValueError as _e:
+    if "line 3" in str(_e) and "readonly" in str(_e):
+        print(f"ok (error as expected): readonly ptr into mut slot: {_e}")
+    else:
+        FAILED.append("readonly ptr stored into mut slot (message)")
+expect_ok("readonly ptr into readonly slot, mut ptr into mut slot", """
+fn a(p: ptr<i32, nonnull>, out: ptr<ptr<i32>, mut, nonnull>) -> void {
+    out[0] = p
+}
+fn b(p: ptr<i32, mut, nonnull>, out: ptr<ptr<i32, mut>, mut, nonnull>) -> void {
+    out[0] = p
+}
+""")
 
 
 # --- 整数SIMD / int8積和 / 飽和変換 ---
