@@ -6214,8 +6214,52 @@ def driver_main(args):
 
 
 
+def _dragster_version():
+    """Dragster 自体の版。pip install 後はパッケージ情報（タグ由来）、
+    チェックアウトから直接実行した場合は版が決まらないのでそう言う。
+    インストール済みの別版の数字を、チェックアウトの版として
+    誤って出さないため、パッケージとして読まれているときだけ引く。"""
+    if __package__:
+        try:
+            from importlib.metadata import version
+            return version("dragster")
+        except Exception:
+            pass
+    return "unknown (source checkout)"
+
+
+_USAGE = """\
+usage: dragster -o OUT FILE...   build an executable (.dsr/.cpp/.c)
+       dragster IN.dsr OUT.ll    emit LLVM IR only
+       dragster --version        print the Dragster version
+       dragster --help           print this help
+
+options:
+  --check                    check premises at run time
+  --tune                     measure @tune candidates, then build
+  --tune NAME=VALUE          pin a @tune knob to a value
+  --simd-bits=N              SIMD width for vec<T> (default 512)
+  --target-cpu=CPU           LLVM target CPU
+  --target-features=FEATS    LLVM target features
+  --prefer-vector-width=N    preferred vector width
+  --target-triple=TRIPLE     target triple (empty: omit)
+  --llvm-version=N           LLVM version of the clang that reads
+                             the IR (default: detected, minimum 18)
+  --list-tunes               list @tune knobs as JSON
+  --cxx=CMD / --cc=CMD       driver compilers (with -o)
+  -I/-L/-l/-D/-std=...       passed through to the compiler (with -o)
+
+needs clang/LLVM 18 or newer to build."""
+
+
 def main():
     args = sys.argv[1:]
+    if args in (["--version"], ["-V"]):
+        print(f"dragster {_dragster_version()}")
+        return
+    if args in (["--help"], ["-h"]):
+        print(_USAGE)
+        return
     if any(a == "-o" or (a.startswith("-o") and len(a) > 2)
            for a in args):
         driver_main(args)
