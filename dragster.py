@@ -4662,6 +4662,13 @@ class Codegen:
              self.ret_type, self.ptr_extents,
              self._unroll_factor) = saved
 
+    # スピン待機の上限（タイムスタンプカウンタのサイクル数）。
+    # 2^22 は TSC 2〜4GHz で約1〜2ms。回数（pause×N）で数えると
+    # pause の重さがCPUで10倍違い（約10〜140サイクル）、速いCPUでは
+    # 十数μsで眠ってしまう。眠ったワーカは起床待ちに加え、別コアで
+    # 起きると担当chunkのキャッシュ（L2）を失う。
+    POOL_SPIN_CYCLES = 1 << 22
+
     @staticmethod
     def pool_runtime():
         # スレッドプール（pthread）。mutex/condはglibc x86_64の
@@ -4699,6 +4706,7 @@ declare i32 @atoi(ptr)
 declare i64 @sysconf(i64)
 declare void @abort() noreturn
 declare void @llvm.x86.sse2.pause()
+declare i64 @llvm.readcyclecounter()
 
 ; fork後の子プロセス用: プールのスレッドは子に存在しないので
 ; 状態を初期化する（mutex/condもゼロ初期化に戻す）。
@@ -4840,19 +4848,21 @@ define internal ptr @dragster.pool.worker(ptr %arg) {
 entry:
   %tid64 = ptrtoint ptr %arg to i64
   %tid = trunc i64 %tid64 to i32
+  %spin.t.entry = call i64 @llvm.readcyclecounter()
   br label %spin
 spin:
   %seen = phi i64 [ 0, %entry ], [ %seen, %spin.next ], [ %work.gen, %after ]
-  %spin.count = phi i32 [ 0, %entry ], [ %spin.next.count, %spin.next ], [ 0, %after ]
+  %spin.start = phi i64 [ %spin.t.entry, %entry ], [ %spin.start, %spin.next ], [ %spin.t.after, %after ]
   %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %changed = icmp ne i64 %gen, %seen
   br i1 %changed, label %maybe.work, label %spin.check
 spin.check:
-  %spin.timeout = icmp sge i32 %spin.count, 1000
+  %spin.now = call i64 @llvm.readcyclecounter()
+  %spin.elapsed = sub i64 %spin.now, %spin.start
+  %spin.timeout = icmp uge i64 %spin.elapsed, SPIN_CYCLES
   br i1 %spin.timeout, label %sleep.lock, label %spin.next
 spin.next:
   call void @llvm.x86.sse2.pause()
-  %spin.next.count = add i32 %spin.count, 1
   br label %spin
 sleep.lock:
   %sleep.seen = phi i64 [ %seen, %spin.check ], [ %work.gen, %skip ]
@@ -4902,6 +4912,7 @@ signal:
   %unlock2.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
   br label %after
 after:
+  %spin.t.after = call i64 @llvm.readcyclecounter()
   br label %spin
 }
 
@@ -4944,19 +4955,20 @@ done:
 
 define internal void @dragster.pool.end() {
 entry:
+  %spin.start = call i64 @llvm.readcyclecounter()
   br label %spin
-; ワーカ完了が近い前提で短時間スピンしてから cond 待機に落ちる
+; ワーカ完了が近い前提でスピンしてから cond 待機に落ちる（上限は時間）
 spin:
-  %spin.count = phi i32 [ 0, %entry ], [ %spin.next.count, %spin.next ]
   %spin.rem = load atomic i32, ptr @dragster.pool.remaining acquire, align 4
   %spin.done = icmp eq i32 %spin.rem, 0
   br i1 %spin.done, label %finish, label %spin.check
 spin.check:
-  %spin.timeout = icmp sge i32 %spin.count, 1000
+  %spin.now = call i64 @llvm.readcyclecounter()
+  %spin.elapsed = sub i64 %spin.now, %spin.start
+  %spin.timeout = icmp uge i64 %spin.elapsed, SPIN_CYCLES
   br i1 %spin.timeout, label %lock, label %spin.next
 spin.next:
   call void @llvm.x86.sse2.pause()
-  %spin.next.count = add i32 %spin.count, 1
   br label %spin
 lock:
   %lock.r = call i32 @pthread_mutex_lock(ptr @dragster.pool.mutex)
@@ -4975,7 +4987,7 @@ finish:
   store atomic i32 0, ptr @dragster.pool.busy release, align 4
   ret void
 }
-'''.strip("\n")
+'''.strip("\n").replace("SPIN_CYCLES", str(Codegen.POOL_SPIN_CYCLES))
 
 
     # ----- alias scope候補の事前収集 -----

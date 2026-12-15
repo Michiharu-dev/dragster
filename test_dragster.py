@@ -8,7 +8,9 @@
 - --check 前提検査モードが違反で abort し、正常系を通すこと
 - fork 後も @parallel が動くこと（プール初期化リセット）
 - 小さい @parallel ループを間を空けながら100万回呼んでも固まらないこと
-  （ロックフリー起床の Dekker型起こし忘れ回帰。fence seq_cst 必須）
+  （ロックフリー起床の Dekker型起こし忘れ回帰。fence seq_cst 必須。
+  眠り/起床の経路を通すため、短いスピン上限でビルドして回す）
+- @parallel プールのスピン上限が時間（readcyclecounter）で数えられること
 - @tune つまみ（定数焼き込み・候補外/未宣言/書き込み/候補衝突のエラー）
 - tune.py の統計判定（t分位点・対差の採用/棄却/保留・候補除外）
 - target-cpu 等の関数属性（指定時のみ付く）
@@ -417,6 +419,27 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
                 FAILED.append(f"runtime check={check}")
                 print(f"FAIL runtime check={check} rc={r.returncode} {r.stderr}")
             if not check and r.returncode == 0:
+                # 起こし忘れ回帰は「ワーカが眠りに落ちる瞬間にジョブが
+                # 来る」状況が要る。本番のスピン上限（約1〜2ms）だと
+                # usleep(300) では眠らないので、短いスピン上限で別に
+                # ビルドして眠り/起床の経路を毎回通す。
+                saved_spin = Codegen.POOL_SPIN_CYCLES
+                Codegen.POOL_SPIN_CYCLES = 1 << 14
+                try:
+                    short_ir = compile_src(src)
+                finally:
+                    Codegen.POOL_SPIN_CYCLES = saved_spin
+                short_ll = os.path.join(td, "test.shortspin.ll")
+                with open(short_ll, "w") as f:
+                    f.write(short_ir)
+                exe = os.path.join(td, "test.shortspin")
+                rb = subprocess.run(
+                    [CLANG, "-O2", "-march=native",
+                     os.path.join(td, "harness.cpp"), short_ll, "-o", exe],
+                    capture_output=True, text=True)
+                if rb.returncode != 0:
+                    FAILED.append("short-spin build")
+                    print(f"FAIL short-spin build:\n{rb.stderr}")
                 try:
                     r2 = subprocess.run([exe, "stress"],
                                         capture_output=True, text=True,
@@ -441,6 +464,27 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
                     else:
                         print(f"ok: --check aborts on {mode}: "
                               f"{(r.stdout + r.stderr).strip()}")
+
+
+# --- @parallel プールのスピン上限は時間（TSCサイクル）で数える ---
+_spin_ir = compile_src("""
+fn fpar(a: ptr<f32, noalias, nonnull, align=64, mut>,
+        n: int<0..65536>) -> void {
+    @parallel
+    for i in 0..n {
+        a[i] = 2.0
+    }
+}
+""")
+_spin_cmp = f"icmp uge i64 %spin.elapsed, {Codegen.POOL_SPIN_CYCLES}"
+if ("call i64 @llvm.readcyclecounter()" in _spin_ir
+        and _spin_ir.count(_spin_cmp) == 2
+        and "%spin.count" not in _spin_ir
+        and "SPIN_CYCLES" not in _spin_ir):
+    print("ok: @parallel pool spin is bounded by time (readcyclecounter)")
+else:
+    FAILED.append("pool spin by time")
+    print("FAIL @parallel pool spin bound is not time-based")
 
 
 # --- 整数SIMD / int8積和 / 飽和変換 ---
