@@ -558,6 +558,32 @@ if len(set(_outs)) == 1:
     print("ok: IR is identical across PYTHONHASHSEED values")
 else:
     FAILED.append("deterministic IR")
+
+# --- nocapture は p[i] / vload 等で読み書きするだけの引数にだけ ---
+_cap_ir = compile_src("""
+fn keep(pp: ptr<ptr<i32>, mut, nonnull>, p: ptr<i32, mut, nonnull>) -> void {
+    pp[0] = p
+}
+fn pass(p: ptr<i32, mut, nonnull>) -> ptr<i32, mut> {
+    return p
+}
+fn sum(p: ptr<i32, nonnull>, n: int<0..64>) -> i32 {
+    s: i32 = 0
+    for i in 0..n {
+        s = s + p[i]
+    }
+    return s
+}
+""")
+_cap = {l.split("@")[1].split("(")[0]: l for l in _cap_ir.splitlines()
+        if l.startswith("define")}
+if ("nocapture %pp" in _cap["keep"] and "nocapture %p," not in _cap["keep"]
+        and not _cap["keep"].split("%pp,")[1].count("nocapture")
+        and "nocapture" not in _cap["pass"]
+        and "nocapture %p" in _cap["sum"]):
+    print("ok: nocapture only on pointer params that are only read/written through")
+else:
+    FAILED.append("nocapture")
     print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 

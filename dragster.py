@@ -3402,6 +3402,39 @@ class Codegen:
         raise ValueError(f"unknown call {name}")
 
     # ----- 文 -----
+    # 第1引数のポインタを通して読み書きするだけの組み込み（取り込まない）
+    _PTR_ACCESS_CALLS = ("vload", "vstore", "vstore_nt", "prefetch")
+
+    def ptr_param_captured(self, body, pname):
+        """引数ポインタ pname を本体が取り込みうるか（保守的）。
+
+        p[i] の読み書きと vload/vstore/prefetch の第1引数以外に
+        p が現れたら（代入・return・格納・他関数への受け渡しなど）
+        取り込みうるとみなす。nocapture はそうでない時だけ付ける。
+        """
+        def walk(x, ok_here):
+            if isinstance(x, Node):
+                if x.op == "var" and x.value == pname:
+                    return not ok_here
+                if x.op in ("assign", "decl", "compound") \
+                        and x.value == pname:
+                    return True
+                if x.op in ("swap", "tuple_assign") \
+                        and pname in x.value:
+                    return True   # 別の変数へ移るので追い切らない
+                for i, a in enumerate(x.args):
+                    ok = (i == 0 and (
+                        x.op == "index"
+                        or (x.op == "call"
+                            and x.value in self._PTR_ACCESS_CALLS)))
+                    if walk(a, ok):
+                        return True
+                return False
+            if isinstance(x, (list, tuple)):
+                return any(walk(a, False) for a in x)
+            return False
+        return walk(body, False)
+
     def assigned_vars(self, stmts):
         out = set()
         for s in stmts:
@@ -5155,7 +5188,8 @@ finish:
                 attrs.append("noundef")
                 if not writable and "readonly" not in attrs:
                     attrs.append("readonly")
-                attrs.append(self.nocapture_attr())
+                if not self.ptr_param_captured(body, pname):
+                    attrs.append(self.nocapture_attr())
                 param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
                 self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                    f"{name}:{pname}")
