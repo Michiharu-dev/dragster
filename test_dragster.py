@@ -2470,6 +2470,62 @@ if os.path.exists(_CLANG_C):
             FAILED.append("driver --tune no knobs")
             print(f"FAIL driver --tune no knobs rc={_r.returncode} "
                   f"err={_r.stderr}")
+        # 引用符の #include "x.dsr" は理由付きエラー（<x.dsr> を案内）
+        _qdir = os.path.join(td, "quoted")
+        os.makedirs(_qdir, exist_ok=True)
+        shutil.copy(os.path.join(_here, "examples", "lev.dsr"), _qdir)
+        _qcpp = os.path.join(_qdir, "q.cpp")
+        with open(_qcpp, "w") as _f:
+            _f.write('#include "lev.dsr"\nint main() { return 0; }\n')
+        _r = _driver("quoted include",
+                     ["-o", os.path.join(_qdir, "q"), _qcpp])
+        if _r.returncode != 0 and "q.cpp:1" in _r.stderr \
+                and "#include <lev.dsr>" in _r.stderr:
+            print('ok: driver quoted #include "x.dsr" error')
+        else:
+            FAILED.append("driver quoted include")
+            print(f"FAIL driver quoted include rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # 同梱ヘッダ: 無関係なフォルダからでも import "stdlib.dsrh"; が
+        # dragster.py の隣（pip install 後はパッケージ内）の stdlib.dsrh を読む
+        _sdir = os.path.join(td, "elsewhere")
+        os.makedirs(_sdir, exist_ok=True)
+        _sdsr = os.path.join(_sdir, "s.dsr")
+        with open(_sdsr, "w") as _f:
+            _f.write('import "stdlib.dsrh";\n'
+                     'fn f(a: ptr<i32, noalias, nonnull, align=64, mut>,\n'
+                     '     n: int<0..131072>, key: i32) -> i32 {\n'
+                     '    introsort_i32(a, n)\n'
+                     '    return lower_bound_i32(a, n, key)\n'
+                     '}\n')
+        _r = _driver("bundled import",
+                     [_sdsr, os.path.join(_sdir, "s.ll")])
+        if _r.returncode == 0 \
+                and os.path.exists(os.path.join(_sdir, "s.ll")):
+            print("ok: import of bundled stdlib.dsrh from any folder")
+        else:
+            FAILED.append("bundled import")
+            print(f"FAIL bundled import rc={_r.returncode} "
+                  f"err={_r.stderr}")
+        # Windows triple で @parallel は生成時に行番号付きエラー
+        _pdsr = os.path.join(td, "par.dsr")
+        with open(_pdsr, "w") as _f:
+            _f.write('fn f(a: ptr<f32, noalias, nonnull, mut>,\n'
+                     '     n: int<0..1024>) -> void {\n'
+                     '    @parallel\n'
+                     '    for i in 0..n { a[i] = a[i] + 1.0 }\n'
+                     '}\n')
+        _r = _driver("windows parallel",
+                     ["--target-triple=x86_64-pc-windows-msvc",
+                      _pdsr, os.path.join(td, "par.ll")])
+        if _r.returncode != 0 and "par.dsr: line 3" in _r.stderr \
+                and "@parallel is not supported on Windows" \
+                in _r.stderr:
+            print("ok: @parallel on Windows triple is a line error")
+        else:
+            FAILED.append("windows @parallel")
+            print(f"FAIL windows @parallel rc={_r.returncode} "
+                  f"err={_r.stderr}")
 
 
 if FAILED:

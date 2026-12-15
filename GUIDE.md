@@ -148,7 +148,8 @@ python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 ```
 
-- C/C++ 側は `#include <lev.dsr>` と書いてよい。ドライバーが
+- C/C++ 側は `#include <lev.dsr>` と書いてよい（引用符の
+  `"lev.dsr"` はエラーで止まる）。ドライバーが
   `lev.dsr` を探して変換し、`extern "C"` 宣言ヘッダーを作業用
   フォルダに同じ名前で書き出して `-I` で渡す。見つからない場合は
   探索した場所を出したエラーになるので、`.dsr` を明示入力するか
@@ -610,6 +611,8 @@ fn matvec_relu_par(w: ptr<f32, noalias, nonnull, align=64>,
   直接書けない。各イテレーションが自分の出力位置に書く形にする。
 - 本体内の `return`・`@parallel` のネスト・本体内の `static` 宣言もエラー。
   `@parallel` 本体から呼ばれる関数の `static` は `thread_local` になる。
+- Windows ターゲットでは `@parallel` は生成時に行番号付きエラー
+  （スレッドプールが pthread 前提のため）。
 - スレッド数は環境変数 `DRAGSTER_THREADS` > `@parallel(N)` >
   アフィニティで使えるCPU数。追加リンクフラグは不要。
 - **小さいループでは起床コストが支配的で単スレッドより遅くなりうる。**

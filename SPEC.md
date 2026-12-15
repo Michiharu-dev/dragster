@@ -242,7 +242,9 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `.dsr` / `.cpp` / `.cc` / `.cxx` / `.c` / `.ll` / `.o` / `.a` / `.so`
   の混在可。`-o` 無しの `dragster in.dsr out.ll` は従来通り
   `.ll` 生成のみ
-- `.cpp`/`.c` の `#include <x.dsr>`（`"x.dsr"` も可）は、x.dsr を
+- `.cpp`/`.c` の `#include <x.dsr>`（引用符の `"x.dsr"` はエラー。
+  引用符だと C/C++ コンパイラが生成ヘッダーより先に x.dsr 本体を
+  読んでしまうため、`<x.dsr>` に書き直すよう案内して止まる）は、x.dsr を
   探索（include するファイルの場所 > カレント > `-I` 指定 >
   明示入力 `.dsr` の場所）して変換対象に加える。変換した `.dsr`
   ごとに `extern "C"` 宣言ヘッダーを作業用フォルダに x.dsr の
@@ -266,6 +268,8 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `-pthread` は付けない（非 clang リンクでも付けない）。`-o` に
   拡張子が無ければ `.exe` を付け、実際の出力パスを表示する。
   `--tune` の候補実行ファイルも同じ規則で作って実行する。
+  `@parallel` は pthread 前提のため、triple が Windows のときは
+  生成時に行番号付きエラーにする（リンク時の未定義回避）
 - 生成 `.ll` の target triple は Linux 固定で書かない。ビルド用
   clang の実効 triple（`-print-effective-triple`、無ければ
   `-print-target-triple`。利用者の `--target=` があればそれを

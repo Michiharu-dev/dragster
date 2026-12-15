@@ -143,6 +143,11 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
+# 同梱ファイル（stdlib.dsrh・tune.py）の置き場所。チェックアウトでは
+# リポジトリ直下、pip install 後はパッケージのフォルダ
+# （site-packages/dragster/）になる。どちらも dragster.py 本体の隣。
+LIB_DIR = os.path.dirname(os.path.abspath(__file__))
+
 # ---------- 対象LLVM版 ----------
 # 対応下限。18未満は未確認の書き方が混ざりうるため明示エラーにする
 # （黙って読めないIRを出すより、生成時点で止める方が安全）。
@@ -438,6 +443,14 @@ def _expand_imports(toks, importer_path, stack, done):
             target = rel if os.path.isabs(rel) else os.path.join(
                 os.path.dirname(os.path.abspath(importer_path)), rel)
             target = os.path.normpath(target)
+            looked = [target]
+            if not os.path.isabs(rel) and not os.path.exists(target):
+                # 見つからなければ同梱ヘッダ（stdlib.dsrh 等）を探す。
+                # pip install 後でも import "stdlib.dsrh"; で読める。
+                bundled = os.path.normpath(os.path.join(LIB_DIR, rel))
+                looked.append(bundled)
+                if os.path.exists(bundled):
+                    target = bundled
             real = os.path.realpath(target)
             if real in stack:
                 chain = " -> ".join(
@@ -452,7 +465,7 @@ def _expand_imports(toks, importer_path, stack, done):
                 except OSError as e:
                     raise SyntaxError(
                         f"{_loc(t.file, t.line)}: cannot import "
-                        f"{rel!r} (looked for {target}): "
+                        f"{rel!r} (looked for {', '.join(looked)}): "
                         f"{e.strerror or e}") from e
                 # 表示名は解決後のパス（エラーで実ファイルが分かる）。
                 sub = tokenize(src, filename=target)
@@ -4426,6 +4439,18 @@ class Codegen:
         return "{ " + ", ".join(tys) + " }", padded
 
     def gen_parallel_for(self, s):
+        if _is_windows_triple(self.target_triple):
+            # スレッドプールは pthread 前提。Windows ではリンクで
+            # pthread_create 等が未定義になるので生成時に止める。
+            _var, _anns, _inc = s.value
+            _ln = next((ln for a, _arg, ln in _anns
+                        if a == "parallel"), s.line)
+            raise ValueError(
+                f"{_loc(getattr(s, 'file', ''), _ln)}: @parallel is "
+                f"not supported on Windows targets "
+                f"({self.target_triple}): the thread pool needs "
+                f"pthread (pthread_create etc. would be undefined "
+                f"at link time)")
         if self.in_parallel_worker:
             raise ValueError("nested @parallel is not supported")
         var, anns, inclusive = s.value
@@ -5352,7 +5377,7 @@ finish:
 # ---------- コンパイラドライバー ----------
 # `dragster -o OUT FILE...` で実行ファイルまで作る。FILE は .dsr /
 # .cpp/.cc/.cxx/.c / .ll / .o / .a / .so を混ぜられる。.cpp/.c の中の
-# `#include <x.dsr>`（"x.dsr" も可）は x.dsr を探して変換し、
+# `#include <x.dsr>`（引用符の "x.dsr" はエラー）は x.dsr を探して変換し、
 # extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で書き出して
 # -I で渡すので、C/C++ 側は .dsr を直接 include する形で書ける。
 # 既定は clang/clang++ に -O3 -march=native -flto でまとめて渡す。
@@ -5380,7 +5405,13 @@ _DRIVER_CXX_EXTS = (".cpp", ".cc", ".cxx", ".c++", ".C")
 _DRIVER_C_EXTS = (".c",)
 _DRIVER_PASS_EXTS = (".ll", ".o", ".a", ".so", ".dylib")
 _INCLUDE_DSR_RE = re.compile(
-    r'^\s*#\s*include\s*[<"]([^>"]+\.dsr)[>"]', re.M)
+    r'^\s*#\s*include\s*<([^>]+\.dsr)>', re.M)
+# 引用符の #include "x.dsr" は C/C++ コンパイラが include する
+# ファイルの隣の x.dsr（Dragster ソースそのもの）を先に見つけて
+# しまい、生成ヘッダーより先に読まれて分かりにくい構文エラーになる。
+# なので <x.dsr> だけを受け付け、引用符は理由付きのエラーにする。
+_INCLUDE_DSR_QUOTED_RE = re.compile(
+    r'^\s*#\s*include\s*"([^"]+\.dsr)"', re.M)
 
 
 def _resolve_tool(name):
@@ -5605,6 +5636,15 @@ def _scan_dsr_includes(path):
             text = f.read()
     except OSError as e:
         raise DriverError(f"{path}: error: {e}") from e
+    m = _INCLUDE_DSR_QUOTED_RE.search(text)
+    if m:
+        line = text.count("\n", 0, m.start()) + 1
+        inc = m.group(1)
+        raise DriverError(
+            f'{path}:{line}: #include "{inc}" is not supported; '
+            f"write #include <{inc}> instead (with quotes the C/C++ "
+            f"compiler reads the Dragster source {inc} itself instead "
+            f"of the generated header)")
     return _INCLUDE_DSR_RE.findall(text)
 
 
@@ -5880,11 +5920,15 @@ def _driver_tune(plan, opts, base_values, compilers):
         print("--tune: no @tune knobs to measure "
               "(building the default)", file=sys.stderr)
         return dict(base_values), opts
-    here = os.path.dirname(os.path.abspath(__file__))
-    if here not in sys.path:
-        sys.path.insert(0, here)
     try:
-        import tune as tune_mod
+        if __package__:
+            # pip install 後: dragster パッケージ内の dragster.tune
+            from . import tune as tune_mod
+        else:
+            # チェックアウトから python3 dragster.py で実行: 隣の tune.py
+            if LIB_DIR not in sys.path:
+                sys.path.insert(0, LIB_DIR)
+            import tune as tune_mod
     except ImportError as e:
         raise DriverError(
             f"--tune needs tune.py next to dragster.py ({e})") from e
