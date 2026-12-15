@@ -4217,7 +4217,14 @@ class Codegen:
             else:
                 next_vals[v] = self.coerce(self.env[v], kind)[0]
         iv_next = self.fresh(var + ".next")
-        latch.emit(f"  {iv_next} = add{'' if self.check else ' nuw nsw'} i32 {iv}, 1")
+        # nuw は開始値が負にならないと分かるときだけ（-1+1 が poison になる）
+        if self.check:
+            iv_flags = ""
+        else:
+            lo_r = self.infer_range(lo_node)
+            iv_flags = " nuw nsw" if lo_r and lo_r[0] is not None \
+                and lo_r[0] >= 0 else " nsw"
+        latch.emit(f"  {iv_next} = add{iv_flags} i32 {iv}, 1")
         latch.term = f"  br label %{header.name}"
 
         header.lines = [ln.replace("%IVNEXT", iv_next) for ln in header.lines]

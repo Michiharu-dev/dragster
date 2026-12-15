@@ -60,6 +60,7 @@
 clang++ が見つかれば実行時テストも回す（なければコンパイル検査のみ）。
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -514,6 +515,31 @@ if ("add nsw i32 %a, 5" in _g_ir and "nuw" not in _g_ir
           "index mul gets nsw")
 else:
     FAILED.append("i32 wrap flags")
+
+# --- ループ変数の増分: 開始値が負になりうるなら nuw を付けない ---
+_iv_ir = compile_src("""
+fn f(a: i32, b: i32) -> i32 {
+    c: i32 = 0
+    for i in a..b {
+        c = c + 1
+    }
+    return c
+}
+fn g(b: i32) -> i32 {
+    c: i32 = 0
+    for i in 0..b {
+        c = c + 1
+    }
+    return c
+}
+""")
+_ivf = _iv_ir.split("define")[1]
+_ivg = _iv_ir.split("define")[2]
+if (re.search(r"%i\.next\d* = add nsw i32", _ivf)
+        and re.search(r"%i\.next\d* = add nuw nsw i32", _ivg)):
+    print("ok: loop IV increment has nuw only when the start is >= 0")
+else:
+    FAILED.append("loop IV nuw")
     print("FAIL i32 wrap flags (a + 5 must not be nuw; k * 64 needs nsw)")
 
 
