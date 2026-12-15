@@ -634,6 +634,23 @@ except ValueError as _e:
         print(f"ok (error as expected): readonly ptr into mut slot: {_e}")
     else:
         FAILED.append("readonly ptr stored into mut slot (message)")
+# --- LLVM 19+ の引数 assume: 負の下限では ule 一本にしない ---
+_neg19 = Codegen(Parser(tokenize("""
+fn neg(x: int<-127..127>) -> i32 {
+    return x + 1
+}
+fn pos(x: int<0..127>) -> i32 {
+    return x + 1
+}
+""")).parse_program(), llvm_version=19).generate()
+_neg_fn = _neg19.split("define")[1]
+_pos_fn = _neg19.split("define")[2]
+if ("icmp ule i32 %x" not in _neg_fn and "icmp sge i32 %x, -127" in _neg_fn
+        and "icmp sle i32 %x, 127" in _neg_fn
+        and "icmp ule i32 %x, 127" in _pos_fn):
+    print("ok: LLVM 19+ param assume uses ule only when lo >= 0")
+else:
+    FAILED.append("LLVM 19 negative-range param assume")
 expect_ok("readonly ptr into readonly slot, mut ptr into mut slot", """
 fn a(p: ptr<i32, nonnull>, out: ptr<ptr<i32>, mut, nonnull>) -> void {
     out[0] = p

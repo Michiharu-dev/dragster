@@ -5340,7 +5340,10 @@ finish:
         # 下限・上限の両方を明示して前提を落とさない。
         for pname, pty in ([] if self.check else params):
             if pty.kind == "int":
-                if self.llvm_version >= RANGE_ATTR_MIN_LLVM_VERSION:
+                # ule の一本化は下限が 0 以上の時だけ正しい
+                # （負の値は符号なしで巨大になり assume が偽になる）
+                if self.llvm_version >= RANGE_ATTR_MIN_LLVM_VERSION \
+                        and pty.lo >= 0:
                     c = self.fresh("assume.cmp")
                     self.cur.emit(
                         f"  {c} = icmp ule i32 %{pname}, {pty.hi}")
