@@ -169,7 +169,7 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   読み込んでソート+探索）。`examples/stdlib_search_sort.dsr` は
   照合・ベンチ用の import シム
 - `nitro.dsrh` — ニトロライブラリ（ヘッダ。正確さを捨てた近似dot・近似exp/log・
-  サンプリング探索/集計/分位数・粗いヒストグラム/ソート・近似距離。`nitro_` 接頭辞で、使う場所が
+  近似sigmoid/tanh/silu・サンプリング探索/集計/分位数・粗いヒストグラム/ソート・近似距離。`nitro_` 接頭辞で、使う場所が
   一目で分かる。打ち消し合いが小さい計算専用）
 - `examples/nitro_import.dsr` — import の使用例（ニトロ）
 - `bench/bench*.cpp` — ベンチマーク・照合テスト（`bench/bench_dragster.cpp` が

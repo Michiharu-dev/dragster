@@ -8,7 +8,8 @@
   同符号dotの誤差が小さい / 粗いソートのペア一致率が高い /
   サンプリング探索は4の倍数位置だけ見つける /
   近似最大値は真の最大値以下 / スターリンは昇順で生存数が合う /
-  近似exp・logの誤差が小さい / 粗いヒストグラムの合計が合う /
+  近似exp・logの誤差が小さい / 近似sigmoid・tanh・siluの誤差が
+  小さく両端で飽和する / 粗いヒストグラムの合計が合う /
   サンプリング分位数が真値に近い / 近似二乗距離の誤差が小さい
 
 実行: python3 test_nitro.py
@@ -154,6 +155,52 @@ int main() {
         }
         printf("exp max relerr %.2e log max abserr %.2e\n", maxre, maxae);
         if (maxre > 2e-3 || maxae > 2e-3) fails++;
+        free(ex); free(eo);
+    }
+    // 近似sigmoid/tanh/silu: 誤差が小さく、値域に収まり、両端で飽和すること
+    // （実測 sigmoid 最大約1.9e-4 / tanh 最大約3.9e-4 /
+    //  silu 最大約1.8e-4、x=-10..10）
+    {
+        const int EN = 8192;
+        float* ex = (float*)aligned_alloc64(EN * 4);
+        float* eo = (float*)aligned_alloc64(EN * 4);
+        std::uniform_real_distribution<float> uex(-10.f, 10.f);
+        for (int i = 0; i < EN; i++) ex[i] = uex(rng);
+        double maxsig = 0, maxtanh = 0, maxsilu = 0;
+        nitro_sigmoid_array_f32(ex, eo, EN);
+        for (int i = 0; i < EN; i++) {
+            double e = 1.0 / (1.0 + std::exp(-(double)ex[i]));
+            maxsig = std::max(maxsig, fabs((double)eo[i] - e));
+            if (eo[i] < 0.f || eo[i] > 1.f) fails++;
+        }
+        nitro_tanh_array_f32(ex, eo, EN);
+        for (int i = 0; i < EN; i++) {
+            maxtanh = std::max(maxtanh, fabs((double)eo[i] - std::tanh((double)ex[i])));
+            if (eo[i] < -1.f || eo[i] > 1.f) fails++;
+        }
+        nitro_silu_array_f32(ex, eo, EN);
+        for (int i = 0; i < EN; i++) {
+            double e = (double)ex[i] / (1.0 + std::exp(-(double)ex[i]));
+            maxsilu = std::max(maxsilu, fabs((double)eo[i] - e));
+            // silu の値域: 最小約-0.2785、x>0 では 0<o<x、x<0 では x<o<0
+            if (eo[i] < -0.28f) fails++;
+            if (ex[i] > 0.f && (eo[i] <= 0.f || eo[i] >= ex[i])) fails++;
+            if (ex[i] < 0.f && (eo[i] >= 0.f || eo[i] <= ex[i])) fails++;
+        }
+        printf("sigmoid max abserr %.2e tanh max abserr %.2e silu max abserr %.2e\n",
+               maxsig, maxtanh, maxsilu);
+        if (maxsig > 5e-4 || maxtanh > 1e-3 || maxsilu > 5e-4) fails++;
+        // 飽和: 前提の両端と原点（n は16の倍数なので16要素で回す）
+        for (int i = 0; i < 16; i++) ex[i] = 0.f;
+        ex[0] = -80.f; ex[1] = 80.f; ex[2] = 0.f;
+        nitro_sigmoid_array_f32(ex, eo, 16);
+        if (eo[0] > 1e-6f || eo[1] != 1.f || fabs(eo[2] - 0.5f) > 1e-6f) fails++;
+        ex[0] = -40.f; ex[1] = 40.f; ex[2] = 0.f;
+        nitro_tanh_array_f32(ex, eo, 16);
+        if (eo[0] != -1.f || eo[1] != 1.f || fabs(eo[2]) > 1e-6f) fails++;
+        ex[0] = -80.f; ex[1] = 80.f; ex[2] = 0.f;
+        nitro_silu_array_f32(ex, eo, 16);
+        if (fabs(eo[0]) > 1e-6f || eo[1] != 80.f || fabs(eo[2]) > 1e-6f) fails++;
         free(ex); free(eo);
     }
     // 粗いヒストグラム: 合計が n と一致し、バケット誤差がほどほど

@@ -899,6 +899,16 @@ for i in 0..n2 {
   `nitro_log_array_f32` で、実測 n=100000 で
   std::exp 0.321ms → 0.013ms の約25倍 /
   std::log 0.322ms → 0.019ms の約17倍）
+- `nitro_sigmoid_array_f32` / `nitro_tanh_array_f32` /
+  `nitro_silu_array_f32` — 近似sigmoid/tanh/silu（配列版。
+  近似expに除算を1回足したもので、実測 n=100000・
+  x=-10..10 一様で正確版 0.328ms → 0.017ms の約20倍 /
+  0.340ms → 0.018ms の約19倍 / 0.343ms → 0.016ms の約21倍、
+  最大絶対誤差は約1.9e-4 / 約3.9e-4 / 約1.8e-4 で
+  fp16丸め以下。前提は sigmoid/silu が各要素 -80..80、
+  tanh が -40..40。学習に使う場合は勾配を近似多項式の
+  自動微分でなく公式（sigmoid は s*(1-s)、silu は
+  s + x*s*(1-s)）で作ること）
 - `nitro_histogram_sampled_i32` — 最上位バイト256バケットの
   粗いヒストグラム（4個に1個だけ数えて4倍）
 - `nitro_quantile_sampled_i32` — サンプリング分位数
