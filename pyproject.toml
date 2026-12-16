@@ -31,7 +31,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 local_scheme = "no-local-version"
 
-# リポジトリ直下の dragster.py・tune.py・stdlib.dsrh を、wheel の中では
+# リポジトリ直下の dragster.py・tune.py・stdlib.dsrh・nitro.dsrh を、wheel の中では
 # dragster パッケージにまとめる（チェックアウトの配置は変えない）。
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
@@ -40,6 +40,7 @@ bypass-selection = true
 "dragster.py" = "dragster/__init__.py"
 "tune.py" = "dragster/tune.py"
 "stdlib.dsrh" = "dragster/stdlib.dsrh"
+"nitro.dsrh" = "dragster/nitro.dsrh"
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/banner.jpg", "/golden-local"]

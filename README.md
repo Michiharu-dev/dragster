@@ -55,6 +55,9 @@ dragster in.dsr out.ll            # .ll だけ出す
 
 `import "stdlib.dsrh";` は、同じ名前のファイルが手元に無ければ
 パッケージに同梱の `stdlib.dsrh` を読むので、どのフォルダからでも使える。
+正確さを捨てて速度を取る道具は `import "nitro.dsrh";`（`nitro_` 接頭辞）。
+打ち消し合いが小さい計算にだけ使うこと。誤差の目安はヘッダ冒頭と
+各関数のコメントに書いてある。
 
 リポジトリを直接使う場合は、`dragster` の代わりに `python3 dragster.py`
 で同じように動く（下の例はこちらの書き方）。
@@ -165,6 +168,10 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
 - `examples/stdlib_import.dsr` — import の使用例（標準ライブラリを
   読み込んでソート+探索）。`examples/stdlib_search_sort.dsr` は
   照合・ベンチ用の import シム
+- `nitro.dsrh` — ニトロライブラリ（ヘッダ。正確さを捨てた近似dot・近似exp/log・
+  サンプリング探索/集計/分位数・粗いヒストグラム/ソート・近似距離。`nitro_` 接頭辞で、使う場所が
+  一目で分かる。打ち消し合いが小さい計算専用）
+- `examples/nitro_import.dsr` — import の使用例（ニトロ）
 - `bench/bench*.cpp` — ベンチマーク・照合テスト（`bench/bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench/bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench/bench_simd.cpp` がSIMD版の

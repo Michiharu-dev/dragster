@@ -576,8 +576,9 @@ fn sum(p: ptr<i32, nonnull>, n: int<0..64>) -> i32 {
     return s
 }
 """)
-_cap = {l.split("@")[1].split("(")[0]: l for l in _cap_ir.splitlines()
-        if l.startswith("define")}
+# LLVM 21以降は captures(none)、20以下は nocapture と綴るので揃える
+_cap = {l.split("@")[1].split("(")[0]: l.replace("captures(none)", "nocapture")
+        for l in _cap_ir.splitlines() if l.startswith("define")}
 if ("nocapture %pp" in _cap["keep"] and "nocapture %p," not in _cap["keep"]
         and not _cap["keep"].split("%pp,")[1].count("nocapture")
         and "nocapture" not in _cap["pass"]

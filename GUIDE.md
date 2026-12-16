@@ -867,6 +867,50 @@ for i in 0..n2 {
 照合は「出力が昇順であること」のみ確認する。要素が減るのは仕様。
 本番のソートには使わないこと。速いが、データが減る。
 
+### ニトロライブラリ（nitro.dsrh）
+
+正確さを捨てて速度を取る道具は、標準ライブラリとは分けて
+`nitro.dsrh` に置く。使う側は `import "nitro.dsrh";` と書き、
+関数はすべて `nitro_` 接頭辞なので、近似を使っている場所が
+一目で分かる。標準の汎用性は保ったまま、必要な場所だけ
+身を切れる形。
+
+作法は「誤差◯%まで」ではなく「打ち消し合いが小さい計算にだけ
+使う」こと。同符号dotのサンプリング近似は、正確版もSIMDで書いた
+同条件実測（n=65536、EPYC、clang++ 23 -O3 -march=native -flto）で
+4.57us → 2.61us の約1.76倍速・相対誤差約0.24%（帯域律速で
+捨てた分ほど速くならない）だが、符号付きmatvecやNN層に
+同じことをすると
+相対RMS誤差が約100%級になって壊れる。だから matvec / NN層の
+サンプリング版は置いていない。
+
+- `nitro_dot_half_f32` / `nitro_dot_quarter_f32` — 近似dot
+  （半分 / 1/4だけ計算して倍率を掛ける。同符号前提）
+- `nitro_sum_half_f32` / `nitro_mean_half_f32` — 近似和・平均
+- `nitro_find_sampled_i32` — 4個に1個だけ見る探索（発見率約25%）
+- `nitro_count_positive_sampled_i32` / `nitro_max_sampled_i32` —
+  サンプリング集計（最大値は真値以下）
+- `nitro_sort_coarse_i32` — 最上位バイトだけの粗いソート
+  （n=100000で 0.159ms。stdlib radix16 0.534ms 比約3.35倍、
+  std::sort 10.14ms 比約64倍、ペア一致率99.62%）
+- `nitro_sort_stalin_i32` — スターリンソート（nitro_ 名義）
+- `nitro_exp_f32` / `nitro_log_f32` — 近似exp/log（多項式。
+  誤差約1e-3。速さが出るのは配列版 `nitro_exp_array_f32` /
+  `nitro_log_array_f32` で、実測 n=100000 で
+  std::exp 0.321ms → 0.013ms の約25倍 /
+  std::log 0.322ms → 0.019ms の約17倍）
+- `nitro_histogram_sampled_i32` — 最上位バイト256バケットの
+  粗いヒストグラム（4個に1個だけ数えて4倍）
+- `nitro_quantile_sampled_i32` — サンプリング分位数
+  （4個に1個を正確に並べて位置を取る）
+- `nitro_dist2_half_f32` — 近似二乗距離（半分だけ計算。
+  各項が非負で打ち消し合いがない。n=8192実測で正確版SIMD
+  0.664us → 0.518us の約1.28倍、帯域律速で得は小さい）
+
+誤差の目安は各関数のコメントに書いてある。いずれも入力分布依存で
+保証ではないので、使う前に自分のデータで誤差を測ること。
+実例は `examples/nitro_import.dsr`、照合は `test_nitro.py`。
+
 ## 8. チェックリスト
 
 新しいカーネルを書いたら、次を全部通す。

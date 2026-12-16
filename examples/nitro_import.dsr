@@ -1,0 +1,20 @@
+// import の使用例: ニトロライブラリ（nitro.dsrh）を読み込んで使う。
+// 正確さを捨てる道具なので、使う場所は nitro_ 接頭辞で分かる。
+// 前提は nitro.dsrh 側の各関数の前提（align=64・noalias・n の倍数、
+// および打ち消し合いが小さいこと）に従う。
+import "../nitro.dsrh";
+
+// 同符号（非負）前提の近似dot。結果は近似値。
+fn approx_score(a: ptr<f32, noalias, nonnull, align=64>,
+                b: ptr<f32, noalias, nonnull, align=64>,
+                n: int<0..65536>) -> f32<fast> {
+    return nitro_dot_half_f32(a, b, n)
+}
+
+// 粗いソートで大雑把に整列する（上位バイト内は未整列）。
+fn rough_sort(a: ptr<i32, noalias, nonnull, align=64, mut>,
+              tmp: ptr<i32, noalias, nonnull, align=64, mut>,
+              cnt: ptr<i32, noalias, nonnull, align=64, mut>,
+              n: int<0..1048576>) -> void {
+    nitro_sort_coarse_i32(a, tmp, cnt, n)
+}

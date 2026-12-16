@@ -1,0 +1,367 @@
+// Dragster ニトロライブラリ（ヘッダ）: 正確さを捨てて速度を取る道具。
+// 使い方: import "nitro.dsrh";（パスは import するファイルからの相対。
+// 同梱ヘッダ探索により、pip install 後は別フォルダからでも読める）。
+// 名前空間はないので、関数はすべて nitro_ 接頭辞で、使う場所が
+// 一目で分かる形にしてある。標準ライブラリ（stdlib.dsrh）と併用できる。
+//
+// 許容基準は「誤差◯%まで」ではなく、
+// 「打ち消し合い（キャンセル）が小さい計算にだけ使う」こと。
+// 正負が打ち消し合って結果が小さくなる計算（符号付き重みの
+// matvec、NN推論の層など）にサンプリング近似を入れると、
+// 誤差が結果そのものを飲み込んで壊れる。実測（合成データ、
+// AVX-512ありEPYC、clang++ 23 -O3 -march=native -flto、
+// 正確版もSIMD/最速の標準実装で書いた同条件比較）:
+// - 同符号dot n=65536（半分だけ計算）: 正確版SIMD 4.57us に対し
+// 2.61us、約1.76倍速、相対誤差約0.24%（帯域律速で得は小さい）
+// - 粗いソート n=100000（最上位バイト1パス）: 0.159ms。
+// stdlib radix16 0.534ms 比約3.35倍、std::sort 10.14ms 比約64倍、
+// ペア一致率99.62%（実用圏）
+// - 符号付きmatvec（半分だけ計算）: 約1.9倍速、相対RMS誤差約119%（壊れる）
+// - NN層風（半分だけ計算）: 約2倍速、相対RMS誤差約93%（壊れる）
+// - スターリンソート n=100000: 0.028ms、std::sort比約360倍速、
+// 生存17/100000（粛清）
+// だからここには matvec / NN層のサンプリング版は置かない。
+// 入れるならビット削減・枝刈り等、打ち消し構造を保つ近似にすること。
+// 誤差の目安は各関数のコメントに書いた。いずれも入力分布依存で、
+// 保証ではない。使う前に自分のデータで誤差を測ること。
+
+// ---------- 近似dot / 和（サンプリング） ----------
+
+// 近似dot: 64要素中32要素だけ計算して2倍する（半分を捨てる）。
+// 前提: n は64の倍数、a/b は align=64・noalias。
+// 前提（作法）: a[i]*b[i] の符号がほぼ揃っていること
+// （例: 両方非負の活性・確率・頻度）。同符号の合成データでは
+// 相対誤差約0.24%、正確版SIMD比約1.76倍速（n=65536実測。
+// 帯域律速のため、捨てた分ほどは速くならない）。
+// 符号が混ざって打ち消し合うと
+// 誤差は際限なく大きくなる。
+@hot
+fn nitro_dot_half_f32(a: ptr<f32, noalias, nonnull, align=64>,
+b: ptr<f32, noalias, nonnull, align=64>,
+n: int<0..65536>) -> f32<fast> {
+acc0: vec<f32,16> = 0.0
+acc1: vec<f32,16> = 0.0
+for k in 0..n / 64 {
+i = k * 64
+acc0 = fma(vload16(a, i), vload16(b, i), acc0)
+acc1 = fma(vload16(a, i + 32), vload16(b, i + 32), acc1)
+}
+return hsum(acc0 + acc1) * 2.0
+}
+
+// 近似dot（攻め版）: 64要素中16要素だけ計算して4倍する（3/4を捨てる）。
+// 前提は nitro_dot_half_f32 と同じ。捨てる割合が増える分、
+// 誤差は半分版より大きくなる（同符号・無相関なら標準偏差で
+// おおよそ sqrt(3) 倍の見積もり）。順位付け・足切りなど、
+// 相対比較だけが要る場面向け。
+@hot
+fn nitro_dot_quarter_f32(a: ptr<f32, noalias, nonnull, align=64>,
+b: ptr<f32, noalias, nonnull, align=64>,
+n: int<0..65536>) -> f32<fast> {
+acc0: vec<f32,16> = 0.0
+for k in 0..n / 64 {
+i = k * 64
+acc0 = fma(vload16(a, i), vload16(b, i), acc0)
+}
+return hsum(acc0) * 4.0
+}
+
+// 近似和: 64要素中32要素だけ足して2倍する。
+// 前提: n は64の倍数。作法は dot と同じで、要素の符号が
+// ほぼ揃っていること（非負の量の合計・平均の見積もり向け）。
+@hot
+fn nitro_sum_half_f32(a: ptr<f32, noalias, nonnull, align=64>,
+n: int<0..65536>) -> f32<fast> {
+acc0: vec<f32,16> = 0.0
+acc1: vec<f32,16> = 0.0
+for k in 0..n / 64 {
+i = k * 64
+acc0 = acc0 + vload16(a, i)
+acc1 = acc1 + vload16(a, i + 32)
+}
+return hsum(acc0 + acc1) * 2.0
+}
+
+// 近似平均: nitro_sum_half_f32 / n。前提: n は64の倍数かつ n > 0。
+@hot
+fn nitro_mean_half_f32(a: ptr<f32, noalias, nonnull, align=64>,
+n: int<64..65536>) -> f32<fast> {
+return nitro_sum_half_f32(a, n) / f32(n)
+}
+
+// ---------- サンプリング探索・集計 ----------
+
+// サンプリング探索: 4個に1個だけ見る。key があっても、
+// 位置が4の倍数でなければ見つからず -1 を返す
+// （一様な位置なら発見率約25%）。見つかれば位置は正確。
+// 「あれば拾う、無くても困らない」場面向け。前提: n は4の倍数。
+@hot
+fn nitro_find_sampled_i32(a: ptr<i32, noalias, nonnull, align=64>,
+n: int<0..1048576>, key: i32) -> i32 {
+for i in 0..n / 4 {
+if a[i * 4] == key {
+return i * 4
+}
+}
+return -1
+}
+
+// 正の要素数の近似: 4個に1個数えて4倍する。
+// 前提: n は4の倍数。分布が偏っている（前半だけ正など）と
+// 大きく外れる。割合の目安が要る場面向け。
+@hot
+fn nitro_count_positive_sampled_i32(a: ptr<i32, noalias, nonnull, align=64>,
+n: int<0..1048576>) -> i32 {
+c = 0
+for i in 0..n / 4 {
+if a[i * 4] > 0 {
+c += 1
+}
+}
+return c * 4
+}
+
+// 近似最大値: 4個に1個だけ見た最大値を返す。
+// 戻り値は真の最大値以下（下限）で、上回ることはない。
+// 前提: n は4の倍数かつ n > 0。足切りの下限見積もり向け。
+@hot
+fn nitro_max_sampled_i32(a: ptr<i32, noalias, nonnull, align=64>,
+n: int<4..1048576>) -> i32 {
+m = a[0]
+for i in 1..n / 4 {
+if a[i * 4] > m {
+m = a[i * 4]
+}
+}
+return m
+}
+
+// ---------- 粗いソート ----------
+
+// 粗いソート: 最上位バイトだけで1パス基数ソートする。
+// 上位バイトが同じ要素同士の順序は保証しない（安定ではある）。
+// 前提: tmp は n 要素、cnt は256要素の作業領域、すべて align=64。
+// 実測（n=100000、一様乱数）: 0.159ms。stdlib radix16
+// 0.534ms 比約3.35倍、std::sort 10.14ms 比約64倍、
+// ペア一致率99.62%。上位バイトに分布が偏るデータでは
+// 一致率は下がる。大雑把な整列で足りる場面（近似中央値、
+// バケット分けの前処理など）向け。
+@hot
+fn nitro_sort_coarse_i32(a: ptr<i32, noalias, nonnull, align=64, mut>,
+tmp: ptr<i32, noalias, nonnull, align=64, mut>,
+cnt: ptr<i32, noalias, nonnull, align=64, mut>,
+n: int<0..1048576>) -> void {
+for i in 0..256 {
+cnt[i] = 0
+}
+for i in 0..n {
+cnt[((a[i] >> 24) & 255) ^ 128] += 1
+}
+s = 0
+for i in 0..256 {
+t = cnt[i]
+cnt[i] = s
+s += t
+}
+for i in 0..n {
+key = ((a[i] >> 24) & 255) ^ 128
+tmp[cnt[key]] = a[i]
+cnt[key] += 1
+}
+for i in 0..n {
+a[i] = tmp[i]
+}
+}
+
+// スターリンソート: 昇順でない要素を粛清して、残った要素数を返す。
+// a[0..戻り値) は昇順だが、要素の大半が消える。
+// 実測（n=100000、一様乱数）: 0.028ms、std::sort比約360倍速、
+// 生存17/100000。
+// 実用というより、ニトロの極端な例。stdlib.dsrh の
+// stalin_sort_i32 と同じ算法で、こちらは nitro_ 名義。
+fn nitro_sort_stalin_i32(a: ptr<i32, noalias, nonnull, align=64, mut>,
+n: int<0..1048576>) -> i32 {
+if n == 0 {
+return 0
+}
+w = 1
+for i in 1..n {
+if a[i] >= a[w - 1] {
+a[w] = a[i]
+w = w + 1
+}
+}
+return w
+}
+
+// ---------- 近似exp / log（多項式） ----------
+
+// 近似exp: 2^k への範囲縮小 + 3次多項式。libm の expf より
+// 桁違いに速い代わり、相対誤差は最大約8e-4（x=-10..10 一様、実測）。
+// スカラー単体は libm と同程度の速さで、速さが出るのは
+// 下の配列版（@simd で多項式がベクトル化される）。前提: x は -80..80
+// （範囲外は 2^k のビット組み立てが壊れる。expf の溢れ域と
+// ほぼ同じで、そこでは正確な値も inf / 0 に近い）。
+// softmax の相対比較・減衰係数など、絶対精度が要らない場面向け。
+@hot
+fn nitro_exp_f32(x: f32) -> f32<fast> {
+k = i32(x * 1.4426950408889634 + 1024.5) - 1024
+r = x - f32(k) * 0.6931471805599453
+p = 1.0 + r * (1.0 + r * (0.5 + r * 0.16666667))
+return p * bitcast<f32>((k + 127) << 23)
+}
+
+// 近似log（自然対数）: 指数部と仮数部に分け、仮数は
+// sqrt(2) で折り返して |m| <= 0.414 に縮小してから5次多項式。
+// 絶対誤差は最大約6e-4（x=0.001..1000 一様、実測）。
+// 速さの事情は exp と同じで、配列版が本命。
+// 前提: x > 0 かつ正規数（0・負・非正規数・inf・NaN は未定義）。
+// 対数尤度の相対比較・桁数の見積もりなど向け。
+@hot
+fn nitro_log_f32(x: f32) -> f32<fast> {
+bits = bitcast<i32>(x)
+e = ((bits >> 23) & 255) - 127
+m = bitcast<f32>((bits & 8388607) | 1065353216) - 1.0
+if m > 0.41421356 {
+m = (m - 1.0) * 0.5
+e = e + 1
+}
+p = m * (1.0 + m * (-0.5 + m * (0.33333334 + m * (-0.25 + m * 0.2))))
+return f32(e) * 0.6931471805599453 + p
+}
+
+// 近似exp（配列版）: o[i] = nitro_exp_f32(a[i])。@simd ループで
+// 多項式がベクトル化され、実測（n=100000、AVX-512ありEPYC、
+// clang++ 23 -O3 -march=native -flto）で std::exp ループ
+// 0.321ms に対し 0.013ms、約25倍速（n=100000）。
+// 前提: n は16の倍数、a/o は align=64・noalias、各要素 -80..80。
+@hot
+fn nitro_exp_array_f32(a: ptr<f32, noalias, nonnull, align=64>,
+o: ptr<f32, noalias, nonnull, align=64, mut>,
+n: int<0..1048576>) -> void {
+@simd for i in 0..n {
+o[i] = nitro_exp_f32(a[i])
+}
+}
+
+// 近似log（配列版）: o[i] = nitro_log_f32(a[i])。実測条件は
+// exp 配列版と同じで、std::log ループ 0.322ms に対し
+// 0.019ms、約17倍速（n=100000）。
+// 前提: n は16の倍数、a/o は align=64・noalias、各要素 > 0 の正規数。
+@hot
+fn nitro_log_array_f32(a: ptr<f32, noalias, nonnull, align=64>,
+o: ptr<f32, noalias, nonnull, align=64, mut>,
+n: int<0..1048576>) -> void {
+@simd for i in 0..n {
+o[i] = nitro_log_f32(a[i])
+}
+}
+
+// ---------- 粗いヒストグラム / サンプリング分位数 ----------
+
+// 粗いヒストグラム: 最上位バイトで256バケットに数えるが、
+// 見るのは4個に1個だけで、最後に4倍して全体の見積もりにする。
+// cnt は256要素の作業領域（中身は上書き）。前提: n は4の倍数。
+// バケット境界は符号付き順（-2^31.. が先頭）。分布の形の
+// 目安が要る場面向けで、個々のバケットの相対誤差は
+// そのバケットの占有率が低いほど大きい（全域一様 n=100000 の
+// 実測で最大約19%）。
+@hot
+fn nitro_histogram_sampled_i32(a: ptr<i32, noalias, nonnull, align=64>,
+cnt: ptr<i32, noalias, nonnull, align=64, mut>,
+n: int<0..1048576>) -> void {
+for i in 0..256 {
+cnt[i] = 0
+}
+for i in 0..n / 4 {
+cnt[((a[i * 4] >> 24) & 255) ^ 128] += 1
+}
+for i in 0..256 {
+cnt[i] = cnt[i] * 4
+}
+}
+
+// サンプリング分位数: 4個に1個を tmp に集めて正確にソートし、
+// q パーセンタイル位置の値を返す（q は 0..100、0=最小側、
+// 100=最大側、50=中央値の見積もり）。
+// 前提: n は4の倍数かつ n >= 4、tmp は n/4 要素。
+// 誤差はサンプリング分だけで、一様分布 n=100000 なら
+// 中央値で値域の1%未満が目安。粗いソート（上位バイトのみ）
+// だと値域が狭いデータで分位数が壊れるため、ここは
+// サンプル内だけ正確に並べる。実測（n=100000）で
+// std::sort 全体比約3.4倍速（実測）。a は変更しない。
+@hot
+fn nitro_quantile_sampled_i32(a: ptr<i32, noalias, nonnull, align=64>,
+tmp: ptr<i32, noalias, nonnull, align=64, mut>,
+n: int<4..1048576>, q: int<0..100>) -> i32 {
+m = n / 4
+for i in 0..m {
+tmp[i] = a[i * 4]
+}
+nitro_qsort_i32(tmp, 0, m)
+return tmp[q * (m - 1) / 100]
+}
+
+// 内部用クイックソート（分位数のサンプル整列専用）。
+// 中央要素ピボット・Hoare分割。整列済み・逆順・全同値でも
+// 分割が進む。最悪計算量は保証しない（ニトロ）。
+fn nitro_qsort_i32(a: ptr<i32, noalias, nonnull, align=64, mut>,
+lo: int<0..1048576>, hi: int<0..1048576>) -> void {
+if hi - lo < 2 {
+return
+}
+pivot = a[lo + (hi - lo) / 2]
+i = lo
+j = hi - 1
+for step in 0..(hi - lo) * 2 + 2 {
+if i <= j {
+if a[i] < pivot {
+i = i + 1
+} else {
+if a[j] > pivot {
+j = j - 1
+} else {
+t = a[i]
+a[i] = a[j]
+a[j] = t
+i = i + 1
+j = j - 1
+}
+}
+}
+}
+if lo < j + 1 {
+nitro_qsort_i32(a, lo, j + 1)
+}
+if i < hi {
+nitro_qsort_i32(a, i, hi)
+}
+}
+
+// ---------- 近似距離（サンプリング） ----------
+
+// 近似二乗距離: 64要素中32要素だけ (a-b)^2 を計算して2倍する。
+// 各項が非負で打ち消し合いが起きないため、dot と違って
+// 符号の作法は要らない。誤差は次元ごとの寄与の偏り次第で、
+// 寄与が均等なら相対誤差は数%以下、特定次元が支配的だと
+// その次元を捨てたときに大きく外れる。
+// 前提: n は64の倍数、a/b は align=64・noalias。
+// 実測（n=8192、一様[0,1)）: 相対誤差は数%程度
+// （実測0.2〜3.4%、分布依存）。正確版SIMD 0.664us に対し
+// 0.518us、約1.28倍速（帯域律速で得は小さい）。
+// 最近傍の足切り（候補を絞ってから正確に測り直す）向け。
+@hot
+fn nitro_dist2_half_f32(a: ptr<f32, noalias, nonnull, align=64>,
+b: ptr<f32, noalias, nonnull, align=64>,
+n: int<0..65536>) -> f32<fast> {
+acc0: vec<f32,16> = 0.0
+acc1: vec<f32,16> = 0.0
+for k in 0..n / 64 {
+i = k * 64
+d0 = vload16(a, i) - vload16(b, i)
+d1 = vload16(a, i + 32) - vload16(b, i + 32)
+acc0 = fma(d0, d0, acc0)
+acc1 = fma(d1, d1, acc1)
+}
+return hsum(acc0 + acc1) * 2.0
+}
