@@ -50,6 +50,10 @@
   既定・利用者指定優先、-pthread なし、-o 拡張子なしは .exe、
   .ll の triple は clang の実効 triple で datalayout なし。
   実機ビルド・実行は GitHub Actions windows-latest）
+- 構造体（値型。定義・リテラル位置/名前/全0・フィールド読み書き・
+  入れ子・array/ptr要素・引数/戻り値の値コピー・importヘッダ定義・
+  readonlyフィールド迂回禁止・循環/arrayフィールド/境界等のエラー、
+  examples/struct.dsr 単体実行）
 - 対象LLVM版 --llvm-version（既定は clang --version から判定。
   captures(none) は21以降・20以下は nocapture、range 属性は
   19以降・18は llvm.assume 代替、17以下はエラー。
@@ -2776,6 +2780,215 @@ if os.path.exists(_CLANG_C):
             FAILED.append("windows @parallel")
             print(f"FAIL windows @parallel rc={_r.returncode} "
                   f"err={_r.stderr}")
+
+
+# --- 構造体（単体化の次段。値型・ヒープなし） ---
+_STRUCT_SRC = """
+struct Point { x: i32, y: i32 }
+struct Line { a: Point, b: Point, w: f32 }
+fn moved(p: Point, dx: i32) -> Point {
+    p.x += dx
+    return p
+}
+fn main() -> i32 {
+    static pts: array<Point, 4>
+    pts[1] = Point{10, 20}
+    pts[1].x += 1
+    ln: Line = Line{Point{1, 2}, Point{3, 4}, 0.5}
+    ln.b.y += 10
+    p: Point = Point{x: 3, y: 4}
+    q: Point = moved(p, 10)
+    for i in 0..4 {
+        q.y += i
+    }
+    if q.x > 10 {
+        q = Point{q.x, q.y + 1}
+    } else {
+        q.x = 0
+    }
+    r: Point = q.x > 10 ? q : Point{}
+    @branchless
+    if r.y > 0 { r = Point{r.x, 7} } else { r = Point{r.x, 8} }
+    a: Point = Point{1, 2}
+    b: Point = Point{3, 4}
+    swap(a, b)
+    return pts[1].x + pts[1].y + ln.a.x + ln.b.y
+        + p.x + q.x + r.y + a.x * 10 + b.y
+}
+"""
+_ir = expect_ok("struct literal/field/param/return/nested/array",
+                _STRUCT_SRC)
+if "%struct.Point = type { i32, i32 }" in _ir \
+        and "insertvalue %struct.Point" in _ir \
+        and "extractvalue %struct.Point" in _ir \
+        and "alloca" not in _ir and "malloc" not in _ir:
+    print("ok: struct is a plain LLVM value (no heap/alloca)")
+else:
+    FAILED.append("struct IR shape")
+    print("FAIL struct IR shape")
+expect_ok("struct ptr field + self reference",
+          "struct Node { v: i32, next: ptr<Node, mut> }\n"
+          "fn f(n: ptr<Node, mut>) -> i32 {\n"
+          "    n[0].v += 1\n"
+          "    return n[0].next[0].v\n"
+          "}\n")
+expect_ok("struct vec/range fields",
+          "struct P { v: vec<f32, 4>, x: int<0..10> }\n"
+          "fn f(a: f32) -> f32 {\n"
+          "    p: P = P{a, 3}\n"
+          "    return hsum(p.v) + f32(p.x)\n"
+          "}\n")
+for _name, _src in [
+        ("struct unknown field",
+         "struct P { x: i32 }\nfn f(p: P) -> i32 { return p.z }\n"),
+        ("struct literal missing field",
+         "struct P { x: i32, y: i32 }\n"
+         "fn f() -> P { return P{x: 1} }\n"),
+        ("struct literal extra field",
+         "struct P { x: i32 }\n"
+         "fn f() -> P { return P{x: 1, z: 2} }\n"),
+        ("struct literal duplicate field",
+         "struct P { x: i32 }\n"
+         "fn f() -> P { return P{x: 1, x: 2} }\n"),
+        ("struct literal wrong count",
+         "struct P { x: i32, y: i32 }\n"
+         "fn f() -> P { return P{1} }\n"),
+        ("struct literal mixed fields",
+         "struct P { x: i32, y: i32 }\n"
+         "fn f() -> P { return P{x: 1, 2} }\n"),
+        ("struct value cycle",
+         "struct A { b: B }\nstruct B { a: A }\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("struct array field",
+         "struct A { buf: array<i32, 4> }\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("struct empty",
+         "struct A {}\nfn f() -> i32 { return 0 }\n"),
+        ("struct duplicate definition",
+         "struct A { x: i32 }\nstruct A { y: i32 }\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("struct duplicate field definition",
+         "struct A { x: i32, x: i32 }\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("struct at extern boundary",
+         "struct P { x: i32 }\nextern fn g(p: P) -> i32\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("struct arithmetic",
+         "struct P { x: i32 }\n"
+         "fn f(a: P, b: P) -> P { return a + b }\n"),
+        ("struct equality",
+         "struct P { x: i32 }\n"
+         "fn f(a: P, b: P) -> i32 { return a == b ? 1 : 0 }\n"),
+        ("struct assign other struct",
+         "struct P { x: i32 }\nstruct Q { x: i32 }\n"
+         "fn f() -> i32 { p: P = P{1}\n q: Q = Q{2}\n"
+         " p = q\n return p.x }\n"),
+        ("struct field on pointer",
+         "struct P { x: i32 }\n"
+         "fn f(p: ptr<P>) -> i32 { return p.x }\n"),
+        ("vec of struct",
+         "struct P { x: i32 }\n"
+         "fn f(v: vec<P, 4>) -> i32 { return 0 }\n"),
+        ("struct narrow field",
+         "struct P { x: u8 }\nfn f(v: i32) -> P { return P{v} }\n"),
+        ("struct readonly field write",
+         'struct S { buf: ptr<u8> }\n'
+         'fn f() -> i32 { s: S = S{"hi"}\n'
+         " s.buf[0] = 65\n return s.buf[0] }\n"),
+        ("struct mut field readonly value",
+         'struct S { buf: ptr<u8, mut> }\n'
+         'fn f() -> i32 { s: S = S{"hi"}\n return s.buf[0] }\n'),
+        ("struct parallel captured write",
+         "struct P { x: i32 }\n"
+         "fn f(n: i32) -> i32 { p: P = P{0}\n"
+         " @parallel\n for i in 0..n { p.x += i }\n"
+         " return p.x }\n")]:
+    expect_error(_name, _src)
+
+# struct を .dsrh ヘッダから import できること
+with tempfile.TemporaryDirectory() as td:
+    with open(os.path.join(td, "point.dsrh"), "w") as _f:
+        _f.write("struct Point { x: i32, y: i32 }\n"
+                 "fn point_sum(p: Point) -> i32 {\n"
+                 "    return p.x + p.y\n"
+                 "}\n")
+    _main = os.path.join(td, "main.dsr")
+    with open(_main, "w") as _f:
+        _f.write('import "point.dsrh";\n'
+                 "fn main() -> i32 {\n"
+                 "    return point_sum(Point{3, 4})\n"
+                 "}\n")
+    try:
+        _ir = Codegen(load_program(_main)).generate()
+        assert "%struct.Point = type { i32, i32 }" in _ir
+        print("ok: struct defined in imported .dsrh header")
+    except Exception as e:  # noqa: BLE001
+        FAILED.append("struct import")
+        print(f"FAIL struct import: {e}")
+
+# 構造体の実行時値（通常/--check）と範囲フィールドの検査
+_CLANG_S = shutil.which("clang") or "/usr/lib/llvm-23/bin/clang"
+if os.path.exists(_CLANG_S):
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "struct.ll")
+            exe = os.path.join(td, "struct")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_STRUCT_SRC, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"struct link check={check}")
+                print(f"FAIL struct link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 11+20 + 1+14 + 3 + 13 + 7 + 30 + 2 = 101
+            if r.returncode != 101:
+                FAILED.append(f"struct run check={check}")
+                print(f"FAIL struct run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: struct runtime values check={check}")
+        # int<lo..hi> フィールド違反は --check で止まる
+        _range_src = ("struct P { x: int<0..10> }\n"
+                      "fn main() -> i32 {\n"
+                      "    p: P = P{99}\n"
+                      "    return p.x\n"
+                      "}\n")
+        ll = os.path.join(td, "range.ll")
+        exe = os.path.join(td, "range")
+        with open(ll, "w") as _f:
+            _f.write(compile_src(_range_src, check=True))
+        r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                           capture_output=True, text=True)
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60) if r.returncode == 0 else r
+        if r.returncode != 0 and "check failed" in r.stderr:
+            print("ok: struct range field checked in --check")
+        else:
+            FAILED.append("struct range check")
+            print(f"FAIL struct range check rc={r.returncode} "
+                  f"err={r.stderr}")
+        # examples/struct.dsr 単体実行
+        ll = os.path.join(td, "struct_demo.ll")
+        exe = os.path.join(td, "struct_demo")
+        r = subprocess.run(
+            [sys.executable, os.path.join(_here, "dragster.py"),
+             os.path.join(_here, "examples", "struct.dsr"), ll],
+            capture_output=True, text=True)
+        if r.returncode == 0:
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+        if r.returncode == 0:
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+        if r.returncode == 0 and "p=(3,4) q=(13,24)" in r.stdout:
+            print("ok: examples/struct.dsr standalone (value copy)")
+        else:
+            FAILED.append("struct.dsr example")
+            print(f"FAIL struct.dsr example rc={r.returncode} "
+                  f"out={r.stdout} err={r.stderr}")
 
 
 if FAILED:

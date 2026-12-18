@@ -1,0 +1,19 @@
+// 構造体（値型）の最小例: 定義・リテラル・フィールド読み書き・
+// 引数/戻り値。ヒープ確保はなく、LLVM 構造体値にそのまま落ちる。
+//   dragster -o struct_demo examples/struct.dsr && ./struct_demo
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+struct Point { x: i32, y: i32 }
+
+fn moved(p: Point, dx: i32, dy: i32) -> Point {
+    p.x += dx
+    p.y += dy
+    return p
+}
+
+fn main() -> i32 {
+    p: Point = Point{x: 3, y: 4}
+    q: Point = moved(p, 10, 20)
+    printf("p=(%d,%d) q=(%d,%d)\n", p.x, p.y, q.x, q.y)
+    return 0
+}

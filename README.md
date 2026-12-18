@@ -153,6 +153,8 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   if/for・2次元静的バッファ対応）
 - `examples/hello.dsr` — 単体動作の最小例（`extern fn` で C 関数宣言、
   文字列リテラル、`fn main`。`clang hello.ll -o hello` で単体実行）
+- `examples/struct.dsr` — 構造体（値型）の最小例（定義・リテラル・
+  フィールド読み書き・引数/戻り値の値コピー）
 - `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
 - `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
 - `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション。

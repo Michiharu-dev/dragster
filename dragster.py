@@ -336,12 +336,13 @@ def _loc(file, line):
 # ---------- AST ----------
 @dataclass
 class Type:
-    kind: str                      # 'int'|'u64'|'f32'|'f64'|'ptr'|'array'|'void'
+    kind: str                      # 'int'|'u64'|'f32'|'f64'|'ptr'|'array'|'void'|'struct'
     lo: int = 0
     hi: int = 0                    # int<lo..hi>（両端含む）
     attrs: list = field(default_factory=list)   # ptr<...>/f32<fast> の前提
     elem: object = None            # array<elem, N> / ptr<elem, ...>
     size: int = 0
+    name: str = ""                 # struct 型名（kind == 'struct' のとき）
 
 
 @dataclass
@@ -371,12 +372,16 @@ class Program(list):
     """関数リスト + モジュール定数。list 互換なので既存の呼び出し側
     （collect_tunes / Codegen(fns)）はそのまま使える。"""
 
-    def __init__(self, fns, consts, externs=()):
+    def __init__(self, fns, consts, externs=(), structs=None):
         super().__init__(fns)
         self.consts = dict(consts)
         # extern fn 宣言（本体なし。定義済み関数リストには入れない
         # ので collect_tunes 等の既存走査はそのまま使える）
         self.externs = list(externs)
+        # struct 定義: 名前 -> [(フィールド名, Type), ...]（宣言順）。
+        # 値型なので LLVM の名前付き構造体型にそのまま落ちる
+        # （ヒープ・GC・実行時型情報なし）。
+        self.structs = dict(structs or {})
 
 
 # ---------- import（.dsrh ヘッダ） ----------
@@ -631,6 +636,15 @@ class Parser:
                 self.func_names.add(toks[i + 1].text)
         self.consts = {}   # const NAME = 式（宣言順に評価）
         self.const_locs = {}   # const名 -> 定義位置（重複エラー用）
+        # struct 名を事前に集める（定義より前の使用・相互参照可。
+        # 値型の循環は生成側でエラーにする）
+        self.struct_names = set()
+        for i, t in enumerate(toks[:-2]):
+            if t.text == "struct" and toks[i + 1].kind == "ident" \
+                    and toks[i + 2].text == "{":
+                self.struct_names.add(toks[i + 1].text)
+        self.structs = {}      # 名前 -> [(フィールド名, Type), ...]
+        self.struct_locs = {}  # struct名 -> 定義位置（重複エラー用）
 
     def peek(self, ahead=0):
         return self.toks[min(self.pos + ahead, len(self.toks) - 1)]
@@ -820,6 +834,8 @@ class Parser:
 
     def parse_type(self):
         t = self.next()
+        if t.text in self.struct_names:
+            return Type("struct", name=t.text)
         if t.text == "int":
             self.expect("<")
             lo = self.parse_const_bound()
@@ -861,7 +877,8 @@ class Parser:
             if self.accept("<"):
                 if self.peek().text in ("int", "u64", "f32", "f64", "array",
                                         "i8", "u8", "i16", "u16", "i32",
-                                        "u32", "ptr"):
+                                        "u32", "ptr") \
+                        or self.peek().text in self.struct_names:
                     elem = self.parse_type()
                     if self.peek().text in (">", ">>"):
                         self.expect_gt()
@@ -901,13 +918,64 @@ class Parser:
                     "parse the file with load_program(path) instead", t)
             if t.text == "const":
                 self.parse_const_decl()
+            elif t.text == "struct":
+                self.parse_struct_decl()
             elif t.text == "extern":
                 externs.append(self.parse_extern())
             else:
                 fns.append(self.parse_function())
         if not fns:
             raise SyntaxError("no function defined")
-        return Program(fns, self.consts, externs)
+        return Program(fns, self.consts, externs, self.structs)
+
+    def parse_struct_decl(self):
+        # struct Point { x: i32, y: i32 }
+        # 値型。フィールドはスカラー / ptr / vec / 他の struct
+        # （array フィールドは当面なし。並びは書いた順のまま
+        # LLVM 構造体型になる＝レイアウトは宣言通り）。
+        struct_tok = self.expect("struct")
+        name_tok = self.next()
+        name = name_tok.text
+        loc = _loc(struct_tok.file, struct_tok.line)
+        if name_tok.kind != "ident" or is_builtin(name):
+            raise self.error(f"bad struct name {name!r}", name_tok)
+        if name in self.structs:
+            raise SyntaxError(
+                f"{loc}: duplicate struct {name} "
+                f"(first defined at {self.struct_locs[name]})")
+        if name in self.func_names:
+            raise SyntaxError(
+                f"{loc}: struct {name} collides with a function name")
+        if name in self.consts:
+            raise SyntaxError(
+                f"{loc}: struct {name} collides with a const name")
+        self.expect("{")
+        fields = []
+        seen = set()
+        while self.peek().text != "}":
+            fname_tok = self.next()
+            fname = fname_tok.text
+            if fname_tok.kind != "ident":
+                raise self.error(
+                    f"bad field name {fname!r} in struct {name}",
+                    fname_tok)
+            if fname in seen:
+                raise self.error(
+                    f"duplicate field {fname} in struct {name}",
+                    fname_tok)
+            seen.add(fname)
+            self.expect(":")
+            fields.append((fname, self.parse_type()))
+            if not self.accept(","):
+                break
+        self.expect("}")
+        self.accept(";")
+        if not fields:
+            raise SyntaxError(
+                f"{loc}: struct {name} has no fields "
+                "(empty structs are not supported)")
+        self.structs[name] = fields
+        self.struct_locs[name] = loc
 
     def parse_extern(self):
         # extern fn puts(s: ptr<u8>) -> i32
@@ -973,7 +1041,8 @@ class Parser:
             raise SyntaxError(
                 f"{loc}: duplicate const {name} "
                 f"(first defined at {self.const_locs[name]})")
-        if name in self.func_names or is_builtin(name):
+        if name in self.func_names or is_builtin(name) \
+                or name in self.struct_names:
             raise SyntaxError(
                 f"{loc}: const {name} collides with a function name")
         self.expect("=")
@@ -1000,6 +1069,10 @@ class Parser:
         if is_builtin(name):
             raise self.error(
                 f"function name {name!r} is reserved for a builtin",
+                name_tok)
+        if name in self.struct_names:
+            raise self.error(
+                f"function name {name!r} collides with a struct name",
                 name_tok)
         self.expect("(")
         params = []
@@ -1135,16 +1208,31 @@ class Parser:
             ty = self.parse_type()
             self.expect("=")
             return Node("decl", [ty, self.parse_expr()], name)
-        # 左辺: name / name[idx] / name[i][j]
+        # 左辺: name / name[idx] / name[i][j] / name.field /
+        # name[i].field / name.inner.field
         lhs = Node("var", [], name)
-        while self.accept("["):
-            idx = self.parse_expr()
-            self.expect("]")
-            lhs = Node("index", [lhs, idx])
+        while True:
+            if self.accept("["):
+                idx = self.parse_expr()
+                self.expect("]")
+                lhs = Node("index", [lhs, idx])
+            elif self.peek().text == ".":
+                self.next()
+                fname_tok = self.next()
+                if fname_tok.kind != "ident":
+                    raise self.error(
+                        f"field name expected after '.', "
+                        f"got {fname_tok.text!r}", fname_tok)
+                lhs = Node("field", [lhs], fname_tok.text,
+                           line=fname_tok.line, file=fname_tok.file)
+            else:
+                break
         if self.accept("="):
             rhs = self.parse_expr()
             if lhs.op == "var":
                 return Node("assign", [rhs], name)
+            if lhs.op == "field":
+                return Node("field_assign", [lhs, rhs])
             return Node("store", [lhs, rhs])
         for cop in ("+=", "-=", "*=", "/=", "&=", "|=", "^="):
             if self.accept(cop):
@@ -1268,6 +1356,35 @@ class Parser:
             e = self.parse_expr()
             self.expect(")")
             node = e
+        elif t.kind == "ident" and t.text in self.struct_names \
+                and self.peek().text == "{":
+            # 構造体リテラル: Point{1, 2} / Point{x: 1, y: 2} /
+            # Point{}（全フィールド0）。名前付きと位置指定は混ぜない。
+            self.next()
+            args = []
+            names = []
+            if self.peek().text != "}":
+                while True:
+                    if self.peek().kind == "ident" \
+                            and self.peek(1).text == ":":
+                        names.append(self.next().text)
+                        self.next()
+                    else:
+                        names.append(None)
+                    args.append(self.parse_expr())
+                    if not self.accept(","):
+                        break
+                    if self.peek().text == "}":
+                        break   # 末尾カンマ可
+            self.expect("}")
+            if any(n is not None for n in names) \
+                    and not all(n is not None for n in names):
+                raise self.error(
+                    f"struct literal {t.text}{{...}} cannot mix "
+                    "named and positional fields", t)
+            node = Node("struct_lit", args,
+                        (t.text, names if names and names[0] else None),
+                        line=t.line, file=t.file)
         elif t.kind == "ident" and (is_builtin(t.text) or t.text in self.func_names) \
                 and self.peek().text == "(":
             self.next()
@@ -1280,10 +1397,22 @@ class Parser:
             node = Node("call", args, t.text)
         else:
             node = Node("var", [], t.text)
-        while self.accept("["):
-            idx = self.parse_expr()
-            self.expect("]")
-            node = Node("index", [node, idx])
+        while True:
+            if self.accept("["):
+                idx = self.parse_expr()
+                self.expect("]")
+                node = Node("index", [node, idx])
+            elif self.peek().text == ".":
+                self.next()
+                fname_tok = self.next()
+                if fname_tok.kind != "ident":
+                    raise self.error(
+                        f"field name expected after '.', "
+                        f"got {fname_tok.text!r}", fname_tok)
+                node = Node("field", [node], fname_tok.text,
+                            line=fname_tok.line, file=fname_tok.file)
+            else:
+                break
         return node
 
 
@@ -1344,8 +1473,22 @@ def resolve_size(size, tune_values=None, consts=None):
     return size
 
 
+def is_struct_kind(k):
+    return isinstance(k, str) and k.startswith("struct:")
+
+
+def struct_kind_name(k):
+    return k[len("struct:"):]
+
+
 def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
+    if ty.kind == "struct":
+        return f"struct:{ty.name}"
     if ty.kind == "vec":
+        if ty.elem.kind == "struct":
+            raise ValueError(
+                f"vec element cannot be a struct ({ty.elem.name}); "
+                "use array<Struct, N> or a struct with vec fields")
         elem = kind_of_type(ty.elem, simd_bits, tune_values, consts)
         if isinstance(ty.size, str):   # vec<f32,tune_vecwidth> / const幅
             n = resolve_size(ty.size, tune_values, consts)
@@ -1360,6 +1503,8 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
 
 
 def llvm_type(ty, simd_bits=512, tune_values=None, consts=None):
+    if ty.kind == "struct":
+        return f"%struct.{ty.name}"
     if ty.kind == "array":
         n = resolve_size(ty.size, tune_values, consts)
         if n <= 0:
@@ -1386,6 +1531,8 @@ def vec_parts(k):
 
 
 def llvm_of_kind(k):
+    if is_struct_kind(k):
+        return f"%struct.{struct_kind_name(k)}"
     if is_vec(k):
         elem, n = vec_parts(k)
         return f"<{n} x {LLVM_SCALAR.get(elem, elem)}>"
@@ -1405,6 +1552,10 @@ def intrinsic_suffix(k):
 
 
 def align_of(kind):
+    if is_struct_kind(kind):
+        # 正確な整列はフィールド次第（Codegen.align_of_kind）。
+        # ここは過大申告しない安全側の 1。
+        return 1
     if is_vec(kind):
         elem, n = vec_parts(kind)
         return min(64, align_of(elem) * n)
@@ -1507,6 +1658,16 @@ class Codegen:
             self.tune_values[k] = v
         # モジュール定数（const NAME = 式）。Program が運んでくる。
         self.consts = dict(getattr(fns, "consts", {}) or {})
+        # struct 定義（Program が運んでくる）。値型として LLVM の
+        # 名前付き構造体型に落ちる。検証はここで済ませる:
+        # 未定義参照・array フィールド・値型の循環はエラー
+        # （ptr 経由の自己参照は可。大きさが決まるため）。
+        self.structs = dict(getattr(fns, "structs", {}) or {})
+        for sname, fields in self.structs.items():
+            for fname, fty in fields:
+                self._validate_struct_field(sname, fname, fty)
+        for sname in self.structs:
+            self._check_struct_cycle(sname, [])
         self.check_counter = 0
         self.warnings = set()   # ビルド機前提などの注意（mainがstderrへ）
         self.var_types = {}      # name -> Type（--check の範囲検査用）
@@ -1556,6 +1717,12 @@ class Codegen:
         self.may_not_return, self.may_unwind = self._fn_effects(fns)
         # モジュール全体で共有
         self.globals = []
+        # 名前付き構造体型の定義（静的バッファ等のグローバルより
+        # 先に置く。フィールドの並びは宣言通り＝レイアウト固定）
+        for sname, fields in self.structs.items():
+            inner = ", ".join(
+                self.llvm_type_of(fty) for _fn, fty in fields)
+            self.globals.append(f"%struct.{sname} = type {{ {inner} }}")
         self.metadata = []       # (id, text)
         self.meta_ids = {}
         self.range_by_scope = {} # scope -> (lo, hi) 値域（!range用）
@@ -1695,6 +1862,100 @@ class Codegen:
     def type_size(self, ty):
         return resolve_size(ty.size, self.tune_values, self.consts)
 
+    # ----- struct（値型。LLVM 名前付き構造体型にそのまま落ちる） -----
+    def _validate_struct_field(self, sname, fname, fty):
+        if fty.kind == "array":
+            raise ValueError(
+                f"struct {sname} field {fname}: array fields are "
+                "not supported yet; use ptr<...> or a vec field")
+        if fty.kind == "void":
+            raise ValueError(
+                f"struct {sname} field {fname}: void field")
+        if fty.kind == "struct" and fty.name not in self.structs:
+            raise ValueError(
+                f"struct {sname} field {fname}: unknown struct "
+                f"{fty.name}")
+        if fty.kind == "ptr":
+            self.ptr_premise(fty)
+            if fty.elem is not None and fty.elem.kind == "struct" \
+                    and fty.elem.name not in self.structs:
+                raise ValueError(
+                    f"struct {sname} field {fname}: unknown struct "
+                    f"{fty.elem.name}")
+        if fty.kind == "vec" and fty.elem.kind == "struct":
+            raise ValueError(
+                f"struct {sname} field {fname}: vec element cannot "
+                "be a struct")
+
+    def _check_struct_cycle(self, sname, stack):
+        if sname in stack:
+            chain = " -> ".join(stack + [sname])
+            raise ValueError(
+                f"struct value cycle: {chain} "
+                "(a struct cannot contain itself by value; "
+                "use ptr<...> for recursion)")
+        for _fname, fty in self.structs.get(sname, []):
+            if fty.kind == "struct":
+                self._check_struct_cycle(fty.name, stack + [sname])
+
+    def struct_fields(self, sname):
+        fields = self.structs.get(sname)
+        if fields is None:
+            raise ValueError(f"unknown struct {sname}")
+        return fields
+
+    def struct_field(self, sname, fname):
+        """(index, Type) を返す。無ければ分かるエラー。"""
+        fields = self.struct_fields(sname)
+        for i, (fn, fty) in enumerate(fields):
+            if fn == fname:
+                return i, fty
+        known = ", ".join(fn for fn, _ in fields)
+        raise ValueError(
+            f"struct {sname} has no field {fname!r} "
+            f"(fields: {known})")
+
+    def align_of_kind(self, kind):
+        """kind の正確な整列（struct はフィールド最大）。"""
+        if is_struct_kind(kind):
+            return max(
+                (self.align_of_type(fty)
+                 for _fn, fty in self.struct_fields(
+                     struct_kind_name(kind))),
+                default=1)
+        return align_of(kind)
+
+    def align_of_type(self, ty):
+        if ty.kind == "struct":
+            return self.align_of_kind(f"struct:{ty.name}")
+        if ty.kind == "array":
+            return self.align_of_type(ty.elem)
+        return align_of(self.kind_of(ty))
+
+    def size_of_kind(self, kind):
+        """kind のバイトサイズ（レイアウトは宣言順・自然整列）。"""
+        if is_struct_kind(kind):
+            offset = 0
+            for _fn, fty in self.struct_fields(struct_kind_name(kind)):
+                a = self.align_of_type(fty)
+                offset = (offset + a - 1) // a * a
+                offset += self.size_of_type(fty)
+            a = self.align_of_kind(kind)
+            return (offset + a - 1) // a * a
+        if is_vec(kind):
+            elem, n = vec_parts(kind)
+            return align_of(elem) * n
+        if kind.startswith("ptr"):
+            return 8
+        return align_of(kind)
+
+    def size_of_type(self, ty):
+        if ty.kind == "array":
+            return self.size_of_type(ty.elem) * self.type_size(ty)
+        if ty.kind == "struct":
+            return self.size_of_kind(f"struct:{ty.name}")
+        return self.size_of_kind(self.kind_of(ty))
+
     def declare(self, line):
         self.declares.add(line)
 
@@ -1770,6 +2031,29 @@ class Codegen:
             return self.type_range(ty.elem)
         return self.kind_range(self.kind_of(ty))
 
+    def expr_type(self, node):
+        """式の宣言型（分かる範囲で。struct フィールドの値域用）。"""
+        if not isinstance(node, Node):
+            return None
+        if node.op == "var":
+            return self.var_types.get(node.value)
+        if node.op == "field":
+            base_ty = self.expr_type(node.args[0])
+            if base_ty is not None and base_ty.kind == "struct" \
+                    and base_ty.name in self.structs:
+                return self.struct_field(base_ty.name, node.value)[1]
+            return None
+        if node.op == "index":
+            base_ty = self.expr_type(node.args[0])
+            if base_ty is not None and base_ty.kind in ("ptr", "array"):
+                return base_ty.elem
+            return None
+        if node.op == "struct_lit":
+            return Type("struct", name=node.value[0])
+        if node.op == "call" and node.value in self.signatures:
+            return self.signatures[node.value][1]
+        return None
+
     def infer_range(self, node):
         """式ノードの値域を静的に見積もる（分からなければ None）。
 
@@ -1797,6 +2081,8 @@ class Codegen:
                 return self.type_range(ty)
             v = self.env.get(node.value)
             return self.kind_range(v[1]) if v else None
+        if op == "field":
+            return self.type_range(self.expr_type(node))
         if op == "index":
             base = node.args[0]
             if base.op == "var":
@@ -1885,6 +2171,13 @@ class Codegen:
         宣言範囲で収まる場合は許可し、--check では実行時にも確かめる。
         """
         kind = val[1]
+        if is_struct_kind(target_kind) or is_struct_kind(kind):
+            if kind == target_kind:
+                return val
+            raise ValueError(
+                f"cannot assign {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target_kind)} in {what} "
+                "(structs only assign to the same struct type)")
         # vec: 要素同士で判定
         if is_vec(target_kind) and is_vec(kind):
             te, _ = vec_parts(target_kind)
@@ -1953,6 +2246,11 @@ class Codegen:
         ssa, kind, scope = val
         if kind == target:
             return val
+        if is_struct_kind(kind) or is_struct_kind(target):
+            raise ValueError(
+                f"cannot coerce {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target)} "
+                "(structs only assign to the same struct type)")
         if is_vec(target):
             elem, n = vec_parts(target)
             if is_vec(kind):
@@ -2041,6 +2339,12 @@ class Codegen:
 
     @staticmethod
     def common_kind(k1, k2, promote_i8=True):
+        if is_struct_kind(k1) or is_struct_kind(k2):
+            if k1 == k2:
+                return k1
+            raise ValueError(
+                f"struct type mismatch: {struct_kind_name(k1) if is_struct_kind(k1) else k1} "
+                f"vs {struct_kind_name(k2) if is_struct_kind(k2) else k2}")
         # promote_i8=True はスカラー小整数のC風昇格（i32へ）。
         # vec要素は昇格させない（vec<i8,64> の演算は i8 のまま回る）。
         if is_vec(k1) or is_vec(k2):
@@ -2350,13 +2654,48 @@ class Codegen:
         return size, padded
 
     def _ptr_attrs_for(self, base_node, scope):
-        """アクセス元ポインタの属性名集合（変数の型注釈 + scope由来）。"""
-        attrs = set(self.ptr_scope_attrs.get(scope) or ())
-        if base_node is not None and base_node.op == "var":
-            ty = self.var_types.get(base_node.value)
+        """アクセス元ポインタの属性名集合（型注釈 + scope由来）。
+
+        struct の ptr フィールドも型注釈が効く（mut 無しフィールド
+        経由の書き込みで readonly 前提を迂回できない）。
+        """
+        attrs = set(self.ptr_scope_attrs.get(scope) or ()) \
+            if isinstance(scope, str) else set()
+        if base_node is not None:
+            ty = self.expr_type(base_node)
             if ty is not None and ty.kind == "ptr":
                 attrs |= {a.split("=", 1)[0] for a in ty.attrs}
+                if not attrs & {"mut", "write", "writeonly"}:
+                    attrs.add("readonly")   # mut無し=読み取り専用
         return attrs
+
+    def merge_scope(self, a, b):
+        """分岐合流時の scope 合併（struct はフィールド単位）。
+
+        readonly/writeonly 前提は合併後も残す（片側が readonly
+        なら合流後の書き込みも止める）。
+        """
+        if a == b:
+            return a
+        if isinstance(a, dict) or isinstance(b, dict):
+            a = a if isinstance(a, dict) else {}
+            b = b if isinstance(b, dict) else {}
+            out = {}
+            for k in set(a) | set(b):
+                merged = self.merge_scope(a.get(k), b.get(k))
+                if merged is not None:
+                    out[k] = merged
+            return out
+        attrs = set()
+        for sc in (a, b):
+            if isinstance(sc, str):
+                attrs |= set(self.ptr_scope_attrs.get(sc) or ())
+        if not attrs:
+            return None
+        self.check_counter += 1
+        name = f"merged:{self.fn_name}:{self.check_counter}"
+        self.ptr_scope_attrs[name] = attrs
+        return name
 
     def check_ptr_access(self, base_node, scope, write, what):
         """readonly への書き込み / writeonly からの読み取りはエラー。
@@ -2492,8 +2831,9 @@ class Codegen:
 
     def load_meta(self, elem, scope):
         if self.check:
-            return f", align {align_of(elem)}"
-        extra = f", align {align_of(elem)}, !noundef !{self.meta('!{}')}"
+            return f", align {self.align_of_kind(elem)}"
+        extra = (f", align {self.align_of_kind(elem)}, "
+                 f"!noundef !{self.meta('!{}')}")
         if elem == "i32" and scope in self.range_by_scope:
             lo, hi = self.range_by_scope[scope]
             extra += f", !range !{self.range_meta(lo, hi)}"
@@ -2553,6 +2893,36 @@ class Codegen:
             self.cur.emit(f"  {val} = load {llvm_of_kind(elem)}, ptr {addr}"
                           f"{self.load_meta(elem, scope)}")
             return (val, elem, scope)
+        if op == "field":
+            base = self.gen_expr(node.args[0])
+            if base[1].startswith("ptr_") and is_struct_kind(
+                    base[1][len("ptr_"):]):
+                raise ValueError(
+                    f"field access .{node.value} on a pointer to "
+                    f"{struct_kind_name(base[1][len('ptr_'):])}; "
+                    "index it first (p[0].field)")
+            if not is_struct_kind(base[1]):
+                raise ValueError(
+                    f"field access .{node.value} on "
+                    f"{self._kind_desc(base[1])}, not a struct")
+            sname = struct_kind_name(base[1])
+            idx, fty = self.struct_field(sname, node.value)
+            fkind = self.kind_of(fty)
+            if fty.kind == "ptr":
+                fkind = ptr_kind_of(fty, self.simd_bits,
+                                     self.tune_values, self.consts)
+            r = self.fresh(node.value)
+            self.cur.emit(
+                f"  {r} = extractvalue {llvm_of_kind(base[1])} "
+                f"{base[0]}, {idx}")
+            # ptr/struct フィールドの scope は値に付いて回る
+            # （readonly な文字列を入れたフィールド経由の
+            # 書き込みを止めるため）
+            scope = base[2].get(node.value) \
+                if isinstance(base[2], dict) else None
+            return (r, fkind, scope)
+        if op == "struct_lit":
+            return self.gen_struct_lit(node)
         if op == "unary":
             v = self.gen_expr(node.args[0])
             if v[1] == "const" and node.value in ("-", "~"):
@@ -2607,7 +2977,8 @@ class Codegen:
                 c = self.to_bool(c)
                 self.cur.emit(f"  {r} = select i1 {c[0]}, "
                               f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
-            return (r, k, None)
+            return (r, k, self.merge_scope(a[2], b[2])
+                    if is_struct_kind(k) else None)
         if op == "call":
             return self.gen_call(node)
         if op == "bitcast":
@@ -2689,6 +3060,11 @@ class Codegen:
         oper = node.value
         a = self.gen_expr(node.args[0])
         b = self.gen_expr(node.args[1])
+        if is_struct_kind(a[1]) or is_struct_kind(b[1]):
+            raise ValueError(
+                f"operator {oper} on struct "
+                f"{self._kind_desc(a[1])} / {self._kind_desc(b[1])} "
+                "is not supported; compare fields individually")
         if a[1] == "const" and b[1] == "const" and oper in (
                 "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"):
             # 定数畳み込み（const / tune_ 同士）。i32 に収まる場合のみ。
@@ -2711,7 +3087,8 @@ class Codegen:
             idx = self.coerce(idx, "i32")
             r = self.fresh("gep")
             self.cur.emit(
-                f"  {r} = {self.gep_kw} {elem}, ptr {p[0]}, i32 {idx[0]}")
+                f"  {r} = {self.gep_kw} {llvm_of_kind(elem)}, "
+                f"ptr {p[0]}, i32 {idx[0]}")
             # 形前提の引き継ぎ: 定数オフセットなら残量が分かる。
             # 詰め物は実長の先にあるので、オフセット分だけ実長が減り、
             # 詰め物はそのまま（読み取り上限 size+padded は保存される）。
@@ -3015,6 +3392,8 @@ class Codegen:
     # vpbroadcastd / vbroadcastss 1命令に畳まれるため。
     @staticmethod
     def _kind_desc(kind):
+        if is_struct_kind(kind):
+            return struct_kind_name(kind)
         if is_vec(kind):
             elem, n = vec_parts(kind)
             return f"vec<{Codegen._kind_desc(elem)},{n}>"
@@ -3135,6 +3514,116 @@ class Codegen:
         self.ptr_scope_attrs[scope] = {"readonly"}
         self.ptr_extents[f"@{symbol}"] = (len(data), 0)
         return (f"@{symbol}", "ptr_u8", scope)
+
+    def gen_struct_lit(self, node):
+        """Point{1, 2} / Point{x: 1, y: 2} / Point{}（全0）。
+
+        insertvalue の連鎖になる（定数フィールドは LLVM が畳む。
+        ヒープ確保・初期化ランタイムは無い）。
+        """
+        sname, names = node.value
+        fields = self.struct_fields(sname)
+        kind = f"struct:{sname}"
+        if not node.args:
+            return ("zeroinitializer", kind, {})
+        if names is not None:
+            if len(names) != len(set(names)):
+                raise ValueError(
+                    f"struct literal {sname}{{...}} has a duplicate "
+                    "field")
+            by_name = dict(zip(names, node.args))
+            missing = [fn for fn, _ in fields if fn not in by_name]
+            extra = [n for n in names
+                     if n not in {fn for fn, _ in fields}]
+            if extra:
+                raise ValueError(
+                    f"struct {sname} has no field {extra[0]!r} "
+                    f"(fields: {', '.join(fn for fn, _ in fields)})")
+            if missing:
+                raise ValueError(
+                    f"struct literal {sname}{{...}} is missing "
+                    f"field(s): {', '.join(missing)} "
+                    f"(use {sname}{{}} for all-zero)")
+            arg_nodes = [by_name[fn] for fn, _ in fields]
+        else:
+            if len(node.args) != len(fields):
+                raise ValueError(
+                    f"struct literal {sname}{{...}} needs "
+                    f"{len(fields)} values "
+                    f"({', '.join(fn for fn, _ in fields)}), "
+                    f"got {len(node.args)}")
+            arg_nodes = node.args
+        cur = ("poison", kind, {})
+        for i, ((fname, fty), arg_node) in enumerate(
+                zip(fields, arg_nodes)):
+            v = self.gen_expr(arg_node)
+            v = self.convert_for_assignment(
+                f"{sname}.{fname}", v, arg_node, fty, decl=True)
+            r = self.fresh(sname.lower())
+            self.cur.emit(
+                f"  {r} = insertvalue {llvm_of_kind(kind)} {cur[0]}, "
+                f"{llvm_of_kind(v[1])} {v[0]}, {i}")
+            scopes = dict(cur[2])
+            if v[2] is not None:
+                scopes[fname] = v[2]
+            cur = (r, kind, scopes)
+        return cur
+
+    def assign_lvalue(self, lhs, val, rhs_node=None):
+        """左辺（var / field / index）へ値 val を入れる。
+
+        field は insertvalue で組み直して基底へ再帰代入する
+        （値型なのでコピーはレジスタ上の組み立てだけ。
+        pts[i].x = v は load -> insertvalue -> store）。
+        """
+        if lhs.op == "var":
+            if lhs.value.startswith("tune_") \
+                    and lhs.value[5:] in self.tune_knobs \
+                    or lhs.value in self.consts:
+                raise ValueError(
+                    f"cannot write to constant {lhs.value}")
+            val = self.convert_for_assignment(
+                lhs.value, val, rhs_node,
+                self.var_types.get(lhs.value))
+            self.env[lhs.value] = val
+            return
+        if lhs.op == "field":
+            base = self.gen_expr(lhs.args[0])
+            if not is_struct_kind(base[1]):
+                raise ValueError(
+                    f"field assignment .{lhs.value} on "
+                    f"{self._kind_desc(base[1])}, not a struct")
+            sname = struct_kind_name(base[1])
+            idx, fty = self.struct_field(sname, lhs.value)
+            val = self.convert_for_assignment(
+                f"{sname}.{lhs.value}", val, rhs_node, fty)
+            r = self.fresh(lhs.value + ".ins")
+            self.cur.emit(
+                f"  {r} = insertvalue {llvm_of_kind(base[1])} "
+                f"{base[0]}, {llvm_of_kind(val[1])} {val[0]}, {idx}")
+            scopes = dict(base[2]) if isinstance(base[2], dict) else {}
+            if val[2] is not None:
+                scopes[lhs.value] = val[2]
+            else:
+                scopes.pop(lhs.value, None)
+            self.assign_lvalue(lhs.args[0], (r, base[1], scopes),
+                               rhs_node)
+            return
+        if lhs.op == "index":
+            addr, elem, scope = self.gen_addr(lhs, write=True)
+            elem_ty = getattr(self, "_addr_elem_ty", None)
+            val = self.convert_for_assignment(
+                "element of " + self._expr_name(lhs), val,
+                rhs_node, elem_ty) if elem_ty is not None else \
+                self.coerce_checked(val, elem, rhs_node, None,
+                                    "store to array/pointer element")
+            sc, na = self.alias_meta(scope)
+            self.cur.emit(
+                f"  store {llvm_of_kind(elem)} {val[0]}, ptr {addr}, "
+                f"align {self.align_of_kind(elem)}, "
+                f"!alias.scope !{sc}, !noalias !{na}")
+            return
+        raise ValueError(f"cannot assign to {lhs.op}")
 
     def _variadic_arg_str(self, name, v):
         """可変長引数の C 既定昇格後の IR 引数文字列。"""
@@ -3520,8 +4009,13 @@ class Codegen:
                 out.add(s.value)
             elif s.op == "tuple_assign":
                 out.update(s.value)
-            elif s.op == "compound" and s.args[0].op == "var":
-                out.add(s.args[0].value)
+            elif s.op in ("compound", "field_assign"):
+                # p.x += 1 / p.x = v は p 自体の再代入（値型）
+                lhs = s.args[0]
+                while lhs.op == "field":
+                    lhs = lhs.args[0]
+                if lhs.op == "var":
+                    out.add(lhs.value)
             elif s.op == "swap":
                 out.update(s.value)
             elif s.op == "seq":
@@ -3604,6 +4098,13 @@ class Codegen:
         if decl:
             return val
         old = self.env.get(name)
+        if old is not None and (is_struct_kind(old[1])
+                                or is_struct_kind(val[1])) \
+                and old[1] != val[1]:
+            raise ValueError(
+                f"cannot assign {self._kind_desc(val[1])} to "
+                f"{name} of type {self._kind_desc(old[1])} "
+                "(structs only assign to the same struct type)")
         if old is not None and val[1] != old[1] and (
                 is_vec(old[1])
                 or (old[1] in ("float", "double") or old[1] in INT_KINDS)
@@ -3660,6 +4161,10 @@ class Codegen:
                 self.var_types.get(s.value))
             self.env[s.value] = val
             return
+        if s.op == "field_assign":
+            self.assign_lvalue(s.args[0], self.gen_expr(s.args[1]),
+                               s.args[1])
+            return
         if s.op == "tuple_assign":
             val = self.gen_expr(s.args[0])
             if val[1] != "pair_i64" or len(s.value) != 2:
@@ -3679,7 +4184,7 @@ class Codegen:
                 val = self.coerce_checked(
                     self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
                     "store to array/pointer element")
-            align = align_of(elem)
+            align = self.align_of_kind(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
                 f"  store {llvm_of_kind(elem)} {val[0]}, ptr {addr}, "
@@ -3702,10 +4207,15 @@ class Codegen:
                     self.trust_range(result[0], ty.lo, ty.hi,
                                      f"assign {lhs.value} in {self.fn_name}")
                 self.env[lhs.value] = result
+            elif lhs.op == "field":
+                # フィールドの型幅で回る（ラップ）。int<lo..hi>
+                # フィールドは assign_lvalue 側で範囲前提になる
+                result = self.coerce(result, cur_val[1])
+                self.assign_lvalue(lhs, result, rhs)
             else:
                 addr, elem, scope = self.gen_addr(lhs, write=True)
                 result = self.coerce(result, elem)
-                align = align_of(elem)
+                align = self.align_of_kind(elem)
                 sc, na = self.alias_meta(scope)
                 self.cur.emit(
                     f"  store {llvm_of_kind(elem)} {result[0]}, ptr {addr}, "
@@ -3872,7 +4382,8 @@ class Codegen:
                              f"assign {t.value} in {self.fn_name}")
         if decl_ty is not None:
             self.var_types[t.value] = decl_ty
-        self.env[t.value] = (r, k, None)
+        self.env[t.value] = (r, k, self.merge_scope(a[2], b[2])
+                             if is_struct_kind(k) else None)
 
     def gen_if(self, s):
         cond_node, then_stmts, else_stmts = s.args
@@ -3922,7 +4433,8 @@ class Codegen:
                     continue  # 片側でだけ定義された変数は持ち出さない
                 tv, ev = then_env[v], else_env[v]
                 if tv[0] == ev[0] and tv[1] == ev[1]:
-                    merged[v] = tv
+                    merged[v] = (tv[0], tv[1],
+                                 self.merge_scope(tv[2], ev[2]))
                     continue
                 if tv[1].startswith("ptr") or ev[1].startswith("ptr"):
                     k = tv[1]
@@ -3938,7 +4450,10 @@ class Codegen:
                 tv = self.coerce(tv, k)
                 self.cur = else_end
                 ev = self.coerce(ev, k)
-                scope = tv[2] if tv[2] == ev[2] else f"{self.fn_name}:{v}"
+                scope = self.merge_scope(tv[2], ev[2]) \
+                    if is_struct_kind(k) else (
+                        tv[2] if tv[2] == ev[2]
+                        else f"{self.fn_name}:{v}")
                 p = self.fresh(v + ".phi")
                 join_b.emit(
                     f"  {p} = phi {llvm_of_kind(k)} [ {tv[0]}, %{then_end.name} ], "
@@ -4333,6 +4848,10 @@ class Codegen:
         next_vals = {}
         for v in phi_vars:
             kind = phi_ssa[v][1]
+            if is_struct_kind(kind):
+                # 出口では初回値とループ後の値のどちらもありうる
+                phi_ssa[v] = (phi_ssa[v][0], kind, self.merge_scope(
+                    saved_env[v][2], self.env[v][2]))
             if kind.startswith("ptr"):
                 next_vals[v] = self.env[v][0]
             else:
@@ -4484,15 +5003,22 @@ class Codegen:
                             and s.value not in locals_:
                         fail_write([s.value])
                     locals_.add(s.value)
-                elif s.op == "compound":
+                elif s.op in ("compound", "field_assign"):
                     lhs = s.args[0]
-                    if lhs.op == "var":
-                        if lhs.value in outer and lhs.value not in locals_:
-                            fail_write([lhs.value])
-                        if lhs.value not in locals_:
+                    root = lhs
+                    while root.op == "field":
+                        root = root.args[0]
+                    if root.op == "var":
+                        # p.x += 1 / p.x = v は p への書き込み
+                        if root.value in outer \
+                                and root.value not in locals_:
+                            fail_write([root.value])
+                        if root.value not in locals_ \
+                                and root.value not in self.statics:
                             raise ValueError(
                                 "unknown variable(s) in @parallel loop: "
-                                + lhs.value)
+                                + root.value)
+                        walk_expr(lhs, locals_ | {root.value})
                     else:
                         walk_expr(lhs, locals_)
                     walk_expr(s.args[1], locals_)
@@ -4554,8 +5080,7 @@ class Codegen:
                              self.ptr_extents.get(ssa)))
         return captures
 
-    @staticmethod
-    def _ctx_layout(captures):
+    def _ctx_layout(self, captures):
         """コンテキスト構造体の型文字列とサイズ（64バイト境界にパディング）。"""
         fields = [(kind, llvm_of_kind(kind))
                   for _n, _s, kind, _sc, _e in captures]
@@ -4568,6 +5093,9 @@ class Codegen:
                 elem, n = vec_parts(kind)
                 size = align_of(elem) * n
                 align = align_of(kind)
+            elif is_struct_kind(kind):
+                size = self.size_of_kind(kind)
+                align = self.align_of_kind(kind)
             else:
                 size = align = align_of(kind)
             offset = (offset + align - 1) // align * align + size
@@ -4680,7 +5208,7 @@ class Codegen:
             field = self.fresh("par.field")
             fill_body.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
                            f"ptr {ctx}, i32 0, i32 {i}")
-            align = 8 if kind.startswith("ptr") else align_of(kind)
+            align = 8 if kind.startswith("ptr") else self.align_of_kind(kind)
             fill_body.emit(f"  store {llvm_of_kind(kind)} {ssa}, ptr {field}, "
                            f"align {align}")
         start_raw = self.fresh("par.start.raw")
@@ -4763,7 +5291,7 @@ class Codegen:
                 field = self.fresh("par.field")
                 entry.emit(f"  {field} = getelementptr inbounds {ctx_ty}, "
                            f"ptr %ctx, i32 0, i32 {i}")
-                align = 8 if kind.startswith("ptr") else align_of(kind)
+                align = 8 if kind.startswith("ptr") else self.align_of_kind(kind)
                 val = self.fresh(name)
                 entry.emit(f"  {val} = load {llvm_of_kind(kind)}, ptr {field}, "
                            f"align {align}")
@@ -5169,13 +5697,19 @@ finish:
         return names
 
     # ----- 関数・モジュール全体 -----
-    @staticmethod
-    def _type_has_fast(ty):
+    def _type_has_fast(self, ty, seen=None):
         if ty is None:
             return False
         if "fast" in ty.attrs:
             return True
-        return Codegen._type_has_fast(ty.elem)
+        if ty.kind == "struct":
+            seen = seen or set()
+            if ty.name in seen:
+                return False   # ptr 経由の自己参照で止まる
+            seen.add(ty.name)
+            return any(self._type_has_fast(fty, seen)
+                       for _fn, fty in self.structs.get(ty.name, []))
+        return self._type_has_fast(ty.elem, seen)
 
     def _body_has_fast(self, body):
         def walk(x):
@@ -5268,7 +5802,7 @@ finish:
                         attrs.append(a)
                 if size is not None and size + padded > 0:
                     # 実長+詰め物まで読める前提をそのまま渡す
-                    nbytes = (size + padded) * align_of(elem_kind)
+                    nbytes = (size + padded) * self.size_of_kind(elem_kind)
                     if "nonnull" in pty.attrs:
                         attrs.append(f"dereferenceable({nbytes})")
                     else:
@@ -5454,7 +5988,7 @@ finish:
                     elem_kind = ptr_kind_of(
                         pty, self.simd_bits, self.tune_values,
                         self.consts).removeprefix("ptr_")
-                    nbytes = (size + padded) * align_of(elem_kind)
+                    nbytes = (size + padded) * self.size_of_kind(elem_kind)
                     if "nonnull" in pty.attrs:
                         attrs.append(f"dereferenceable({nbytes})")
                     else:
@@ -5752,7 +6286,7 @@ def dsr_header_text(fns, src_name):
     """変換した .dsr の extern "C" 宣言ヘッダーを作る。
 
     定義済み関数だけを宣言する（extern fn は C 側の関数なので出さない。
-    main は入口なので出さない）。vec/array を境界に持つ関数は
+    main は入口なので出さない）。vec/array/struct を境界に持つ関数は
     C で宣言できないので、コメントで理由を残して飛ばす。
     """
     lines = [
@@ -5782,7 +6316,7 @@ def dsr_header_text(fns, src_name):
             param_cs.append(f"{pc} {pname}")
         if not ok:
             lines.append(
-                f"/* {name}: skipped (vec/array at the boundary "
+                f"/* {name}: skipped (vec/array/struct at the boundary "
                 f"cannot be declared in C) */")
             continue
         lines.append(
