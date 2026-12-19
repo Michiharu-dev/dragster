@@ -5,6 +5,9 @@
   型注釈付き宣言・タプル代入）が全てコンパイルエラーになること
 - 本体ローカルの宣言・タプル代入は正常にコンパイルできること
 - @parallel から呼ばれる関数の static が thread_local になること
+- static array バッファ名の decay（ptr 引数・代入・戻り値・vload・
+  extern・@parallel 内・構造体/2次元配列、size 前提照合、--check
+  境界、全体/行 alias scope、バッファ名への代入・シャドウのエラー）
 - --check 前提検査モードが違反で abort し、正常系を通すこと
 - fork 後も @parallel が動くこと（プール初期化リセット）
 - 小さい @parallel ループを間を空けながら100万回呼んでも固まらないこと
@@ -201,6 +204,143 @@ if "@seq_static.buf = internal global" in ir:
 else:
     FAILED.append("shared static")
     print("FAIL: seq_static.buf should stay shared global")
+
+# --- static array バッファ名の decay（ptr 引数へそのまま渡せる） ---
+_DECAY_SRC = """
+struct Point { x: i32, y: i32 }
+extern fn ext_sum(p: ptr<f32>, n: i32) -> f32
+fn fill(p: ptr<f32, mut, size=4>, n: i32) -> void {
+    for i in 0..n { p[i] = 1.0 }
+}
+fn fill_pt(p: ptr<Point, mut>) -> void { p[1].x = 10 }
+fn fill_row(p: ptr<i32, mut, size=4>) -> void { p[3] = 7 }
+fn decay() -> f32 {
+    static buf: array<f32, 4>
+    static pts: array<Point, 4>
+    static grid: array<array<i32, 4>, 2>
+    fill(buf, 4)                    // mut 引数へ
+    q: ptr<f32, mut> = buf         // ptr 変数へ
+    p = buf                         // 型注釈なし代入
+    p[0] = 2.0
+    fill_pt(pts)                    // 構造体配列
+    fill_row(grid)                  // 2次元は葉要素へのフラット ptr
+    fill_row(grid[1])               // 行ポインタ（従来形）
+    s: f32 = ext_sum(buf, 4)        // extern 境界
+    return buf[0] + q[1] + f32(pts[1].x + grid[0][3] + grid[1][3]) + s
+}
+fn decay_ptr() -> ptr<f32, mut> {
+    static buf: array<f32, 4>
+    return buf                      // 戻り値
+}
+fn decay_vload() -> f32<fast> {
+    static buf: array<f32<fast>, 64>
+    buf[0] = 3.0
+    return hsum(vload(buf, 0))      // vload 第1引数
+}
+fn decay_parallel() -> f32 {
+    static buf: array<f32, 64>
+    @parallel
+    for i in 0..64 { fill(buf, 4) }
+    return buf[0]
+}
+"""
+_ir = expect_ok("static array decays to ptr argument", _DECAY_SRC)
+if "call void @fill(ptr @decay.buf" in _ir:
+    print("ok: decay passes the global address directly (no gep)")
+else:
+    FAILED.append("decay IR shape")
+    print("FAIL decay IR shape: no direct @decay.buf call")
+expect_ok("static array decay check mode", _DECAY_SRC, check=True)
+# 形前提: 実長より大きい size 要求は全体・行ともコンパイルエラー
+expect_error("static decay size premise too big",
+             "fn f(p: ptr<f32, mut, size=8>) -> void { p[7] = 1.0 }\n"
+             "fn u() -> f32 { static b: array<f32, 4>\n"
+             "    f(b)\n    return b[0] }\n")
+expect_error("static row size premise too big",
+             "fn f(p: ptr<i32, mut, size=8>) -> void { p[7] = 1 }\n"
+             "fn u() -> i32 { static b: array<array<i32, 4>, 2>\n"
+             "    f(b[1])\n    return b[1][0] }\n")
+# --check: decay 経由の添字も実長で境界検査される
+_ir = expect_ok("static decay index checked",
+                "fn u(i: int<0..16>) -> f32 {\n"
+                "    static b: array<f32, 4>\n"
+                "    p = b\n"
+                "    return p[i]\n}\n", check=True)
+if "ptr index (size=4, padded=0)" in _ir:
+    print("ok: decay extent feeds --check bounds")
+else:
+    FAILED.append("decay check extent")
+    print("FAIL decay check extent: no bounds check in IR")
+# 全体 scope と行 scope は重なるので互いに noalias にしない
+_ir = expect_ok("static whole/row alias scopes",
+                "fn u() -> i32 {\n"
+                "    static b: array<array<i32, 4>, 2>\n"
+                "    p = b\n"
+                "    p[0] = 7\n"
+                "    b[0][1] = p[4]\n"
+                "    return b[1][0] + p[0]\n}\n")
+_scope_ids = dict(re.findall(
+    r'!(\d+) = distinct !\{!\d+, !\d+, !"u:(b(?:\[\d+\])?)"\}', _ir))
+_scope_ids = {v: k for k, v in _scope_ids.items()}
+_noalias_of = {}
+for _m in re.finditer(
+        r"!alias\.scope !(\d+), !noalias !(\d+)", _ir):
+    _noalias_of.setdefault(_m.group(1), _m.group(2))
+_lists = dict(re.findall(r"!(\d+) = !\{([^}]*)\}", _ir))
+def _noalias_names(scope_name):
+    sid = _scope_ids.get(scope_name)
+    for list_id, members in _lists.items():
+        if members.strip() == f"!{sid}":
+            na = _noalias_of.get(list_id)
+            return {n for n, i in _scope_ids.items()
+                    if f"!{i}" in _lists.get(na, "")}
+    return set()
+if "b[0]" not in _noalias_names("b") \
+        and "b" not in _noalias_names("b[0]") \
+        and "b[1]" in _noalias_names("b[0]"):
+    print("ok: whole/row scopes alias, sibling rows noalias")
+else:
+    FAILED.append("whole/row alias scope")
+    print(f"FAIL whole/row alias scope: {_scope_ids} {_lists}")
+# バッファ名への代入・シャドウはエラー（buf[i] と buf の食い違い防止）
+for _name, _src in [
+    ("assign to static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    b = b\n    return b[0] }\n"),
+    ("decl shadows static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    b: f32 = 1.0\n    return b }\n"),
+    ("compound on static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    b += 1\n    return b[0] }\n"),
+    ("swap static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    p = b\n    swap(b, p)\n    return b[0] }\n"),
+    ("branchless assign to static buffer",
+     "fn u(c: i32) -> f32 { static b: array<f32, 4>\n"
+     "    @branchless\n"
+     "    if c > 0 { b = b } else { b = b }\n"
+     "    return b[0] }\n"),
+    ("param shadows static buffer",
+     "fn u(b: f32) -> f32 { static b: array<f32, 4>\n"
+     "    return b }\n"),
+    ("loop var shadows static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    s: f32 = 0.0\n"
+     "    for b in 0..4 { s += 1.0 }\n"
+     "    return s + b[0] }\n"),
+    ("soa static has no decay value",
+     "struct P { x: f32 }\n"
+     "fn f(p: ptr<f32, mut>) -> void {}\n"
+     "fn u() -> f32 { static b: soa<P, 4>\n"
+     "    f(b)\n    return b[0].x }\n"),
+    ("scalar static has no decay value",
+     "fn u() -> i32 { static x: i32\n    return x }\n"),
+    ("duplicate static buffer",
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    static b: array<f32, 4>\n    return b[0] }\n"),
+]:
+    expect_error(_name, _src)
 
 # --- @tune つまみと target 属性 ---
 TUNE_SRC = """
@@ -3124,6 +3264,64 @@ if os.path.exists(_CLANG_S):
             FAILED.append("soa.dsr example")
             print(f"FAIL soa.dsr example rc={r.returncode} "
                   f"out={r.stdout} err={r.stderr}")
+
+
+# static array decay の実行時値（通常/--check）と境界外の --check 検査
+if os.path.exists(_CLANG_S):
+    _decay_main = """
+fn fill(p: ptr<f32, mut>, n: i32) -> void {
+    for i in 0..n { p[i] = f32(i + 1) }
+}
+fn main() -> i32 {
+    static buf: array<f32, 4>
+    static grid: array<array<i32, 4>, 2>
+    fill(buf, 4)
+    p = grid
+    p[5] = 30
+    grid[1][2] = 12
+    return i32(buf[0] + buf[3]) + grid[1][1] + p[6]
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "decay.ll")
+            exe = os.path.join(td, "decay")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_decay_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"decay link check={check}")
+                print(f"FAIL decay link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # (1+4) + 30 + 12 = 47
+            if r.returncode != 47:
+                FAILED.append(f"decay run check={check}")
+                print(f"FAIL decay run check={check} rc={r.returncode}")
+            else:
+                print(f"ok: static decay runtime values check={check}")
+        _oob_src = ("fn main() -> i32 {\n"
+                    "    static b: array<f32, 4>\n"
+                    "    p = b\n"
+                    "    p[4] = 1.0\n"
+                    "    return i32(p[4])\n"
+                    "}\n")
+        ll = os.path.join(td, "decay_oob.ll")
+        exe = os.path.join(td, "decay_oob")
+        with open(ll, "w") as _f:
+            _f.write(compile_src(_oob_src, check=True))
+        r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                           capture_output=True, text=True)
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60) if r.returncode == 0 else r
+        if r.returncode != 0 and "check failed" in r.stderr:
+            print("ok: decay index checked in --check")
+        else:
+            FAILED.append("decay oob check")
+            print(f"FAIL decay oob check rc={r.returncode} "
+                  f"err={r.stderr}")
 
 
 if FAILED:

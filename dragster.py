@@ -1961,6 +1961,45 @@ class Codegen:
     def type_size(self, ty):
         return resolve_size(ty.size, self.tune_values, self.consts)
 
+    def _is_static_buffer(self, name):
+        """static array / soa バッファ名か（代入・シャドウ禁止用）。
+
+        バッファ名は decay ポインタ（array）か添字アクセス専用
+        （soa）なので、同名のローカルで覆うと buf[i] と buf の
+        指す先が食い違う。スカラー static の従来挙動は触らない。
+        """
+        ty = self.statics.get(name)
+        return ty is not None and ty.kind in ("array", "soa")
+
+    def _array_leaf_count(self, ty):
+        """array 型の葉要素の総数（2次元なら行数×列数）。"""
+        total = 1
+        while ty.kind == "array":
+            total *= self.type_size(ty)
+            ty = ty.elem
+        return total
+
+    def _static_array_decay(self, name):
+        """static array バッファ名そのものの値: 先頭要素への ptr。
+
+        C の配列 decay と同じで、アドレスはグローバルそのもの
+        （命令は増えない）。2次元バッファは行ポインタ buf[i] と
+        同じく葉要素へのフラットな ptr になる。alias scope は
+        直接添字 buf[i] と同じ fn:buf（同じメモリを指すので
+        互いに noalias にはならない）。形前提の照合と --check の
+        境界検査のため、葉要素の総数を extent として登録する
+        （文字列リテラルと同じ扱い）。array でない static は None。
+        """
+        ty = self.statics.get(name)
+        if ty is None or ty.kind != "array":
+            return None
+        ssa = f"@{self.static_symbols[name]}"
+        self.ptr_extents[ssa] = (self._array_leaf_count(ty), 0)
+        kind = ptr_kind_of(Type("ptr", elem=leaf_type(ty)),
+                           self.simd_bits, self.tune_values,
+                           self.consts)
+        return (ssa, kind, f"{self.fn_name}:{name}")
+
     # ----- struct（値型。LLVM 名前付き構造体型にそのまま落ちる） -----
     def _validate_struct_field(self, sname, fname, fty):
         if fty.kind == "soa":
@@ -2112,7 +2151,18 @@ class Codegen:
                 lambda mid, n=n: f'distinct !{{!{mid}, !{domain}, !"{n}"}}')
 
         scope_list = self.meta(f"!{{!{scope(self_name)}}}")
-        others = [scope(n) for n in self.scope_names if n != self_name]
+        # 親子関係の scope（静的バッファ全体 fn:buf と行 fn:buf[0]、
+        # soa 全体とフィールド fn:ps.x 等）は重なりうるので
+        # noalias に含めない。兄弟（buf[0] と buf[1]、ps.x と
+        # ps.y）は従来通り互いに noalias。
+        def related(n):
+            if not isinstance(self_name, str):
+                return n == self_name
+            return n == self_name or n.startswith(
+                (self_name + "[", self_name + ".")) \
+                or self_name.startswith((n + "[", n + "."))
+        others = [scope(n) for n in self.scope_names
+                  if not related(n)]
         noalias = self.meta("!{" + ", ".join(f"!{o}" for o in others) + "}")
         return scope_list, noalias
 
@@ -2146,7 +2196,16 @@ class Codegen:
         if not isinstance(node, Node):
             return None
         if node.op == "var":
-            return self.var_types.get(node.value)
+            ty = self.var_types.get(node.value)
+            if ty is not None:
+                return ty
+            # static array バッファ名は先頭要素への書き込み可 ptr
+            # （decay。readonly 前提の格下げ判定に使う）
+            sty = self.statics.get(node.value)
+            if sty is not None and sty.kind == "array":
+                return Type("ptr", attrs=["mut"],
+                            elem=leaf_type(sty))
+            return None
         if node.op == "field":
             base_ty = self.expr_type(node.args[0])
             if base_ty is not None and base_ty.kind == "struct" \
@@ -2979,11 +3038,21 @@ class Codegen:
             return self.gen_string_literal(node)
         if op == "var":
             if node.value not in self.env:
-                if node.value in self.statics and \
-                        self.statics[node.value].kind == "soa":
+                # static array バッファ名は先頭要素への ptr に
+                # decay する（ptr 引数・代入・return・vload 等へ
+                # そのまま渡せる）
+                decay = self._static_array_decay(node.value)
+                if decay is not None:
+                    return decay
+                if node.value in self.statics:
+                    if self.statics[node.value].kind == "soa":
+                        raise ValueError(
+                            f"soa static {node.value} has no value; "
+                            f"access {node.value}[i].field")
                     raise ValueError(
-                        f"soa static {node.value} has no value; "
-                        f"access {node.value}[i].field")
+                        f"static {node.value} has no value; only "
+                        "static array<...> buffers decay to a "
+                        "pointer")
                 raise ValueError(f"unknown variable {node.value!r} "
                                  f"in {self.fn_name}")
             return self.env[node.value]
@@ -3028,7 +3097,13 @@ class Codegen:
                 leaf = leaf_type(ty)
                 if leaf.kind == "int":
                     self.range_by_scope[scope] = (leaf.lo, leaf.hi)
-                return (r, f"ptr_{self.kind_of(leaf)}", scope)
+                # 行の残り要素数（size 前提の照合と --check の
+                # 境界検査用。全体 decay の extent と同じ扱い）
+                self.ptr_extents[r] = (
+                    self._array_leaf_count(ty.elem), 0)
+                return (r, ptr_kind_of(
+                    Type("ptr", elem=leaf), self.simd_bits,
+                    self.tune_values, self.consts), scope)
             addr, elem, scope = self.gen_addr(node)
             val = self.fresh("ld")
             self.cur.emit(f"  {val} = load {llvm_of_kind(elem)}, ptr {addr}"
@@ -3736,6 +3811,11 @@ class Codegen:
                     or lhs.value in self.consts:
                 raise ValueError(
                     f"cannot write to constant {lhs.value}")
+            if self._is_static_buffer(lhs.value):
+                raise ValueError(
+                    f"cannot assign to static buffer {lhs.value} "
+                    f"(write elements with {lhs.value}[i] = ...; "
+                    "the name itself is the decayed pointer)")
             val = self.convert_for_assignment(
                 lhs.value, val, rhs_node,
                 self.var_types.get(lhs.value))
@@ -4331,6 +4411,11 @@ class Codegen:
             if w in self.consts:
                 raise ValueError(
                     f"cannot write to const {w} (compile-time constant)")
+            if self._is_static_buffer(w):
+                raise ValueError(
+                    f"cannot assign to static buffer {w} "
+                    f"(write elements with {w}[i] = ...; "
+                    "the name itself is the decayed pointer)")
         if s.op == "static":
             # グローバルは gen_function 冒頭で宣言済み（関数名で名前空間を分ける）
             return
@@ -4500,6 +4585,11 @@ class Codegen:
         if t.value.startswith("tune_") and t.value[5:] in self.tune_knobs \
                 or t.value in self.consts:
             raise ValueError(f"cannot write to constant {t.value}")
+        if self._is_static_buffer(t.value):
+            raise ValueError(
+                f"cannot assign to static buffer {t.value} "
+                f"(write elements with {t.value}[i] = ...; "
+                "the name itself is the decayed pointer)")
         # 宣言型はどちらかの辺の decl、無ければ既存の型注釈。
         # 両辺とも decl で型が違うと変数の型が定まらないのでエラー。
         decl_tys = [st.args[0] for st in (t, e)
@@ -4919,6 +5009,10 @@ class Codegen:
         if var in self.consts:
             raise ValueError(
                 f"loop variable {var} collides with const {var}")
+        if self._is_static_buffer(var):
+            raise ValueError(
+                f"loop variable {var} collides with "
+                f"static buffer {var}")
         if any(a == "parallel" for a, *_ in anns):
             if has_acc or multiple:
                 raise ValueError(
@@ -5951,6 +6045,16 @@ finish:
         for s in body:
             if s.op == "static":
                 ty = s.args[0]
+                if s.value in self.statics:
+                    raise ValueError(
+                        f"duplicate static {s.value} in {name}")
+                if ty.kind in ("array", "soa") and (
+                        s.value in self.consts
+                        or s.value.startswith("tune_")
+                        and s.value[5:] in self.tune_knobs):
+                    raise ValueError(
+                        f"static buffer {s.value} in {name} "
+                        "collides with a compile-time constant")
                 self.statics[s.value] = ty
                 symbol = f"{name}.{s.value}"
                 self.static_symbols[s.value] = symbol
@@ -5979,6 +6083,10 @@ finish:
             if pname in self.consts:
                 raise ValueError(
                     f"parameter {pname} of {name} collides with const")
+            if self._is_static_buffer(pname):
+                raise ValueError(
+                    f"parameter {pname} of {name} collides with "
+                    f"static buffer {pname}")
             self.var_types[pname] = pty
             if pty.kind == "ptr":
                 # 形前提の検証は本番/検査の両方で行う（タイポ検出）
