@@ -1,0 +1,22 @@
+// soa<Particle, N> の最小例: 書き味は構造体配列 ps[i].x のまま、
+// 格納だけフィールド別配列へ転置する配置宣言（static格納専用）。
+//   dragster -o soa_demo examples/soa.dsr && ./soa_demo
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+struct Particle { x: f32<fast>, y: f32<fast>, vx: f32<fast>, vy: f32<fast> }
+
+fn main() -> i32 {
+    static ps: soa<Particle, 1024>
+    for i in 0..1024 {
+        ps[i] = Particle{f32(i), f32(i) * 2.0, 1.0, 0.5}
+    }
+    @simd
+    for i in 0..1024 {
+        ps[i].x += ps[i].vx
+        ps[i].y += ps[i].vy
+    }
+    p: Particle = ps[10]
+    printf("ps[10]=(%f,%f) v=(%f,%f)\n",
+           f64(p.x), f64(p.y), f64(p.vx), f64(p.vy))
+    return 0
+}

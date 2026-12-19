@@ -336,7 +336,7 @@ def _loc(file, line):
 # ---------- AST ----------
 @dataclass
 class Type:
-    kind: str                      # 'int'|'u64'|'f32'|'f64'|'ptr'|'array'|'void'|'struct'
+    kind: str                      # 'int'|'u64'|'f32'|'f64'|'ptr'|'array'|'void'|'struct'|'soa'
     lo: int = 0
     hi: int = 0                    # int<lo..hi>（両端含む）
     attrs: list = field(default_factory=list)   # ptr<...>/f32<fast> の前提
@@ -877,7 +877,7 @@ class Parser:
             if self.accept("<"):
                 if self.peek().text in ("int", "u64", "f32", "f64", "array",
                                         "i8", "u8", "i16", "u16", "i32",
-                                        "u32", "ptr") \
+                                        "u32", "ptr", "soa") \
                         or self.peek().text in self.struct_names:
                     elem = self.parse_type()
                     if self.peek().text in (">", ">>"):
@@ -895,6 +895,21 @@ class Parser:
                         break
                 self.expect_gt()
             return Type("ptr", attrs=attrs, elem=elem)
+        if t.text == "soa":
+            # soa<Particle, 65536>: 構造体配列をフィールド別配列へ
+            # 転置して格納する配置宣言。書き味は ps[i].x のまま。
+            # 試作段階では static 格納専用（引数・戻り値・ローカル
+            # 変数・ptr要素には置けない。生成側で案内付きエラー）。
+            self.expect("<")
+            elem = self.parse_type()
+            if elem.kind != "struct":
+                raise self.error(
+                    "soa element must be a struct type "
+                    f"(soa<Struct, N>), got {elem.kind}", t)
+            self.expect(",")
+            size = self.parse_size_expr((">",))
+            self.expect_gt()
+            return Type("soa", elem=elem, size=size)
         if t.text == "array":
             # array<f32,1024> / array<f32,IN>（const名、生成側で解決）
             self.expect("<")
@@ -937,7 +952,8 @@ class Parser:
         name_tok = self.next()
         name = name_tok.text
         loc = _loc(struct_tok.file, struct_tok.line)
-        if name_tok.kind != "ident" or is_builtin(name):
+        if name_tok.kind != "ident" or is_builtin(name) \
+                or name in ("soa", "array", "vec", "ptr"):
             raise self.error(f"bad struct name {name!r}", name_tok)
         if name in self.structs:
             raise SyntaxError(
@@ -1482,6 +1498,11 @@ def struct_kind_name(k):
 
 
 def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
+    if ty.kind == "soa":
+        raise ValueError(
+            "soa<Struct, N> is a storage layout, not a value type; "
+            "declare it as static (static ps: soa<Particle, N>) "
+            "and access ps[i].field")
     if ty.kind == "struct":
         return f"struct:{ty.name}"
     if ty.kind == "vec":
@@ -1503,6 +1524,10 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
 
 
 def llvm_type(ty, simd_bits=512, tune_values=None, consts=None):
+    if ty.kind == "soa":
+        raise ValueError(
+            "soa<Struct, N> needs the struct definition to lay out "
+            "field arrays; it is only supported as static storage")
     if ty.kind == "struct":
         return f"%struct.{ty.name}"
     if ty.kind == "array":
@@ -1856,14 +1881,92 @@ class Codegen:
                             self.consts)
 
     def llvm_type_of(self, ty):
+        if ty.kind == "soa":
+            # { [Npad x x型], [Npad x y型], ... } フィールド別配列。
+            # 各配列は64B境界まで詰める（先頭以外も64B整列を保ち、
+            # ベクトル化と偽共有回避を配置側で保証する）。
+            fields = self._soa_fields(ty)
+            n = self.type_size(ty)
+            inner = ", ".join(
+                f"[{self._soa_padded(fty, n)} x "
+                f"{self.llvm_type_of(fty)}]"
+                for _fn, fty in fields)
+            return "{ " + inner + " }"
         return llvm_type(ty, self.simd_bits, self.tune_values,
                          self.consts)
+
+    # ----- soa<Struct, N>（配置宣言。static格納専用の試作） -----
+    def _soa_fields(self, ty):
+        """soa型の検証とフィールド一覧。スカラーフィールドのみ。"""
+        if ty.elem is None or ty.elem.kind != "struct":
+            raise ValueError("soa element must be a struct type")
+        fields = self.struct_fields(ty.elem.name)
+        n = self.type_size(ty)
+        if n <= 0:
+            raise ValueError(f"soa size must be positive, got {n}")
+        for fname, fty in fields:
+            if fty.kind not in ("int", "u64", "f32", "f64",
+                                "i8", "u8", "i16", "u16", "i32", "u32"):
+                raise ValueError(
+                    f"soa<{ty.elem.name}, N> field {fname}: "
+                    f"{fty.kind} fields are not supported yet "
+                    "(scalar fields only; nested struct / vec / ptr "
+                    "fields stay in array<Struct, N>)")
+        return fields
+
+    def _soa_padded(self, fty, n):
+        """フィールド配列の要素数（64B境界まで詰めた長さ）。"""
+        esz = self.size_of_type(fty)
+        return ((n * esz + 63) // 64 * 64) // esz
+
+    def _soa_static(self, node):
+        """indexノードが static soa への添字なら (名前, Type, idxノード)。"""
+        if node is None or node.op != "index":
+            return None
+        base = node.args[0]
+        if base.op != "var" or base.value not in self.statics:
+            return None
+        ty = self.statics[base.value]
+        if ty.kind != "soa":
+            return None
+        return base.value, ty, node.args[1]
+
+    def _soa_field_addr(self, name, ty, idx_ssa, fname):
+        """(addr, elem_kind, scope, field_type) フィールド配列の要素。"""
+        fields = self._soa_fields(ty)
+        for fi, (fn, fty) in enumerate(fields):
+            if fn == fname:
+                break
+        else:
+            known = ", ".join(fn for fn, _ in fields)
+            raise ValueError(
+                f"struct {ty.elem.name} has no field {fname!r} "
+                f"(fields: {known})")
+        gep = self.fresh("soa." + fname)
+        self.cur.emit(
+            f"  {gep} = {self.gep_kw} {self.llvm_type_of(ty)}, "
+            f"ptr @{self.static_symbols[name]}, i64 0, i32 {fi}, "
+            f"i32 {idx_ssa}")
+        # フィールドごとに別alias scope: x配列とvx配列は重ならない
+        # ことが型から分かるので、そのままnoalias宣言に落とす。
+        return gep, self.kind_of(fty), f"{self.fn_name}:{name}.{fname}", fty
+
+    def _soa_index(self, name, ty, idx_node):
+        idx = self.coerce_checked(
+            self.gen_expr(idx_node), "i32", idx_node, None,
+            "index")[0]
+        self.check_index(idx, self.type_size(ty), f"static {name}")
+        return idx
 
     def type_size(self, ty):
         return resolve_size(ty.size, self.tune_values, self.consts)
 
     # ----- struct（値型。LLVM 名前付き構造体型にそのまま落ちる） -----
     def _validate_struct_field(self, sname, fname, fty):
+        if fty.kind == "soa":
+            raise ValueError(
+                f"struct {sname} field {fname}: soa is a storage "
+                "layout, not a field type; declare it as static")
         if fty.kind == "array":
             raise ValueError(
                 f"struct {sname} field {fname}: array fields are "
@@ -1926,6 +2029,8 @@ class Codegen:
         return align_of(kind)
 
     def align_of_type(self, ty):
+        if ty.kind == "soa":
+            return 64
         if ty.kind == "struct":
             return self.align_of_kind(f"struct:{ty.name}")
         if ty.kind == "array":
@@ -1950,6 +2055,11 @@ class Codegen:
         return align_of(kind)
 
     def size_of_type(self, ty):
+        if ty.kind == "soa":
+            n = self.type_size(ty)
+            return sum(self._soa_padded(fty, n)
+                       * self.size_of_type(fty)
+                       for _fn, fty in self._soa_fields(ty))
         if ty.kind == "array":
             return self.size_of_type(ty.elem) * self.type_size(ty)
         if ty.kind == "struct":
@@ -2044,6 +2154,9 @@ class Codegen:
                 return self.struct_field(base_ty.name, node.value)[1]
             return None
         if node.op == "index":
+            soa = self._soa_static(node)
+            if soa is not None:
+                return soa[1].elem
             base_ty = self.expr_type(node.args[0])
             if base_ty is not None and base_ty.kind in ("ptr", "array"):
                 return base_ty.elem
@@ -2087,6 +2200,8 @@ class Codegen:
             base = node.args[0]
             if base.op == "var":
                 if base.value in self.statics:
+                    if self.statics[base.value].kind == "soa":
+                        return None
                     return self.type_range(
                         leaf_type(self.statics[base.value]))
                 ty = self.var_types.get(base.value)
@@ -2864,11 +2979,37 @@ class Codegen:
             return self.gen_string_literal(node)
         if op == "var":
             if node.value not in self.env:
+                if node.value in self.statics and \
+                        self.statics[node.value].kind == "soa":
+                    raise ValueError(
+                        f"soa static {node.value} has no value; "
+                        f"access {node.value}[i].field")
                 raise ValueError(f"unknown variable {node.value!r} "
                                  f"in {self.fn_name}")
             return self.env[node.value]
         if op == "index":
             base, idx_node = node.args
+            soa = self._soa_static(node)
+            if soa is not None:
+                # ps[i] 全体読み: フィールド配列から集めて値型に戻す
+                name, ty, _idx_node = soa
+                idx = self._soa_index(name, ty, idx_node)
+                kind = f"struct:{ty.elem.name}"
+                cur = ("poison", kind, {})
+                for fi, (fname, fty) in enumerate(
+                        self._soa_fields(ty)):
+                    addr, elem, scope, _fty = self._soa_field_addr(
+                        name, ty, idx, fname)
+                    val = self.fresh("soa.ld." + fname)
+                    self.cur.emit(
+                        f"  {val} = load {llvm_of_kind(elem)}, "
+                        f"ptr {addr}{self.load_meta(elem, scope)}")
+                    r = self.fresh(ty.elem.name.lower())
+                    self.cur.emit(
+                        f"  {r} = insertvalue {llvm_of_kind(kind)} "
+                        f"{cur[0]}, {llvm_of_kind(elem)} {val}, {fi}")
+                    cur = (r, kind, {})
+                return cur
             # 静的2次元バッファの行ポインタ: buf[0] / Peq[txt[i]]
             if base.op == "var" and base.value in self.statics \
                     and self.statics[base.value].elem.kind == "array":
@@ -2894,6 +3035,19 @@ class Codegen:
                           f"{self.load_meta(elem, scope)}")
             return (val, elem, scope)
         if op == "field":
+            soa = self._soa_static(node.args[0])
+            if soa is not None:
+                # ps[i].x: 転置先のx配列を直接読む（構造体を
+                # 組み立てない。ベクトル化はSoAそのものになる）
+                name, ty, idx_node = soa
+                idx = self._soa_index(name, ty, idx_node)
+                addr, elem, scope, _fty = self._soa_field_addr(
+                    name, ty, idx, node.value)
+                val = self.fresh("soa.ld." + node.value)
+                self.cur.emit(
+                    f"  {val} = load {llvm_of_kind(elem)}, "
+                    f"ptr {addr}{self.load_meta(elem, scope)}")
+                return (val, elem, scope)
             base = self.gen_expr(node.args[0])
             if base[1].startswith("ptr_") and is_struct_kind(
                     base[1][len("ptr_"):]):
@@ -3588,6 +3742,21 @@ class Codegen:
             self.env[lhs.value] = val
             return
         if lhs.op == "field":
+            soa = self._soa_static(lhs.args[0])
+            if soa is not None:
+                # ps[i].x = v: x配列へ直接store
+                name, ty, idx_node = soa
+                idx = self._soa_index(name, ty, idx_node)
+                addr, elem, scope, fty = self._soa_field_addr(
+                    name, ty, idx, lhs.value)
+                val = self.convert_for_assignment(
+                    f"{ty.elem.name}.{lhs.value}", val, rhs_node, fty)
+                sc, na = self.alias_meta(scope)
+                self.cur.emit(
+                    f"  store {llvm_of_kind(elem)} {val[0]}, "
+                    f"ptr {addr}, align {self.align_of_kind(elem)}, "
+                    f"!alias.scope !{sc}, !noalias !{na}")
+                return
             base = self.gen_expr(lhs.args[0])
             if not is_struct_kind(base[1]):
                 raise ValueError(
@@ -3610,6 +3779,32 @@ class Codegen:
                                rhs_node)
             return
         if lhs.op == "index":
+            soa = self._soa_static(lhs)
+            if soa is not None:
+                # ps[i] = Particle{...}: フィールド配列へ散らしてstore
+                name, ty, idx_node = soa
+                kind = f"struct:{ty.elem.name}"
+                if val[1] != kind:
+                    raise ValueError(
+                        f"cannot assign {self._kind_desc(val[1])} to "
+                        f"{name}[i] of type {ty.elem.name} "
+                        "(structs only assign to the same struct type)")
+                idx = self._soa_index(name, ty, idx_node)
+                for fi, (fname, fty) in enumerate(
+                        self._soa_fields(ty)):
+                    addr, elem, scope, _fty = self._soa_field_addr(
+                        name, ty, idx, fname)
+                    fv = self.fresh("soa.st." + fname)
+                    self.cur.emit(
+                        f"  {fv} = extractvalue {llvm_of_kind(kind)} "
+                        f"{val[0]}, {fi}")
+                    sc, na = self.alias_meta(scope)
+                    self.cur.emit(
+                        f"  store {llvm_of_kind(elem)} {fv}, "
+                        f"ptr {addr}, "
+                        f"align {self.align_of_kind(elem)}, "
+                        f"!alias.scope !{sc}, !noalias !{na}")
+                return
             addr, elem, scope = self.gen_addr(lhs, write=True)
             elem_ty = getattr(self, "_addr_elem_ty", None)
             val = self.convert_for_assignment(
@@ -4173,6 +4368,10 @@ class Codegen:
             self.env[s.value[1]] = (val[0][1], "i64", None)
             return
         if s.op == "store":
+            if self._soa_static(s.args[0]) is not None:
+                self.assign_lvalue(s.args[0],
+                                   self.gen_expr(s.args[1]), s.args[1])
+                return
             addr, elem, scope = self.gen_addr(s.args[0], write=True)
             elem_ty = getattr(self, "_addr_elem_ty", None)
             if elem_ty is not None and elem_ty.kind == "ptr":
@@ -5675,6 +5874,12 @@ finish:
         for s in body:
             if s.op == "static":
                 add(s.value)
+                ty = s.args[0]
+                if ty.kind == "soa" and ty.elem is not None \
+                        and ty.elem.name in self.structs:
+                    # フィールド配列ごとに別scope（互いにnoalias）
+                    for fname, _fty in self.structs[ty.elem.name]:
+                        add(f"{s.value}.{fname}")
 
         def walk(x):
             if isinstance(x, Node):
@@ -5755,6 +5960,15 @@ finish:
                 self.globals.append(
                     f"@{symbol} = internal {tls}global {self.llvm_type_of(ty)} "
                     f"zeroinitializer, align 64")
+                if ty.kind == "soa":
+                    # 未使用でも型の誤り（非スカラーフィールド等）は
+                    # ここで落とす。intフィールドは範囲前提を
+                    # フィールドscopeへ付ける。
+                    for fname, fty in self._soa_fields(ty):
+                        if fty.kind == "int":
+                            self.range_by_scope[
+                                f"{name}:{s.value}.{fname}"] = \
+                                (fty.lo, fty.hi)
                 leaf = leaf_type(ty)
                 if leaf.kind == "int":
                     self.range_by_scope[f"{name}:{s.value}"] = (leaf.lo, leaf.hi)

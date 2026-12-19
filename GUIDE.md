@@ -173,6 +173,32 @@ fn main() -> i32 {
   C 側と共有するなら `ptr<Point, mut>` で渡す
 - 例は `examples/struct.dsr`
 
+#### 配置宣言 `soa<Struct, N>`
+
+構造体配列はそのまま書くと AoS 配置になり、1フィールドだけ触る
+ループではストライドアクセスでベクトル化が効かない。`soa` は
+書き味を変えずに格納だけ転置する宣言:
+
+```dragster
+struct Particle { x: f32<fast>, y: f32<fast>, vx: f32<fast>, vy: f32<fast> }
+
+fn update(n: int<0..65536>) -> void {
+    static ps: soa<Particle, 65536>   // x[], y[], vx[], vy[] に転置格納
+    @simd
+    for i in 0..n {
+        ps[i].x += ps[i].vx           // 生成コードは手書きSoAと同じ
+        ps[i].y += ps[i].vy
+    }
+}
+```
+
+- `static` 格納専用。値ではないので引数・戻り値・ローカル変数には
+  置けない（関数をまたぐ共有は今後の課題）
+- `ps[i]` 全体の読み書きも可（フィールドを集める/散らす値コピー）
+- フィールドはスカラーのみ。入れ子構造体・`vec`・`ptr` フィールドを
+  持つ構造体は `array<Struct, N>` のまま使う
+- 例は `examples/soa.dsr`
+
 ### 0.2 ドライバーで実行ファイルまで作る
 
 `-o OUT FILE...` を付けると、`.ll` 生成からリンクまで一撃でやる。

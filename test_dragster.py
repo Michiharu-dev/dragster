@@ -2991,6 +2991,141 @@ if os.path.exists(_CLANG_S):
                   f"out={r.stdout} err={r.stderr}")
 
 
+# --- soa<Struct, N>（配置宣言。static格納専用、格納だけ転置） ---
+_SOA_SRC = """
+struct Particle { x: f32<fast>, y: f32<fast>, vx: f32<fast>, vy: f32<fast> }
+fn main() -> i32 {
+    static ps: soa<Particle, 4>
+    ps[1] = Particle{10.0, 20.0, 1.0, 2.0}
+    ps[1].x += 5.0
+    ps[2].y = 3.0
+    p: Particle = ps[1]
+    return i32(p.x + p.y + ps[1].vx + ps[2].y)
+}
+"""
+_ir = expect_ok("soa static field read/write/whole gather-scatter",
+                _SOA_SRC)
+# 格納はフィールド別配列（64B詰めで [16 x float] x4）、
+# フィールドごとに別alias scope
+if "{ [16 x float], [16 x float], [16 x float], [16 x float] }" in _ir \
+        and '!"main:ps.x"' in _ir and '!"main:ps.vx"' in _ir \
+        and "alloca" not in _ir and "malloc" not in _ir:
+    print("ok: soa storage is transposed field arrays")
+else:
+    FAILED.append("soa IR shape")
+    print("FAIL soa IR shape")
+expect_ok("soa const size + parallel update",
+          "const N = 1024\n"
+          "struct P { x: f32<fast>, vx: f32<fast> }\n"
+          "fn f(n: int<0..1024>) -> void {\n"
+          "    static ps: soa<P, N>\n"
+          "    @parallel\n"
+          "    for i in 0..n { ps[i].x += ps[i].vx }\n"
+          "}\n")
+for _name, _src in [
+        ("soa as parameter",
+         "struct P { x: i32 }\n"
+         "fn f(ps: soa<P, 4>) -> i32 { return ps[0].x }\n"),
+        ("soa as local",
+         "struct P { x: i32 }\n"
+         "fn f() -> i32 { ps: soa<P, 4> = 0\n return 0 }\n"),
+        ("soa non-struct element",
+         "fn f() -> i32 { static ps: soa<i32, 4>\n return 0 }\n"),
+        ("soa ptr field",
+         "struct P { x: i32, q: ptr<u8> }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n return ps[0].x }\n"),
+        ("soa nested struct field",
+         "struct Q { x: i32 }\nstruct P { q: Q }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n return 0 }\n"),
+        ("soa vec field",
+         "struct P { v: vec<f32, 4> }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n return 0 }\n"),
+        ("soa unknown field",
+         "struct P { x: i32 }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n return ps[0].z }\n"),
+        ("soa assign other struct",
+         "struct P { x: i32 }\nstruct Q { x: i32 }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n ps[0] = Q{1}\n"
+         "    return 0 }\n"),
+        ("soa zero size",
+         "struct P { x: i32 }\n"
+         "fn f() -> i32 { static ps: soa<P, 0>\n return 0 }\n"),
+        ("soa bare value",
+         "struct P { x: i32 }\n"
+         "fn f() -> i32 { static ps: soa<P, 4>\n return ps }\n"),
+        ("soa as struct field",
+         "struct P { x: i32 }\nstruct Q { ps: soa<P, 4> }\n"
+         "fn f() -> i32 { return 0 }\n"),
+        ("array of soa",
+         "struct P { x: i32 }\n"
+         "fn f() -> i32 { static a: array<soa<P, 4>, 2>\n"
+         "    return 0 }\n"),
+]:
+    expect_error(_name, _src)
+
+# soa の実行時値（通常/--check）と境界外の --check 検査
+if os.path.exists(_CLANG_S):
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "soa.ll")
+            exe = os.path.join(td, "soa")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_SOA_SRC, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"soa link check={check}")
+                print(f"FAIL soa link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # (10+5) + 20 + 1 + 3 = 39
+            if r.returncode != 39:
+                FAILED.append(f"soa run check={check}")
+                print(f"FAIL soa run check={check} rc={r.returncode}")
+            else:
+                print(f"ok: soa runtime values check={check}")
+        _oob_src = ("struct P { x: i32 }\n"
+                    "fn main() -> i32 {\n"
+                    "    static ps: soa<P, 4>\n"
+                    "    ps[4].x = 1\n"
+                    "    return ps[4].x\n"
+                    "}\n")
+        ll = os.path.join(td, "soa_oob.ll")
+        exe = os.path.join(td, "soa_oob")
+        with open(ll, "w") as _f:
+            _f.write(compile_src(_oob_src, check=True))
+        r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                           capture_output=True, text=True)
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60) if r.returncode == 0 else r
+        if r.returncode != 0 and "check failed" in r.stderr:
+            print("ok: soa index checked in --check")
+        else:
+            FAILED.append("soa oob check")
+            print(f"FAIL soa oob check rc={r.returncode} "
+                  f"err={r.stderr}")
+        # examples/soa.dsr 単体実行
+        ll = os.path.join(td, "soa_demo.ll")
+        exe = os.path.join(td, "soa_demo")
+        r = subprocess.run(
+            [sys.executable, os.path.join(_here, "dragster.py"),
+             os.path.join(_here, "examples", "soa.dsr"), ll],
+            capture_output=True, text=True)
+        if r.returncode == 0:
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+        if r.returncode == 0:
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+        if r.returncode == 0 and "ps[10]=(11.000000,20.500000)" in r.stdout:
+            print("ok: examples/soa.dsr standalone (transposed storage)")
+        else:
+            FAILED.append("soa.dsr example")
+            print(f"FAIL soa.dsr example rc={r.returncode} "
+                  f"out={r.stdout} err={r.stderr}")
+
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)
