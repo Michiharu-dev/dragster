@@ -8,6 +8,11 @@
 - static array バッファ名の decay（ptr 引数・代入・戻り値・vload・
   extern・@parallel 内・構造体/2次元配列、size 前提照合、--check
   境界、全体/行 alias scope、バッファ名への代入・シャドウのエラー）
+- ptr 同士の三項演算子・比較（decay・行ポインタ・文字列・null 比較
+  p == 0 / !p・p - i、合流 scope の readonly/alias・extent 合併）と
+  ptr 要素型不一致の全経路エラー（引数/extern・宣言・代入・戻り値・
+  三項/比較・if/ループ合流・swap・構造体フィールド・ptr 要素格納。
+  f32<fast>・int<lo..hi>・要素なし ptr=u8 は同要素として通る）
 - --check 前提検査モードが違反で abort し、正常系を通すこと
 - fork 後も @parallel が動くこと（プール初期化リセット）
 - 小さい @parallel ループを間を空けながら100万回呼んでも固まらないこと
@@ -339,6 +344,225 @@ for _name, _src in [
     ("duplicate static buffer",
      "fn u() -> f32 { static b: array<f32, 4>\n"
      "    static b: array<f32, 4>\n    return b[0] }\n"),
+]:
+    expect_error(_name, _src)
+
+# --- ptr 同士の三項演算子・比較と要素型不一致 ---
+# 三項/比較は decay 以前から KeyError: 'ptr_float' で落ちていた。
+# 要素型不一致は decay・行・ptr 引数/変数/戻り値の全経路で素通り
+# していた。どちらも「同じ要素型なら自然に動き、違えば案内付き
+# コンパイルエラー」に寄せる。
+_PTR_SRC = """
+struct Holder { p: ptr<f32, mut> }
+extern fn ext_log(fmt: ptr<u8>, ...) -> i32
+fn pick(c: i32, a: ptr<f32, mut>, b: ptr<f32, mut>) -> f32 {
+    p = c > 0 ? a : b
+    p[0] = 1.0
+    q: ptr<f32, mut> = a < b ? a : b
+    r = p - 1
+    if a == b { return q[0] }
+    if a != b { if a <= b { return r[1] } }
+    if a > b { return q[0] }
+    if a >= b { return q[0] }
+    return p[0]
+}
+fn ptr_forms(c: i32, argv: ptr<ptr<u8>>) -> f32 {
+    static buf: array<f32, 4>
+    static other: array<f32, 8>
+    static grid: array<array<i32, 4>, 2>
+    p = c > 0 ? buf : other          // decay 同士
+    row = c > 0 ? grid[0] : grid[1]  // 行ポインタ同士
+    flat = c > 0 ? grid[0] : grid    // 行と全体 decay（同じ葉要素）
+    s = c > 0 ? "hi" : "yo"          // 文字列（readonly のまま）
+    arg = c > 0 ? argv[0] : argv[1]  // 入れ子 ptr の要素
+    h: Holder = Holder{c > 0 ? buf : other}
+    @assume(p != 0)
+    if p == 0 { return 0.0 }
+    if !p { return 0.0 }
+    if p { p[1] = 2.0 }
+    n: i32 = ext_log(s, p, row, arg)
+    return p[0] + f32(row[0] + flat[0] + n) + h.p[1]
+        + hsum(vload(c > 0 ? buf : other, 0))
+}
+fn ptr_compat(c: i32, a: ptr<f32<fast>, mut>, b: ptr<f32, mut>,
+              x: ptr<int<0..9>, mut>, y: ptr<i32, mut>,
+              raw: ptr<mut>, bytes: ptr<u8, mut>) -> f32 {
+    // fast 前提・範囲型・要素なし ptr（= u8）は要素型の違いではない
+    p = c > 0 ? a : b
+    q = c > 0 ? x : y
+    r = c > 0 ? raw : bytes
+    return p[0] + f32(q[0]) + f32(r[0])
+}
+fn ptr_merge(c: i32, a: ptr<f32, mut>, b: ptr<f32, mut>) -> f32 {
+    p = a
+    if c > 0 { p = a } else { p = b }
+    for i in 0..4 { p = p + 1 }
+    swap(a, b)
+    return p[0] + a[0]
+}
+"""
+_ir = expect_ok("ptr ternary and comparison", _PTR_SRC)
+if "select i1" in _ir and ", ptr %" in _ir \
+        and "icmp ult ptr" in _ir and "icmp eq ptr" in _ir \
+        and ", null" in _ir:
+    print("ok: ptr select / icmp / null compare IR")
+else:
+    FAILED.append("ptr ternary IR shape")
+    print("FAIL ptr ternary IR shape")
+expect_ok("ptr ternary and comparison check mode", _PTR_SRC,
+          check=True)
+# 合流 extent: 両側で成り立つ分だけ残る（size 前提・--check 境界）
+expect_ok("ptr ternary extent satisfies size premise",
+          "fn f(p: ptr<f32, mut, size=4>) -> void { p[3] = 1.0 }\n"
+          "fn u(c: i32) -> f32 { static a: array<f32, 4>\n"
+          "    static b: array<f32, 8>\n"
+          "    p = c > 0 ? a : b\n    f(p)\n    return p[0] }\n")
+expect_error("ptr ternary extent too small for size premise",
+             "fn f(p: ptr<f32, mut, size=4>) -> void { p[3] = 1.0 }\n"
+             "fn u(c: i32) -> f32 { static a: array<f32, 4>\n"
+             "    static b: array<f32, 2>\n"
+             "    p = c > 0 ? a : b\n    f(p)\n    return p[0] }\n")
+_ir = expect_ok("ptr ternary extent feeds --check bounds",
+                "fn u(c: i32, i: int<0..16>) -> f32 {\n"
+                "    static a: array<f32, 4>\n"
+                "    static b: array<f32, 8>\n"
+                "    p = c > 0 ? a : b\n"
+                "    return p[i] }\n", check=True)
+if "ptr index (size=4, padded=0)" in _ir:
+    print("ok: ternary extent is the smaller side in --check")
+else:
+    FAILED.append("ptr ternary check extent")
+    print("FAIL ptr ternary check extent")
+# 合流 scope: 元バッファと noalias にはしない
+_ir = expect_ok("ptr ternary alias scope",
+                "fn u(c: i32) -> f32 {\n"
+                "    static a: array<f32, 4>\n"
+                "    static b: array<f32, 4>\n"
+                "    p = c > 0 ? a : b\n"
+                "    p[0] = 1.0\n"
+                "    return a[0] + b[0] + p[0] }\n")
+_scope_ids = {v: k for k, v in re.findall(
+    r'!(\d+) = distinct !\{!\d+, !\d+, !"((?:u:[ab]|merged:[^"]+))"\}',
+    _ir)}
+_lists = dict(re.findall(r"!(\d+) = !\{([^}]*)\}", _ir))
+_merged = [n for n in _scope_ids if n.startswith("merged:")]
+_noalias_names = set()
+for _m in re.finditer(r"!alias\.scope !(\d+), !noalias !(\d+)", _ir):
+    if _lists.get(_m.group(1), "").strip() == \
+            f"!{_scope_ids.get(_merged[0])}" if _merged else False:
+        _noalias_names = {n for n, i in _scope_ids.items()
+                          if f"!{i}" in _lists.get(_m.group(2), "")}
+if _merged and "u:a" not in _noalias_names \
+        and "u:b" not in _noalias_names:
+    print("ok: ternary ptr aliases both source buffers")
+else:
+    FAILED.append("ptr ternary alias scope")
+    print(f"FAIL ptr ternary alias scope: {_scope_ids} {_lists}")
+# 要素型不一致は全経路でエラー（素通り・内部エラーの両方を潰す）
+for _name, _src in [
+    ("ptr elem mismatch decay arg",
+     "fn f(p: ptr<i32, mut>) -> void { p[0] = 1 }\n"
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    f(b)\n    return b[0] }\n"),
+    ("ptr elem mismatch row arg",
+     "fn f(p: ptr<f32, mut>) -> void { p[0] = 1.0 }\n"
+     "fn u() -> i32 { static g: array<array<i32, 4>, 2>\n"
+     "    f(g[1])\n    return g[0][0] }\n"),
+    ("ptr elem mismatch ptr arg",
+     "fn f(p: ptr<i32, mut>) -> void { p[0] = 1 }\n"
+     "fn u(a: ptr<f32, mut>) -> void { f(a) }\n"),
+    ("ptr elem mismatch extern arg",
+     "extern fn ext(p: ptr<i32, mut>) -> void\n"
+     "fn u() -> f32 { static b: array<f32, 4>\n"
+     "    ext(b)\n    return b[0] }\n"),
+    ("ptr elem mismatch decl",
+     "fn u(a: ptr<f32, mut>) -> i32 {"
+     " q: ptr<i32, mut> = a\n    return q[0] }\n"),
+    ("ptr elem mismatch typed assign",
+     "fn u(a: ptr<f32, mut>, b: ptr<i32, mut>) -> i32 {"
+     " b = a\n    return b[0] }\n"),
+    ("ptr elem mismatch untyped assign",
+     "fn u(a: ptr<f32, mut>, b: ptr<i32, mut>) -> f32 {"
+     " p = a\n    p = b\n    return p[0] }\n"),
+    ("ptr elem mismatch return",
+     "fn u(a: ptr<f32, mut>) -> ptr<i32, mut> { return a }\n"),
+    ("ptr elem mismatch decay return",
+     "fn u() -> ptr<i32, mut> { static b: array<f32, 4>\n"
+     "    return b }\n"),
+    ("ptr elem mismatch ternary",
+     "fn u(c: i32, a: ptr<f32, mut>, b: ptr<i32, mut>) -> f32 {"
+     " p = c > 0 ? a : b\n    return p[0] }\n"),
+    ("ptr elem mismatch comparison",
+     "fn u(a: ptr<f32>, b: ptr<i32>) -> i32 {"
+     " return a == b ? 1 : 0 }\n"),
+    ("ptr elem mismatch if decl branches",
+     "fn u(c: i32, a: ptr<f32, mut>, b: ptr<i32, mut>) -> f32 {\n"
+     "    if c > 0 { p: ptr<f32, mut> = a }"
+     " else { p: ptr<i32, mut> = b }\n"
+     "    return p[0] }\n"),
+    ("ptr elem mismatch loop assign",
+     "fn u(a: ptr<f32, mut>, b: ptr<i32, mut>) -> f32 {"
+     " p = a\n    for i in 0..4 { p = b }\n    return p[0] }\n"),
+    ("ptr elem mismatch swap",
+     "fn u(a: ptr<f32, mut>, b: ptr<i32, mut>) -> f32 {"
+     " swap(a, b)\n    return a[0] }\n"),
+    ("ptr elem mismatch struct literal",
+     "struct S { p: ptr<i32, mut> }\n"
+     "fn u(a: ptr<f32, mut>) -> i32 { s: S = S{a}\n"
+     "    return s.p[0] }\n"),
+    ("ptr elem mismatch struct field assign",
+     "struct S { p: ptr<i32, mut> }\n"
+     "fn u(a: ptr<f32, mut>, b: ptr<i32, mut>) -> i32 {"
+     " s: S = S{b}\n    s.p = a\n    return s.p[0] }\n"),
+    ("ptr elem mismatch ptr element store",
+     "fn u(pp: ptr<ptr<i32, mut>, mut>, a: ptr<f32, mut>) -> i32 {"
+     " pp[0] = a\n    return pp[0][0] }\n"),
+    ("ptr elem mismatch string decl",
+     "fn u() -> i32 { q: ptr<i32> = \"hi\"\n    return q[0] }\n"),
+    ("ptr elem mismatch nested",
+     "fn f(p: ptr<ptr<i32, mut>, mut>) -> void {}\n"
+     "fn u(a: ptr<ptr<f32, mut>, mut>) -> void { f(a) }\n"),
+    ("ptr elem mismatch struct types",
+     "struct P { x: i32 }\nstruct Q { x: i32 }\n"
+     "fn f(p: ptr<P, mut>) -> void {}\n"
+     "fn u(a: ptr<Q, mut>) -> void { f(a) }\n"),
+    ("ptr elem mismatch sign",
+     "fn f(p: ptr<i8, mut>) -> void { p[0] = 1 }\n"
+     "fn u(a: ptr<u8, mut>) -> void { f(a) }\n"),
+    ("ptr elem mismatch bare ptr is u8",
+     "fn f(p: ptr<mut>) -> void { p[0] = 1 }\n"
+     "fn u(a: ptr<i8, mut>) -> void { f(a) }\n"),
+    ("ptr ternary with integer",
+     "fn u(c: i32, a: ptr<f32>) -> f32 {"
+     " p = c > 0 ? a : 0\n    return p[0] }\n"),
+    ("ptr comparison with nonzero integer",
+     "fn u(a: ptr<f32>) -> i32 { return a == 1 ? 1 : 0 }\n"),
+    ("ptr plus ptr",
+     "fn u(a: ptr<f32>, b: ptr<f32>) -> f32 {"
+     " p = a + b\n    return p[0] }\n"),
+    ("ptr minus ptr",
+     "fn u(a: ptr<f32>, b: ptr<f32>) -> i32 { return a - b }\n"),
+    ("min on ptrs",
+     "fn u(a: ptr<f32>, b: ptr<f32>) -> f32 {"
+     " p = min(a, b)\n    return p[0] }\n"),
+    ("ptr assigned to float decl",
+     "fn u(a: ptr<f32>) -> f32 { x: f32 = a\n    return x }\n"),
+    ("integer assigned to ptr decl",
+     "fn u() -> f32 { q: ptr<f32, mut> = 0\n    return q[0] }\n"),
+    ("vec condition with ptr branches",
+     "fn u(v: vec<f32, 16>, a: ptr<f32>, b: ptr<f32>) -> f32 {"
+     " p = (v > 0.0) ? a : b\n    return p[0] }\n"),
+    ("readonly ternary write",
+     "fn u(c: i32) -> u8 { p = c > 0 ? \"hi\" : \"yo\"\n"
+     "    p[0] = 65\n    return p[0] }\n"),
+    ("readonly ternary to mut arg",
+     "fn f(p: ptr<u8, mut>) -> void { p[0] = 65 }\n"
+     "fn u(c: i32) -> void { f(c > 0 ? \"hi\" : \"yo\") }\n"),
+    ("ptr of array element",
+     "fn u(a: ptr<array<f32, 4>, mut>) -> f32 {"
+     " return a[0][0] }\n"),
+    ("array value decl",
+     "fn u() -> f32 { x: array<f32, 4> = 1.0\n    return x }\n"),
 ]:
     expect_error(_name, _src)
 
@@ -3323,6 +3547,49 @@ fn main() -> i32 {
             print(f"FAIL decay oob check rc={r.returncode} "
                   f"err={r.stderr}")
 
+
+# ptr 三項演算子・比較の実行時値（通常/--check）
+if os.path.exists(_CLANG_S):
+    _ptr_main = """
+fn main() -> i32 {
+    static a: array<i32, 4>
+    static b: array<i32, 4>
+    static grid: array<array<i32, 4>, 2>
+    a[0] = 10
+    b[0] = 20
+    grid[0][1] = 1
+    grid[1][1] = 2
+    p = 1 > 0 ? a : b
+    q = 0 > 0 ? a : b
+    row = p == a ? grid[0] : grid[1]
+    r = q - 1
+    total: i32 = p[0] + q[0] + row[1] + r[1]
+    if p != q { total += 100 }
+    if p == 0 { total += 1000 }
+    if !p { total += 10000 }
+    return total
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "ptr.ll")
+            exe = os.path.join(td, "ptr")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_ptr_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"ptr link check={check}")
+                print(f"FAIL ptr link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 10 + 20 + 1 + 20 (r[1] = b[0]) + 100 = 151
+            if r.returncode != 151:
+                FAILED.append(f"ptr run check={check}")
+                print(f"FAIL ptr run check={check} rc={r.returncode}")
+            else:
+                print(f"ok: ptr ternary runtime values check={check}")
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

@@ -870,7 +870,7 @@ class Parser:
         if t.text == "void":
             return Type("void")
         if t.text == "ptr":
-            # ptr<noalias, nonnull>（要素はi8）/
+            # ptr<noalias, nonnull>（要素はu8）/
             # ptr<f32, noalias, nonnull, align=64, mut>（要素型付き）
             attrs = []
             elem = None
@@ -1510,6 +1510,10 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
             raise ValueError(
                 f"vec element cannot be a struct ({ty.elem.name}); "
                 "use array<Struct, N> or a struct with vec fields")
+        if ty.elem.kind in ("ptr", "array", "soa", "vec", "void"):
+            raise ValueError(
+                f"vec element must be a numeric scalar, "
+                f"got {ty.elem.kind}<...>")
         elem = kind_of_type(ty.elem, simd_bits, tune_values, consts)
         if isinstance(ty.size, str):   # vec<f32,tune_vecwidth> / const幅
             n = resolve_size(ty.size, tune_values, consts)
@@ -1518,6 +1522,15 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
         if n <= 0:
             raise ValueError(f"vec size must be positive, got {n}")
         return f"vec:{elem}:{n}"
+    if ty.kind == "ptr":
+        # 要素型まで含めた kind（ptr_float 等）。汎用の "ptr" に
+        # 潰すと要素型不一致が検査をすり抜ける。
+        return ptr_kind_of(ty, simd_bits, tune_values, consts)
+    if ty.kind == "array":
+        raise ValueError(
+            "array<T, N> is not a value type; declare it as static "
+            "(static buf: array<T, N>, the name decays to ptr<T, "
+            "mut>) or pass ptr<T, ...>")
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
             "void": "void"}.get(ty.kind, ty.kind if ty.kind in INT_KINDS
                                  else "ptr")
@@ -1590,13 +1603,25 @@ def align_of(kind):
             "i64": 8, "float": 4, "double": 8}[kind]
 
 
+def is_ptr_kind(k):
+    return isinstance(k, str) and k.startswith("ptr_")
+
+
 def ptr_kind_of(ty, simd_bits=512, tune_values=None, consts=None):
     """ptr型の値kind: ptr_<要素kind>（ptr<ptr<u8>> は ptr_ptr_u8）。
 
     要素なし ptr は従来通り u8 要素として扱う。
+    array / soa / void 要素は値としての置き場が無いので受けない
+    （2次元 static バッファは葉要素へのフラット ptr に decay する。
+    行へのポインタが要る形は ptr<ptr<...>> で書く）。
     """
     if ty.elem is None:
         return "ptr_u8"
+    if ty.elem.kind in ("array", "soa", "void"):
+        raise ValueError(
+            f"ptr element cannot be {ty.elem.kind}<...>; "
+            "use ptr<leaf element> (a 2-D static buffer decays to a "
+            "flat leaf pointer) or ptr<ptr<...>>")
     if ty.elem.kind == "ptr":
         return "ptr_" + ptr_kind_of(ty.elem, simd_bits,
                                      tune_values, consts)
@@ -1770,6 +1795,10 @@ class Codegen:
         # alias scope -> ptr属性名の集合（readonly/writeonly の
         # アクセス整合検査用。派生ポインタは scope を引き継ぐ）
         self.ptr_scope_attrs = {}
+        # 合流 scope（merged:...）-> 元 scope の集合。三項演算子や
+        # if 合流でどちらかの ptr になりうる値は、元 scope の
+        # どちらとも alias しうるので noalias に含めない。
+        self.scope_parents = {}
         # 自動完全展開の入れ子積（コード膨張の上限判定用）
         self._unroll_factor = 1
         # @parallel: アウトライン待ちのワーカジョブとプール使用フラグ
@@ -2019,6 +2048,9 @@ class Codegen:
                 f"{fty.name}")
         if fty.kind == "ptr":
             self.ptr_premise(fty)
+            # ptr<array<...>> 等の置き場の無い要素型をここで落とす
+            ptr_kind_of(fty, self.simd_bits, self.tune_values,
+                        self.consts)
             if fty.elem is not None and fty.elem.kind == "struct" \
                     and fty.elem.name not in self.structs:
                 raise ValueError(
@@ -2155,12 +2187,29 @@ class Codegen:
         # soa 全体とフィールド fn:ps.x 等）は重なりうるので
         # noalias に含めない。兄弟（buf[0] と buf[1]、ps.x と
         # ps.y）は従来通り互いに noalias。
-        def related(n):
+        def related(n, seen=None):
             if not isinstance(self_name, str):
                 return n == self_name
-            return n == self_name or n.startswith(
-                (self_name + "[", self_name + ".")) \
-                or self_name.startswith((n + "[", n + "."))
+            if n == self_name or n.startswith(
+                    (self_name + "[", self_name + ".")) \
+                    or self_name.startswith((n + "[", n + ".")):
+                return True
+            # 合流 scope は元 scope のどちらかそのものになりうる
+            # （三項演算子・if 合流）。元とその親子は重なりうる。
+            return _related_from(self_name, n, seen or set())
+
+        def _related_from(origin, n, seen):
+            for parent in self.scope_parents.get(origin, ()):
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                if n == parent or n.startswith(
+                        (parent + "[", parent + ".")) \
+                        or parent.startswith((n + "[", n + ".")):
+                    return True
+                if _related_from(parent, n, seen):
+                    return True
+            return False
         others = [scope(n) for n in self.scope_names
                   if not related(n)]
         noalias = self.meta("!{" + ", ".join(f"!{o}" for o in others) + "}")
@@ -2345,6 +2394,16 @@ class Codegen:
         宣言範囲で収まる場合は許可し、--check では実行時にも確かめる。
         """
         kind = val[1]
+        if is_ptr_kind(target_kind) or is_ptr_kind(kind):
+            if kind == target_kind:
+                return val
+            if is_ptr_kind(target_kind) and is_ptr_kind(kind):
+                raise self._ptr_mismatch(kind, target_kind, what)
+            raise ValueError(
+                f"cannot assign {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target_kind)} in {what} "
+                "(a ptr is not a number and a number is not a "
+                "ptr; there is no null literal)")
         if is_struct_kind(target_kind) or is_struct_kind(kind):
             if kind == target_kind:
                 return val
@@ -2420,6 +2479,14 @@ class Codegen:
         ssa, kind, scope = val
         if kind == target:
             return val
+        if is_ptr_kind(kind) or is_ptr_kind(target):
+            if is_ptr_kind(kind) and is_ptr_kind(target):
+                raise self._ptr_mismatch(kind, target, "conversion")
+            raise ValueError(
+                f"cannot coerce {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target)} "
+                "(a ptr is not a number and a number is not a "
+                "ptr; there is no null literal)")
         if is_struct_kind(kind) or is_struct_kind(target):
             raise ValueError(
                 f"cannot coerce {self._kind_desc(kind)} to "
@@ -2513,6 +2580,22 @@ class Codegen:
 
     @staticmethod
     def common_kind(k1, k2, promote_i8=True):
+        if is_ptr_kind(k1) or is_ptr_kind(k2):
+            # ptr 同士は要素型が完全一致するときだけ共通型を持つ
+            # （三項演算子・比較・min/max 等がここを通る）。
+            # ptr と数値の混合（null リテラル含む）は受けない。
+            # null との比較は a == 0 / !a の形だけ gen_binop /
+            # to_bool が特別扱いする。
+            if k1 == k2:
+                return k1
+            if is_ptr_kind(k1) and is_ptr_kind(k2):
+                raise Codegen._ptr_mismatch(k1, k2, "ptr operation")
+            raise ValueError(
+                f"cannot mix {Codegen._kind_desc(k1)} and "
+                f"{Codegen._kind_desc(k2)} "
+                "(a ptr only combines with a ptr of the same "
+                "element type; compare against 0 for null, "
+                "p + i / p - i for pointer arithmetic)")
         if is_struct_kind(k1) or is_struct_kind(k2):
             if k1 == k2:
                 return k1
@@ -2864,12 +2947,35 @@ class Codegen:
         for sc in (a, b):
             if isinstance(sc, str):
                 attrs |= set(self.ptr_scope_attrs.get(sc) or ())
-        if not attrs:
+        # 両側とも既知の scope なら、属性が無くても合流 scope を
+        # 作る（decay バッファ同士の三項演算子等。None にすると
+        # 元バッファと noalias だという嘘の前提が付く）。
+        # 片側だけ既知なら従来通り、残す前提（readonly 等）が
+        # あるときだけ合流 scope にする。
+        if not attrs and not (isinstance(a, str)
+                              and isinstance(b, str)):
             return None
         self.check_counter += 1
         name = f"merged:{self.fn_name}:{self.check_counter}"
         self.ptr_scope_attrs[name] = attrs
+        self.scope_parents[name] = {sc for sc in (a, b)
+                                    if isinstance(sc, str)}
         return name
+
+    def merge_extent(self, a_ssa, b_ssa):
+        """合流値の形前提: どちらになっても成り立つ分だけ残す。
+
+        書き込み上限は size、読み取り上限は size+padded なので、
+        size は小さい方、読み取り上限も小さい方に合わせる。
+        片側でも不明なら不明（検査しない側に倒す）。
+        """
+        ea = self.ptr_extents.get(a_ssa)
+        eb = self.ptr_extents.get(b_ssa)
+        if ea is None or eb is None:
+            return None
+        size = min(ea[0], eb[0])
+        read_limit = min(ea[0] + ea[1], eb[0] + eb[1])
+        return (size, read_limit - size)
 
     def check_ptr_access(self, base_node, scope, write, what):
         """readonly への書き込み / writeonly からの読み取りはエラー。
@@ -2981,7 +3087,13 @@ class Codegen:
             self.check_index(idx, self.type_size(inner),
                              f"static {base.args[0].value} row")
         base_val = self.gen_expr(base)
-        self._addr_elem_ty = None
+        if not is_ptr_kind(base_val[1]):
+            raise ValueError(
+                f"indexing {self._kind_desc(base_val[1])} value; "
+                "only a ptr (or static array buffer) can be indexed")
+        # 格納先の宣言型（ptr 要素への格納・範囲型要素の検査用）。
+        # pp[0] = a のような入れ子でも宣言型が辿れる範囲で拾う。
+        self._addr_elem_ty = self.expr_type(node)
         if base.op == "var":
             bty = self.var_types.get(base.value)
             if bty is not None and bty.kind == "ptr":
@@ -3018,6 +3130,11 @@ class Codegen:
     def to_bool(self, v):
         if v[1] == "i1":
             return v
+        if is_ptr_kind(v[1]):
+            # ptr を条件に使う = null でないこと
+            r = self.fresh("tobool")
+            self.cur.emit(f"  {r} = icmp ne ptr {v[0]}, null")
+            return (r, "i1", None)
         k = self.common_kind(v[1], "const")
         v = self.coerce(v, k)
         r = self.fresh("tobool")
@@ -3163,6 +3280,10 @@ class Codegen:
                     r = self.fresh("not")
                     self.cur.emit(f"  {r} = xor i1 {v[0]}, true")
                     return (r, "i1", None)
+                if is_ptr_kind(v[1]):
+                    r = self.fresh("not")
+                    self.cur.emit(f"  {r} = icmp eq ptr {v[0]}, null")
+                    return (r, "i1", None)
                 k = self.common_kind(v[1], "const")
                 v = self.coerce(v, k)
                 r = self.fresh("not")
@@ -3195,17 +3316,33 @@ class Codegen:
             c = self.gen_expr(node.args[0])
             a = self.gen_expr(node.args[1])
             b = self.gen_expr(node.args[2])
+            # ptr 同士は要素型が一致するときだけ選べる
+            # （common_kind が不一致を案内付きエラーにする）。
             k = self.common_kind(a[1], b[1])
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             r = self.fresh("sel")
             if is_vec(c[1]):
+                if not is_vec(k) or vec_parts(c[1])[0] != "i1" \
+                        or vec_parts(c[1])[1] != vec_parts(k)[1]:
+                    raise ValueError(
+                        "vec condition in ?: needs vec branches "
+                        f"of the same lane count, got condition "
+                        f"{c[1]} and branches {self._kind_desc(k)}")
                 self.cur.emit(f"  {r} = select {llvm_of_kind(c[1])} {c[0]}, "
                               f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
             else:
                 c = self.to_bool(c)
                 self.cur.emit(f"  {r} = select i1 {c[0]}, "
                               f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
+            if is_ptr_kind(k):
+                # どちらかになりうるので scope は合併し
+                # （readonly 前提・alias 関係を落とさない）、
+                # 形前提は両側で成り立つ分だけ残す。
+                extent = self.merge_extent(a[0], b[0])
+                if extent is not None:
+                    self.ptr_extents[r] = extent
+                return (r, k, self.merge_scope(a[2], b[2]))
             return (r, k, self.merge_scope(a[2], b[2])
                     if is_struct_kind(k) else None)
         if op == "call":
@@ -3285,6 +3422,94 @@ class Codegen:
                 f"shift amount out of range "
                 f"in @branchless side of {self.fn_name}")
 
+    def gen_ptr_binop(self, oper, a, b, node):
+        """ptr が絡む二項演算。
+
+        比較はアドレスの比較（== / != と符号なし順序）。
+        要素型が違う ptr 同士は案内付きエラー。null との比較は
+        p == 0 / p != 0 の形だけ受ける（null リテラルは無い）。
+        加減算は p + i / i + p / p - i（要素単位）。
+        ptr 同士の加減・乗除・ビット演算・シフトは受けない
+        （内部エラーや不正IRにせず、書き方を案内する）。
+        """
+        if oper in ("==", "!=", "<", ">", "<=", ">="):
+            # null 比較: 片側が整数リテラル 0
+            for p, other in ((a, b), (b, a)):
+                if is_ptr_kind(p[1]) and other[1] == "const":
+                    if int(other[0]) != 0 or oper not in ("==", "!="):
+                        raise ValueError(
+                            f"cannot compare {self._kind_desc(p[1])} "
+                            f"with integer {other[0]} using {oper}; "
+                            "only p == 0 / p != 0 (null check) or a "
+                            "ptr of the same element type")
+                    r = self.fresh("cmp")
+                    pred = "eq" if oper == "==" else "ne"
+                    self.cur.emit(
+                        f"  {r} = icmp {pred} ptr {p[0]}, null")
+                    return (r, "i1", None)
+            if not (is_ptr_kind(a[1]) and is_ptr_kind(b[1])):
+                raise ValueError(
+                    f"cannot compare {self._kind_desc(a[1])} and "
+                    f"{self._kind_desc(b[1])} using {oper}; "
+                    "compare ptrs of the same element type, or "
+                    "p == 0 / p != 0 for null")
+            if a[1] != b[1]:
+                raise self._ptr_mismatch(a[1], b[1], "ptr comparison")
+            pred = {"==": "eq", "!=": "ne", "<": "ult", ">": "ugt",
+                    "<=": "ule", ">=": "uge"}[oper]
+            r = self.fresh("cmp")
+            self.cur.emit(f"  {r} = icmp {pred} ptr {a[0]}, {b[0]}")
+            return (r, "i1", None)
+        if oper in ("+", "-") and not (
+                is_ptr_kind(a[1]) and is_ptr_kind(b[1])):
+            # ポインタ加減算: p + i / i + p / p - i（要素単位、
+            # 境界チェックなし）
+            if oper == "-" and is_ptr_kind(b[1]):
+                raise ValueError(
+                    f"cannot subtract {self._kind_desc(b[1])} from "
+                    f"{self._kind_desc(a[1])}; write p - i or track "
+                    "the index")
+            p, idx = (a, b) if is_ptr_kind(a[1]) else (b, a)
+            idx_node = node.args[1] if is_ptr_kind(a[1]) \
+                else node.args[0]
+            elem = p[1].removeprefix("ptr_")
+            idx_const = int(idx[0]) if idx[1] == "const" else None
+            if idx_const is not None and oper == "-":
+                idx_const = -idx_const
+            idx = self.coerce_checked(idx, "i32", idx_node, None,
+                                      "ptr offset")
+            if oper == "-":
+                if idx[1] == "const":
+                    idx = (str(-int(idx[0])), "i32", None)
+                else:
+                    neg = self.fresh("gep.neg")
+                    self.cur.emit(
+                        f"  {neg} = sub i32 0, {idx[0]}")
+                    idx = (neg, "i32", None)
+            r = self.fresh("gep")
+            self.cur.emit(
+                f"  {r} = {self.gep_kw} {llvm_of_kind(elem)}, "
+                f"ptr {p[0]}, i32 {idx[0]}")
+            # 形前提の引き継ぎ: 定数オフセットなら残量が分かる。
+            # 詰め物は実長の先にあるので、オフセット分だけ実長が減り、
+            # 詰め物はそのまま（読み取り上限 size+padded は保存される）。
+            # 負オフセットは手前の確保が分からないので引き継がない。
+            if idx_const is not None and p[0] in self.ptr_extents \
+                    and idx_const >= 0:
+                size, padded = self.ptr_extents[p[0]]
+                if idx_const <= size:
+                    # 残りの実長は size-idx、その先のゼロ詰めは padded の
+                    # まま（読み取り上限 size+padded-idx が保存される）
+                    self.ptr_extents[r] = (size - idx_const, padded)
+            return (r, p[1], p[2])
+        if is_ptr_kind(a[1]) and is_ptr_kind(b[1]) and a[1] != b[1]:
+            raise self._ptr_mismatch(a[1], b[1], f"operator {oper}")
+        raise ValueError(
+            f"operator {oper} on {self._kind_desc(a[1])} / "
+            f"{self._kind_desc(b[1])} is not supported; ptrs "
+            "support comparison, p + i / p - i, indexing, and "
+            "cond ? p : q with the same element type")
+
     def gen_binop(self, node):
         oper = node.value
         a = self.gen_expr(node.args[0])
@@ -3308,27 +3533,8 @@ class Codegen:
                 if folded is not None and \
                         -(1 << 31) <= folded < (1 << 31):
                     return (str(folded), "const", None)
-        if oper == "+" and (a[1].startswith("ptr") or b[1].startswith("ptr")):
-            # ポインタ加算: p + i（要素単位、境界チェックなし）
-            p, idx = (a, b) if a[1].startswith("ptr") else (b, a)
-            elem = p[1].removeprefix("ptr_")
-            idx_const = int(idx[0]) if idx[1] == "const" else None
-            idx = self.coerce(idx, "i32")
-            r = self.fresh("gep")
-            self.cur.emit(
-                f"  {r} = {self.gep_kw} {llvm_of_kind(elem)}, "
-                f"ptr {p[0]}, i32 {idx[0]}")
-            # 形前提の引き継ぎ: 定数オフセットなら残量が分かる。
-            # 詰め物は実長の先にあるので、オフセット分だけ実長が減り、
-            # 詰め物はそのまま（読み取り上限 size+padded は保存される）。
-            if idx_const is not None and p[0] in self.ptr_extents \
-                    and idx_const >= 0:
-                size, padded = self.ptr_extents[p[0]]
-                if idx_const <= size:
-                    # 残りの実長は size-idx、その先のゼロ詰めは padded の
-                    # まま（読み取り上限 size+padded-idx が保存される）
-                    self.ptr_extents[r] = (size - idx_const, padded)
-            return (r, p[1], p[2])
+        if is_ptr_kind(a[1]) or is_ptr_kind(b[1]):
+            return self.gen_ptr_binop(oper, a, b, node)
         if oper in ("<<", ">>"):
             if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
                     or (is_vec(a[1]) and vec_parts(a[1])[0] in ("float", "double")):
@@ -3626,9 +3832,22 @@ class Codegen:
         if is_vec(kind):
             elem, n = vec_parts(kind)
             return f"vec<{Codegen._kind_desc(elem)},{n}>"
+        if is_ptr_kind(kind):
+            return f"ptr<{Codegen._kind_desc(kind[len('ptr_'):])}>"
         return {"i64": "u64", "float": "f32", "double": "f64",
                 "const": "integer literal",
                 "fconst": "float literal"}.get(kind, kind)
+
+    @staticmethod
+    def _ptr_mismatch(val_kind, target_kind, what):
+        """ptr 要素型不一致の案内付きエラー（全経路共通の文面）。"""
+        return ValueError(
+            f"ptr element type mismatch in {what}: "
+            f"{Codegen._kind_desc(val_kind)} vs "
+            f"{Codegen._kind_desc(target_kind)} "
+            "(ptr element types must match exactly; there is no "
+            "implicit reinterpretation -- declare the matching "
+            "ptr<elem> or copy through a matching buffer)")
 
     @staticmethod
     def _kind_total_bits(kind):
@@ -3931,6 +4150,10 @@ class Codegen:
             return self.coerce(self.gen_expr(node.args[0]), target)
         if name in ("min", "max"):
             vals = [self.gen_expr(a) for a in node.args]
+            if any(is_ptr_kind(v[1]) for v in vals):
+                raise ValueError(
+                    f"{name} does not take ptrs; write "
+                    f"a < b ? a : b (same element type) instead")
             k = vals[0][1]
             for v in vals[1:]:
                 k = self.common_kind(k, v[1])
@@ -4022,9 +4245,15 @@ class Codegen:
             # vload(p, i): ネイティブ幅 / vload16(p, i): 明示幅。
             # 前提: p+i はベクトル幅に整列している。境界チェックなし。
             p = self.gen_expr(node.args[0])
-            if not p[1].startswith("ptr_"):
-                raise ValueError("vload needs ptr")
+            if not is_ptr_kind(p[1]):
+                raise ValueError(
+                    f"vload needs ptr, got {self._kind_desc(p[1])}")
             elem = p[1].removeprefix("ptr_")
+            if elem not in tuple(INT_KINDS) + ("float", "double"):
+                raise ValueError(
+                    f"vload needs a ptr to a numeric scalar, got "
+                    f"{self._kind_desc(p[1])} (load elements with "
+                    "p[i] instead)")
             if name == "vload":
                 n = max(1, self.simd_bits // elem_bits(elem))
             else:
@@ -4047,6 +4276,9 @@ class Codegen:
         if name in ("vstore", "vstore_nt"):
             # vstore(p, i, v) / vstore_nt: ノンテンポラル（ストリーミング）ストア
             p = self.gen_expr(node.args[0])
+            if not is_ptr_kind(p[1]):
+                raise ValueError(
+                    f"{name} needs ptr, got {self._kind_desc(p[1])}")
             elem = p[1].removeprefix("ptr_")
             idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             v = self.gen_expr(node.args[2])
@@ -4073,6 +4305,9 @@ class Codegen:
         if name == "prefetch":
             # prefetch(p, i): 読み取り用・最高局所性ヒント
             p = self.gen_expr(node.args[0])
+            if not is_ptr_kind(p[1]):
+                raise ValueError(
+                    f"prefetch needs ptr, got {self._kind_desc(p[1])}")
             elem = p[1].removeprefix("ptr_")
             self.check_ptr_access(node.args[0], p[2], False, name)
             idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
@@ -4156,8 +4391,19 @@ class Codegen:
             for arg_node, (_pname, pty) in zip(node.args, params):
                 v = self.gen_expr(arg_node)
                 if pty.kind == "ptr":
-                    if not v[1].startswith("ptr"):
-                        raise ValueError(f"{name}: ptr argument expected")
+                    target_kind = ptr_kind_of(
+                        pty, self.simd_bits, self.tune_values,
+                        self.consts)
+                    if not is_ptr_kind(v[1]):
+                        raise ValueError(
+                            f"{name}: argument {_pname} expects "
+                            f"{self._kind_desc(target_kind)}, got "
+                            f"{self._kind_desc(v[1])} "
+                            "(there is no null literal)")
+                    if v[1] != target_kind:
+                        raise self._ptr_mismatch(
+                            v[1], target_kind,
+                            f"argument {_pname} of {name}")
                     # 形前提の照合: 呼び出し側の形が分かっていれば
                     # 要求を満たすかコンパイル時に確かめる。分からな
                     # ければ前提は呼び出し側へ移る（--check では
@@ -4337,11 +4583,23 @@ class Codegen:
         """
         if ty is not None and ty.kind == "ptr":
             # ptr 変数への宣言・代入（文字列リテラルや argv[i] 等）。
+            # 要素型は完全一致必須（decay・行ポインタ・ptr 引数・
+            # 戻り値・構造体フィールド・ptr 要素への格納まで、
+            # この経路を通るものは全部ここで照合する）。
             # readonly な値を mut 変数へ入れる格下げはエラー。
-            if not val[1].startswith("ptr"):
+            target_kind = ptr_kind_of(ty, self.simd_bits,
+                                      self.tune_values, self.consts)
+            if not is_ptr_kind(val[1]):
                 raise ValueError(
                     f"{'declaration of' if decl else 'assignment to'} "
-                    f"{name}: ptr value expected, got {val[1]}")
+                    f"{name}: {self._kind_desc(target_kind)} value "
+                    f"expected, got {self._kind_desc(val[1])} "
+                    "(there is no null literal)")
+            if val[1] != target_kind:
+                raise self._ptr_mismatch(
+                    val[1], target_kind,
+                    f"{'declaration of' if decl else 'assignment to'} "
+                    f"{name}")
             self.ptr_premise(ty)
             have_attrs = self._ptr_attrs_for(node, val[2])
             writable = any(a in ("mut", "write", "writeonly")
@@ -4373,6 +4631,17 @@ class Codegen:
         if decl:
             return val
         old = self.env.get(name)
+        if old is not None and (is_ptr_kind(old[1])
+                                or is_ptr_kind(val[1])) \
+                and old[1] != val[1]:
+            # 型注釈なしでも既存の ptr 要素型は変えられない
+            # （p = buf の後に p = 別要素型の ptr は素通りさせない）
+            if is_ptr_kind(old[1]) and is_ptr_kind(val[1]):
+                raise self._ptr_mismatch(
+                    val[1], old[1], f"assignment to {name}")
+            raise ValueError(
+                f"cannot assign {self._kind_desc(val[1])} to "
+                f"{name} of type {self._kind_desc(old[1])}")
         if old is not None and (is_struct_kind(old[1])
                                 or is_struct_kind(val[1])) \
                 and old[1] != val[1]:
@@ -4508,7 +4777,18 @@ class Codegen:
             return
         if s.op == "swap":
             a, b = s.value
-            self.env[a], self.env[b] = self.env[b], self.env[a]
+            va, vb = self.env[a], self.env[b]
+            if (is_ptr_kind(va[1]) or is_ptr_kind(vb[1])
+                    or is_struct_kind(va[1])
+                    or is_struct_kind(vb[1])) and va[1] != vb[1]:
+                if is_ptr_kind(va[1]) and is_ptr_kind(vb[1]):
+                    raise self._ptr_mismatch(
+                        vb[1], va[1], f"swap({a}, {b})")
+                raise ValueError(
+                    f"swap({a}, {b}) needs matching types, got "
+                    f"{self._kind_desc(va[1])} and "
+                    f"{self._kind_desc(vb[1])}")
+            self.env[a], self.env[b] = vb, va
             return
         if s.op == "return":
             if self.ret_kind == "void":
@@ -4605,7 +4885,7 @@ class Codegen:
                 "ptr", "vec", "array", "void"):
             raise ValueError(
                 "@branchless if supports scalar values only; "
-                "use cond ? a : b for vectors")
+                "use cond ? a : b for ptr/vec values")
         if e is None and t.value not in self.env:
             raise ValueError(
                 f"@branchless if without else needs {t.value} to "
@@ -4646,7 +4926,7 @@ class Codegen:
                 or is_vec(a[1]) or is_vec(b[1]):
             raise ValueError(
                 "@branchless if supports scalar values only; "
-                "use cond ? a : b for vectors")
+                "use cond ? a : b for ptr/vec values")
         if target_ty is not None:
             k = self.kind_of(target_ty)
         else:
@@ -4725,13 +5005,28 @@ class Codegen:
                     merged[v] = (tv[0], tv[1],
                                  self.merge_scope(tv[2], ev[2]))
                     continue
-                if tv[1].startswith("ptr") or ev[1].startswith("ptr"):
+                if is_ptr_kind(tv[1]) or is_ptr_kind(ev[1]):
+                    if tv[1] != ev[1]:
+                        if is_ptr_kind(tv[1]) and is_ptr_kind(ev[1]):
+                            raise self._ptr_mismatch(
+                                ev[1], tv[1],
+                                f"if branches assigning {v}")
+                        raise ValueError(
+                            f"if branches assign different types to "
+                            f"{v}: {self._kind_desc(tv[1])} vs "
+                            f"{self._kind_desc(ev[1])}")
                     k = tv[1]
-                    scope = tv[2] if tv[2] == ev[2] else f"{self.fn_name}:{v}"
+                    # 合流後はどちらかになりうる: scope は合併し
+                    # （元 scope と noalias にはしない）、形前提は
+                    # 両側で成り立つ分だけ残す。
+                    scope = self.merge_scope(tv[2], ev[2])
                     p = self.fresh(v + ".phi")
                     join_b.emit(
                         f"  {p} = phi ptr [ {tv[0]}, %{then_end.name} ], "
                         f"[ {ev[0]}, %{else_end.name} ]")
+                    extent = self.merge_extent(tv[0], ev[0])
+                    if extent is not None:
+                        self.ptr_extents[p] = extent
                     merged[v] = (p, k, scope)
                     continue
                 k = self.common_kind(tv[1], ev[1], promote_i8=False)
@@ -5141,11 +5436,20 @@ class Codegen:
         next_vals = {}
         for v in phi_vars:
             kind = phi_ssa[v][1]
-            if is_struct_kind(kind):
+            if is_struct_kind(kind) or is_ptr_kind(kind):
                 # 出口では初回値とループ後の値のどちらもありうる
                 phi_ssa[v] = (phi_ssa[v][0], kind, self.merge_scope(
                     saved_env[v][2], self.env[v][2]))
-            if kind.startswith("ptr"):
+            if is_ptr_kind(kind) or is_ptr_kind(self.env[v][1]):
+                if self.env[v][1] != kind:
+                    if is_ptr_kind(kind) \
+                            and is_ptr_kind(self.env[v][1]):
+                        raise self._ptr_mismatch(
+                            self.env[v][1], kind,
+                            f"loop assignment to {v}")
+                    raise ValueError(
+                        f"loop assigns {self._kind_desc(self.env[v][1])} "
+                        f"to {v} of type {self._kind_desc(kind)}")
                 next_vals[v] = self.env[v][0]
             else:
                 next_vals[v] = self.coerce(self.env[v], kind)[0]
@@ -5437,6 +5741,12 @@ class Codegen:
             "ctx_ty": ctx_ty, "statics": dict(self.statics),
             "static_symbols": dict(self.static_symbols),
             "scope_names": list(self.scope_names),
+            # 合流 scope（三項演算子で選んだ ptr 等）の readonly
+            # 前提と alias 関係をワーカ側でも落とさない
+            "ptr_scope_attrs": {k: set(v) for k, v
+                                in self.ptr_scope_attrs.items()},
+            "scope_parents": {k: set(v) for k, v
+                              in self.scope_parents.items()},
             "fast_math": self.fast_math, "fn_name": self.fn_name,
         })
         self.declare("declare ptr @llvm.stacksave.p0()")
@@ -5558,7 +5868,8 @@ class Codegen:
                  self.statics, self.static_symbols, self.scope_names,
                  self.ret_kind, self.fast_math, self.in_parallel_worker,
                  self.var_types, getattr(self, "ret_type", None),
-                 self.ptr_extents, self._unroll_factor)
+                 self.ptr_extents, self._unroll_factor,
+                 self.ptr_scope_attrs, self.scope_parents)
         self.fn_name = job["fn_name"]
         self.blocks = []
         self.counter = 0
@@ -5566,7 +5877,10 @@ class Codegen:
         self.inject_tunes()
         self.inject_consts()
         self.ptr_extents = {}
-        self.ptr_scope_attrs = {}
+        self.ptr_scope_attrs = {k: set(v) for k, v
+                                in job["ptr_scope_attrs"].items()}
+        self.scope_parents = {k: set(v) for k, v
+                              in job["scope_parents"].items()}
         self._unroll_factor = 1
         self.statics = job["statics"]
         self.static_symbols = job["static_symbols"]
@@ -5622,7 +5936,8 @@ class Codegen:
              self.ret_kind, self.fast_math,
              self.in_parallel_worker, self.var_types,
              self.ret_type, self.ptr_extents,
-             self._unroll_factor) = saved
+             self._unroll_factor, self.ptr_scope_attrs,
+             self.scope_parents) = saved
 
     # スピン待機の上限（タイムスタンプカウンタのサイクル数）。
     # 2^22 は TSC 2〜4GHz で約1〜2ms。回数（pause×N）で数えると
