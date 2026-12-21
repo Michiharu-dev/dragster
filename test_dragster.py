@@ -3450,10 +3450,12 @@ if os.path.exists(_CLANG_S):
             else:
                 print(f"ok: soa runtime values check={check}")
         _oob_src = ("struct P { x: i32 }\n"
+                    "fn four() -> i32 { return 4 }\n"
                     "fn main() -> i32 {\n"
                     "    static ps: soa<P, 4>\n"
-                    "    ps[4].x = 1\n"
-                    "    return ps[4].x\n"
+                    "    i: i32 = four()\n"
+                    "    ps[i].x = 1\n"
+                    "    return ps[i].x\n"
                     "}\n")
         ll = os.path.join(td, "soa_oob.ll")
         exe = os.path.join(td, "soa_oob")
@@ -3526,11 +3528,13 @@ fn main() -> i32 {
                 print(f"FAIL decay run check={check} rc={r.returncode}")
             else:
                 print(f"ok: static decay runtime values check={check}")
-        _oob_src = ("fn main() -> i32 {\n"
+        _oob_src = ("fn four() -> i32 { return 4 }\n"
+                    "fn main() -> i32 {\n"
                     "    static b: array<f32, 4>\n"
                     "    p = b\n"
-                    "    p[4] = 1.0\n"
-                    "    return i32(p[4])\n"
+                    "    i: i32 = four()\n"
+                    "    p[i] = 1.0\n"
+                    "    return i32(p[i])\n"
                     "}\n")
         ll = os.path.join(td, "decay_oob.ll")
         exe = os.path.join(td, "decay_oob")
@@ -3590,6 +3594,289 @@ fn main() -> i32 {
                 print(f"FAIL ptr run check={check} rc={r.returncode}")
             else:
                 print(f"ok: ptr ternary runtime values check={check}")
+
+# --- vcompress（filter用 圧縮ストア） ---
+ir = expect_ok("vcompress source", """
+fn filter16(a: ptr<f32, noalias, align=64>,
+            out: ptr<f32, mut, noalias>) -> i32 {
+    th: vec<f32,16> = 0.5
+    v: vec<f32,16> = vload16(a, 0)
+    return vcompress(out, 0, v > th, v)
+}
+""")
+if "llvm.masked.compressstore.v16f32" in ir and "llvm.ctpop.i64" in ir:
+    print("ok: vcompress compressstore + ctpop intrinsic")
+else:
+    FAILED.append("vcompress IR")
+    print("FAIL: vcompress IR missing compressstore/ctpop")
+expect_error("vcompress non-compare cond", """
+fn f(out: ptr<f32, mut>, v: vec<f32,16>) -> i32 {
+    return vcompress(out, 0, v, v)
+}
+""")
+expect_error("vcompress element mismatch", """
+fn f(out: ptr<i32, mut>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    return vcompress(out, 0, v > th, v)
+}
+""")
+expect_error("vcompress lane mismatch", """
+fn f(out: ptr<f32, mut>, v: vec<f32,16>, w: vec<f32,8>) -> i32 {
+    th: vec<f32,8> = 0.5
+    return vcompress(out, 0, w > th, v)
+}
+""")
+expect_error("vcompress readonly ptr", """
+fn f(out: ptr<f32>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    return vcompress(out, 0, v > th, v)
+}
+""")
+
+# vcompress の実行時値（通常/--check）と extent 超えの --check 検査
+if os.path.exists(_CLANG_S):
+    _vc_main = """
+fn main() -> i32 {
+    static a: array<f32, 32>
+    static out: array<f32, 32>
+    for i in 0..32 { a[i] = f32(i) }
+    c: i32 = 0
+    th: vec<f32,16> = 10.5
+    for k in 0..2 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        c += vcompress(out, c, v > th, v)
+    }
+    return c + i32(out[0]) + i32(out[20])
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "vc.ll")
+            exe = os.path.join(td, "vc")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_vc_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"vcompress link check={check}")
+                print(f"FAIL vcompress link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 11..31 の21個、out[0]=11, out[20]=31 -> 21+11+31=63
+            if r.returncode != 63:
+                FAILED.append(f"vcompress run check={check}")
+                print(f"FAIL vcompress run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: vcompress runtime values check={check}")
+        _vc_oob = ("fn main() -> i32 {\n"
+                   "    static out: array<f32, 4>\n"
+                   "    v: vec<f32,16> = 1.0\n"
+                   "    th: vec<f32,16> = 0.5\n"
+                   "    return vcompress(out, 0, v > th, v)\n"
+                   "}\n")
+        ll = os.path.join(td, "vc_oob.ll")
+        exe = os.path.join(td, "vc_oob")
+        with open(ll, "w") as _f:
+            _f.write(compile_src(_vc_oob, check=True))
+        r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                           capture_output=True, text=True)
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60) if r.returncode == 0 else r
+        if r.returncode != 0 and "check failed" in r.stderr:
+            print("ok: vcompress extent checked in --check")
+        else:
+            FAILED.append("vcompress oob check")
+            print(f"FAIL vcompress oob check rc={r.returncode} "
+                  f"err={r.stderr}")
+
+
+# --- vexpand（vcompress の逆: 詰まった列を真レーンへ散らす） ---
+# 読み取りなので readonly ptr でよい（vcompress との対の違い）
+ir = expect_ok("vexpand source", """
+fn scatter16(packed: ptr<f32, noalias>,
+             key: ptr<f32, noalias, align=64>,
+             out: ptr<f32, mut, noalias>) -> i32 {
+    th: vec<f32,16> = 0.5
+    base: vec<f32,16> = -1.0
+    v: vec<f32,16> = base
+    d: i32 = 0
+    (v, d) = vexpand(packed, 0, vload16(key, 0) > th, base)
+    vstore(out, 0, v)
+    return d
+}
+""")
+if "llvm.masked.expandload.v16f32" in ir and "llvm.ctpop.i64" in ir:
+    print("ok: vexpand expandload + ctpop intrinsic")
+else:
+    FAILED.append("vexpand IR")
+    print("FAIL: vexpand IR missing expandload/ctpop")
+expect_error("vexpand non-compare cond", """
+fn f(packed: ptr<f32>, v: vec<f32,16>) -> i32 {
+    w: vec<f32,16> = v
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, v, v)
+    return d
+}
+""")
+expect_error("vexpand element mismatch", """
+fn f(packed: ptr<i32>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    w: vec<f32,16> = v
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, v > th, v)
+    return d
+}
+""")
+expect_error("vexpand lane mismatch", """
+fn f(packed: ptr<f32>, v: vec<f32,16>, k: vec<f32,8>) -> i32 {
+    th: vec<f32,8> = 0.5
+    w: vec<f32,16> = v
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, k > th, v)
+    return d
+}
+""")
+expect_error("vexpand writeonly ptr", """
+fn f(packed: ptr<f32, writeonly>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    w: vec<f32,16> = v
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, v > th, v)
+    return d
+}
+""")
+expect_error("vexpand wrong arg count", """
+fn f(packed: ptr<f32>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    w: vec<f32,16> = v
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, v > th)
+    return d
+}
+""")
+# タプルで受けない使い方・宣言型と合わない受け方は案内付きエラー
+expect_error("vexpand result not tuple-assigned", """
+fn f(packed: ptr<f32>, v: vec<f32,16>) -> vec<f32,16> {
+    th: vec<f32,16> = 0.5
+    w: vec<f32,16> = vexpand(packed, 0, v > th, v)
+    return w
+}
+""")
+expect_error("vexpand tuple lane mismatch on receive", """
+fn f(packed: ptr<f32>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    w: vec<f32,8> = 0.0
+    d: i32 = 0
+    (w, d) = vexpand(packed, 0, v > th, v)
+    return d
+}
+""")
+
+# vexpand の実行時値（通常/--check）: 交互マスク（偽レーンは base 保持）・
+# 全真・全偽・i32 要素。bad は不一致の数（0 が正解）
+if os.path.exists(_CLANG_S):
+    _ve_main = """
+fn main() -> i32 {
+    static packed: array<f32, 64>
+    static key: array<f32, 32>
+    static out: array<f32, 32>
+    for i in 0..64 { packed[i] = f32(i + 100) }
+    for i in 0..32 { key[i] = f32(i % 2) }
+    bad: i32 = 0
+    c: i32 = 0
+    th: vec<f32,16> = 0.5
+    base: vec<f32,16> = -1.0
+    for k in 0..2 {
+        v: vec<f32,16> = base
+        d: i32 = 0
+        (v, d) = vexpand(packed, c, vload16(key, k * 16) < th, base)
+        c += d
+        vstore(out, k * 16, v)
+    }
+    if c != 16 { bad += 1 }
+    if out[0] != 100.0 { bad += 1 }
+    if out[1] != -1.0 { bad += 1 }
+    if out[2] != 101.0 { bad += 1 }
+    if out[15] != -1.0 { bad += 1 }
+    if out[16] != 108.0 { bad += 1 }
+    if out[30] != 115.0 { bad += 1 }
+    v2: vec<f32,16> = base
+    d2: i32 = 0
+    (v2, d2) = vexpand(packed, c, vload16(key, 0) > -0.5, base)
+    if d2 != 16 { bad += 1 }
+    vstore(out, 0, v2)
+    if out[0] != 116.0 { bad += 1 }
+    if out[15] != 131.0 { bad += 1 }
+    (v2, d2) = vexpand(packed, 0, vload16(key, 0) < -0.5, base)
+    if d2 != 0 { bad += 1 }
+    vstore(out, 0, v2)
+    if out[0] != -1.0 { bad += 1 }
+    if out[15] != -1.0 { bad += 1 }
+    static packed_i: array<i32, 16>
+    static key_i: array<i32, 16>
+    static out_i: array<i32, 16>
+    for i in 0..16 { packed_i[i] = i + 200 }
+    for i in 0..16 { key_i[i] = i % 2 }
+    base_i: vec<i32,16> = -7
+    th_i: vec<i32,16> = 0
+    vi: vec<i32,16> = base_i
+    di: i32 = 0
+    (vi, di) = vexpand(packed_i, 0, vload16(key_i, 0) > th_i, base_i)
+    if di != 8 { bad += 1 }
+    vstore(out_i, 0, vi)
+    if out_i[0] != -7 { bad += 1 }
+    if out_i[1] != 200 { bad += 1 }
+    if out_i[3] != 201 { bad += 1 }
+    if out_i[15] != 207 { bad += 1 }
+    return bad
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "ve.ll")
+            exe = os.path.join(td, "ve")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_ve_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"vexpand link check={check}")
+                print(f"FAIL vexpand link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0:
+                FAILED.append(f"vexpand run check={check}")
+                print(f"FAIL vexpand run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: vexpand runtime values check={check}")
+        _ve_oob = ("fn main() -> i32 {\n"
+                   "    static packed: array<f32, 4>\n"
+                   "    v: vec<f32,16> = 1.0\n"
+                   "    th: vec<f32,16> = 0.5\n"
+                   "    w: vec<f32,16> = v\n"
+                   "    d: i32 = 0\n"
+                   "    (w, d) = vexpand(packed, 0, v > th, v)\n"
+                   "    return d\n"
+                   "}\n")
+        ll = os.path.join(td, "ve_oob.ll")
+        exe = os.path.join(td, "ve_oob")
+        with open(ll, "w") as _f:
+            _f.write(compile_src(_ve_oob, check=True))
+        r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                           capture_output=True, text=True)
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60) if r.returncode == 0 else r
+        if r.returncode != 0 and "check failed" in r.stderr:
+            print("ok: vexpand extent checked in --check")
+        else:
+            FAILED.append("vexpand oob check")
+            print(f"FAIL vexpand oob check rc={r.returncode} "
+                  f"err={r.stderr}")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

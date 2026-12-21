@@ -1,0 +1,17 @@
+// vcompress の最小例: 条件を満たす要素だけを順序を保って詰める filter。
+//   dragster -o filter_demo examples/filter.dsr && ./filter_demo
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+fn main() -> i32 {
+    static a: array<f32, 64>
+    static out: array<f32, 64>
+    for i in 0..64 { a[i] = f32(i) }
+    c: i32 = 0
+    th: vec<f32,16> = 10.5
+    for k in 0..4 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        c += vcompress(out, c, v > th, v)
+    }
+    printf("kept=%d first=%f last=%f\n", c, f64(out[0]), f64(out[c - 1]))
+    return 0
+}

@@ -1,0 +1,30 @@
+// vexpand の最小例: vcompress で詰めた列を元の位置へ散らして戻す。
+//   dragster -o expand_demo examples/expand.dsr && ./expand_demo
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+fn main() -> i32 {
+    static a: array<f32, 64>
+    static packed: array<f32, 64>
+    static out: array<f32, 64>
+    for i in 0..64 { a[i] = f32(i) }
+    th: vec<f32,16> = 10.5
+    c: i32 = 0
+    for k in 0..4 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        c += vcompress(packed, c, v > th, v)
+    }
+    // 詰めた列を真レーンへ戻し、偽レーンは -1 のまま残す
+    base: vec<f32,16> = -1.0
+    r: i32 = 0
+    for k in 0..4 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        w: vec<f32,16> = base
+        d: i32 = 0
+        (w, d) = vexpand(packed, r, v > th, base)
+        r += d
+        vstore(out, k * 16, w)
+    }
+    printf("kept=%d restored=%d out0=%f out11=%f out63=%f\n",
+           c, r, f64(out[0]), f64(out[11]), f64(out[63]))
+    return 0
+}

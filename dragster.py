@@ -19,6 +19,9 @@ IRは -march=native（同一マシン）か --target-features 明示でコンパ
 こと。未指定のまま対象機能なしで clang に通すと clang が落ちうる）/
 飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
 比較マスク vmask(vec<i1,N>)->u64・末尾ゼロ cttz(u64)->i32（SIMD探索用）/
+圧縮ストア vcompress(p,i,cond,v)->i32（filter用、書いた個数を返す）/
+展開ロード vexpand(p,i,cond,v)->(vec<T,N>,i32)（詰まった列を真レーンへ
+散らし、偽レーンはvを残す。読んだ個数も返すので (v,c)=vexpand(...) で受ける）/
 複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
 キャスト u64(x), i32(x), f32(x), f64(x) /
 @parallel for のマルチスレッド並列実行（スレッドプール内蔵、
@@ -360,7 +363,8 @@ BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
             "vpdpbusd", "vpdpbusd_fallback",
-            "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz",
+            "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz", "vcompress",
+            "vexpand",
             "bitcast")
 
 
@@ -2326,6 +2330,8 @@ class Codegen:
                 return self.kind_range("i64")
             if name == "cttz":
                 return (0, 64)
+            if name == "vcompress":
+                return (0, 64)
             if name in ("min", "max") and node.args:
                 rs = [self.infer_range(a) for a in node.args]
                 if all(rs):
@@ -2477,6 +2483,10 @@ class Codegen:
 
     def coerce(self, val, target):
         ssa, kind, scope = val
+        if kind in ("pair", "pair_i64"):
+            raise ValueError(
+                "tuple result (addcarry / vexpand) must be received "
+                "with tuple assignment: (a, b) = ...")
         if kind == target:
             return val
         if is_ptr_kind(kind) or is_ptr_kind(target):
@@ -2817,6 +2827,8 @@ class Codegen:
             self.cur.emit(f"  call void @llvm.assume(i1 {c})")
 
     def check_index(self, idx_ssa, size, what):
+        # 通常モードは境界チェックなし（前提＋--check で検査）。
+        # 定数添字の範囲外も通常モードでは止めない方針。
         if not self.check:
             return
         self.check_range(idx_ssa, 0, size - 1, f"index into {what}")
@@ -3004,14 +3016,15 @@ class Codegen:
 
         width はアクセス要素数（スカラー1、vload/vstoreはレーン数）。
         形前提のないポインタ（派生で残量不明含む）は検査しない。
+        通常モードは境界チェックなし（前提＋--check で検査）。
         """
-        if not self.check:
-            return
         extent = self.ptr_extents.get(ptr_ssa)
         if extent is None:
             return
         size, padded = extent
         limit = size if write else size + padded
+        if not self.check:
+            return
         self.check_range(idx_ssa, 0, limit - width,
                          f"{what} index (size={size}, padded={padded})")
 
@@ -3835,6 +3848,7 @@ class Codegen:
         if is_ptr_kind(kind):
             return f"ptr<{Codegen._kind_desc(kind[len('ptr_'):])}>"
         return {"i64": "u64", "float": "f32", "double": "f64",
+                "pair": "tuple", "pair_i64": "tuple",
                 "const": "integer literal",
                 "fconst": "float literal"}.get(kind, kind)
 
@@ -4141,6 +4155,83 @@ class Codegen:
             f"{name}: variadic argument must be a scalar or ptr, "
             f"got {kind}")
 
+    def _gen_pack_args(self, name, node, write):
+        """vcompress / vexpand 共通の引数検査（対で同じ作法にする）。
+
+        (ptr, index, cond, vec) の形・要素型・レーン数・cond が比較
+        結果であること・readonly/writeonly 前提をここで一括検査する。
+        write=True は書き込み（vcompress）、False は読み取り（vexpand）。
+        """
+        if len(node.args) != 4:
+            raise ValueError(f"{name} needs (ptr, index, cond, vec)")
+        p = self.gen_expr(node.args[0])
+        if not is_ptr_kind(p[1]):
+            raise ValueError(
+                f"{name} needs ptr, got {self._kind_desc(p[1])}")
+        elem = p[1].removeprefix("ptr_")
+        if elem not in tuple(INT_KINDS) + ("float", "double"):
+            raise ValueError(
+                f"{name} needs a ptr to a numeric scalar, got "
+                f"{self._kind_desc(p[1])}")
+        idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32",
+                                  node.args[1], None, "index")[0]
+        cond = self.gen_expr(node.args[2])
+        if not is_vec(cond[1]) or vec_parts(cond[1])[0] != "i1":
+            raise ValueError(
+                f"{name} needs vec comparison result as cond, "
+                f"got {cond[1]}")
+        n = vec_parts(cond[1])[1]
+        if n > 64:
+            raise ValueError(f"{name} supports at most 64 lanes")
+        v = self.gen_expr(node.args[3])
+        if not is_vec(v[1]):
+            raise ValueError(f"{name} needs vec value")
+        if vec_parts(v[1]) != (elem, n):
+            raise ValueError(
+                f"{name} element/lane mismatch: ptr elem {elem} "
+                f"and cond {n} lanes vs {v[1]} (implicit narrowing/"
+                f"sign change is not allowed; convert the vector "
+                f"explicitly first)")
+        self.check_ptr_access(node.args[0], p[2], write, name)
+        return p, elem, idx, cond, n, v
+
+    def _mask_popcount_i32(self, name, cond, n):
+        """cond の真レーン数（マスクの popcount）を i32 で返す SSA。"""
+        mask = self.fresh(f"{name}.mask")
+        self.cur.emit(f"  {mask} = bitcast <{n} x i1> {cond[0]} to i{n}")
+        if n != 64:
+            ext = self.fresh(f"{name}.mask.ext")
+            self.cur.emit(f"  {ext} = zext i{n} {mask} to i64")
+            mask = ext
+        self.declare("declare i64 @llvm.ctpop.i64(i64)")
+        cnt64 = self.fresh(f"{name}.cnt64")
+        self.cur.emit(f"  {cnt64} = call i64 @llvm.ctpop.i64(i64 {mask})")
+        cnt = self.fresh(f"{name}.cnt")
+        self.cur.emit(f"  {cnt} = trunc i64 {cnt64} to i32")
+        return cnt
+
+    def _check_pack_extent(self, name, p, idx, cnt, write):
+        """--check: extent が分かれば終端まで範囲内か検査する。
+
+        書き込み（vcompress）は実長内のみ（詰め物への書き込みは前提
+        違反）。読み取り（vexpand）は vload と同じく詰め物まで読める
+        （確保済みゼロ領域。ただし詰まった列が詰め物に食い込む読みは
+        ゼロを値として拾うので、意味的には書き手の責任）。
+        """
+        if not self.check:
+            return
+        extent = self.ptr_extents.get(p[0])
+        if extent is None:
+            return
+        size, padded = extent
+        limit = size if write else size + padded
+        self.check_range(idx, 0, limit, f"{name} index")
+        end = self.fresh(f"{name}.end")
+        self.cur.emit(f"  {end} = add i32 {idx}, {cnt}")
+        what = (f"{name} end (size={size})" if write else
+                f"{name} end (size={size}, padded={padded})")
+        self.check_range(end, 0, limit, what)
+
     def gen_call(self, node):
         name = node.value
         if name in ("u64", "i32", "f32", "f64", "i8", "u8", "i16",
@@ -4302,6 +4393,51 @@ class Codegen:
                           f"align {align_of(v[1])}{nt}, "
                           f"!alias.scope !{sc}, !noalias !{na}")
             return (None, "void", None)
+        if name in ("vcompress", "vexpand"):
+            # vcompress(p, i, cond, v) -> i32: cond が真のレーンだけを
+            # p+i から隙間なく詰めて書き、書いた個数を返す（filter用）。
+            # vexpand(p, i, cond, v) -> (vec<T,N>, i32): p+i から詰まった
+            # 列を読み、cond が真のレーンへ順に散らす。偽レーンは v の
+            # 値を残す（expandload の passthru）。読んだ個数（= 真レーン
+            # 数）も返すので (v, c) = vexpand(...) とタプルで受ける。
+            # 個数を返さないと詰まった列を読み進められず、vmask からの
+            # popcount を書き手に強いるため（popcount 組み込みはない）。
+            # 位置は個数次第でずれるので整列前提は付けない（align=1 の
+            # compressstoreu / expandloadu 相当）。AVX-512F/BW では
+            # vpcompressd/q・vpcompressb / vpexpandd/q・vpexpandb 1命令、
+            # 無い環境では LLVM がスカラー列に展開する（正しいが速くない）。
+            write = name == "vcompress"
+            p, elem, idx, cond, n, v = self._gen_pack_args(
+                name, node, write)
+            cnt = self._mask_popcount_i32(name, cond, n)
+            self._check_pack_extent(name, p, idx, cnt, write)
+            gep = self.fresh("vgep")
+            self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
+                          f"ptr {p[0]}, i32 {idx}")
+            sc, na = self.alias_meta(p[2])
+            if write:
+                intr = ("llvm.masked.compressstore."
+                        f"{intrinsic_suffix(v[1])}")
+                # intrinsic の引数順は (値, ptr, mask)。整列は引数属性
+                # で、付けなければ align=1（LLVM 18 でも同じ形）。
+                self.declare(f"declare void @{intr}({llvm_of_kind(v[1])}, "
+                             f"ptr, <{n} x i1>)")
+                self.cur.emit(f"  call void @{intr}({llvm_of_kind(v[1])} "
+                              f"{v[0]}, ptr {gep}, "
+                              f"<{n} x i1> {cond[0]}), "
+                              f"!alias.scope !{sc}, !noalias !{na}")
+                return (cnt, "i32", None)
+            intr = f"llvm.masked.expandload.{intrinsic_suffix(v[1])}"
+            # intrinsic の引数順は (ptr, mask, passthru)。偽レーンは
+            # passthru（= v）がそのまま残る。
+            self.declare(f"declare {llvm_of_kind(v[1])} @{intr}(ptr, "
+                         f"<{n} x i1>, {llvm_of_kind(v[1])})")
+            r = self.fresh("vexpand")
+            self.cur.emit(f"  {r} = call {llvm_of_kind(v[1])} @{intr}"
+                          f"(ptr {gep}, <{n} x i1> {cond[0]}, "
+                          f"{llvm_of_kind(v[1])} {v[0]}), "
+                          f"!alias.scope !{sc}, !noalias !{na}")
+            return (((r, v[1], None), (cnt, "i32", None)), "pair", None)
         if name == "prefetch":
             # prefetch(p, i): 読み取り用・最高局所性ヒント
             p = self.gen_expr(node.args[0])
@@ -4491,7 +4627,8 @@ class Codegen:
 
     # ----- 文 -----
     # 第1引数のポインタを通して読み書きするだけの組み込み（取り込まない）
-    _PTR_ACCESS_CALLS = ("vload", "vstore", "vstore_nt", "prefetch")
+    _PTR_ACCESS_CALLS = ("vload", "vstore", "vstore_nt", "prefetch",
+                         "vcompress", "vexpand")
 
     def ptr_param_captured(self, body, pname):
         """引数ポインタ pname を本体が取り込みうるか（保守的）。
@@ -4716,10 +4853,23 @@ class Codegen:
             return
         if s.op == "tuple_assign":
             val = self.gen_expr(s.args[0])
-            if val[1] != "pair_i64" or len(s.value) != 2:
-                raise ValueError("tuple_assign needs addcarry result")
-            self.env[s.value[0]] = (val[0][0], "i64", None)
-            self.env[s.value[1]] = (val[0][1], "i64", None)
+            if val[1] not in ("pair", "pair_i64") or len(s.value) != 2:
+                raise ValueError(
+                    "tuple assignment needs a tuple result "
+                    "(addcarry / vexpand)")
+            if val[1] == "pair_i64":
+                parts = [(val[0][0], "i64", None),
+                         (val[0][1], "i64", None)]
+            else:
+                parts = list(val[0])
+            for name_, part in zip(s.value, parts):
+                ty = self.var_types.get(name_)
+                if ty is not None:
+                    # 宣言型がある変数は通常の代入と同じ変換・検査を
+                    # 通す（vec のレーン数違い等を素通りさせない）
+                    part = self.convert_for_assignment(
+                        name_, part, s.args[0], ty)
+                self.env[name_] = part
             return
         if s.op == "store":
             if self._soa_static(s.args[0]) is not None:

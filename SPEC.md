@@ -73,7 +73,19 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `hsum(v)` / `hmin(v)` / `hmax(v)`（水平リダクション。整数vecも可）、
   `prefetch(p,i)`、比較マスク `vmask(cond: vec<i1,N>) -> u64`
   （レーンiがビットi、N<=64）、末尾ゼロ `cttz(x: u64) -> i32`
-  （x=0 なら64。SIMD線形探索で一致位置を取り出す用）。
+  （x=0 なら64。SIMD線形探索で一致位置を取り出す用）、
+  圧縮ストア `vcompress(p, i, cond, v) -> i32`（cond が真のレーン
+  だけを p+i から詰めて書き、書いた個数を返す。filter 用。
+  整列前提なし。AVX-512F/BW では圧縮ストア1命令、無い環境では
+  LLVM がスカラー列に展開する）、
+  展開ロード `vexpand(p, i, cond, v) -> (vec<T,N>, i32)`（p+i から
+  詰まった列を読み、cond が真のレーンへ順に散らし、偽レーンは v の
+  値を残す。読んだ個数も返すので `(w, d) = vexpand(...)` とタプルで
+  受ける。vcompress の逆向きで、filter の復元・疎な更新用。読み取り
+  なので readonly ptr でよく、writeonly ptr はエラー。整列前提なし。
+  AVX-512F/BW では展開ロード1命令、無い環境では LLVM がスカラー列に
+  展開する。--check では extent が分かれば読み終端まで検査する。
+  読み取りは vload と同じく詰め物（padded）まで許される）。
   前提: vload/vstore のアドレスはベクトル幅に整列している（チェックなし）
 - int8積和組み込み（整数は完全一致が標準。誤差は許さない）:
   `maddubs(a: vec<u8,N>, b: vec<i8,N>) -> vec<i16,N/2>`
