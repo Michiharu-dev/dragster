@@ -3878,6 +3878,85 @@ fn main() -> i32 {
                   f"err={r.stderr}")
 
 
+# --- マスク論理演算（vec<i1,N> の & | ^ と !） ---
+# 共通型経由だと vec<i32,N> に昇格して cond に渡せなかった。
+# 範囲 filter (v > lo) & (v < hi) が vcompress の cond に書ける。
+for _op, _ins in (("&", "and"), ("|", "or"), ("^", "xor")):
+    ir = expect_ok(f"mask {_op} source", f"""
+fn f(out: ptr<f32, mut>, v: vec<f32,16>) -> i32 {{
+    lo: vec<f32,16> = 0.5
+    hi: vec<f32,16> = 2.0
+    return vcompress(out, 0, (v > lo) {_op} (v < hi), v)
+}}
+""")
+    if f"= {_ins} <16 x i1>" in ir and "llvm.masked.compressstore" in ir:
+        print(f"ok: mask {_op} keeps vec<i1,16>")
+    else:
+        FAILED.append(f"mask {_op} IR")
+        print(f"FAIL: mask {_op} IR")
+ir = expect_ok("mask not source", """
+fn f(out: ptr<f32, mut>, v: vec<f32,16>) -> i32 {
+    th: vec<f32,16> = 0.5
+    return vcompress(out, 0, !(v > th), v)
+}
+""")
+if "= xor <16 x i1>" in ir:
+    print("ok: mask ! keeps vec<i1,16>")
+else:
+    FAILED.append("mask not IR")
+    print("FAIL: mask not IR")
+expect_error("mask lane mismatch", """
+fn f(v: vec<f32,16>, w: vec<f32,8>) -> u64 {
+    th: vec<f32,16> = 0.5
+    th8: vec<f32,8> = 0.5
+    return vmask((v > th) & (w > th8))
+}
+""")
+expect_error("not on numeric vec", """
+fn f(v: vec<f32,16>) -> i32 {
+    return !(v)
+}
+""")
+# 範囲 filter の実行時値（通常/--check）
+if os.path.exists(_CLANG_S):
+    _range_main = """
+fn main() -> i32 {
+    static a: array<f32, 32>
+    static out: array<f32, 32>
+    for i in 0..32 { a[i] = f32(i) }
+    c: i32 = 0
+    lo: vec<f32,16> = 10.5
+    hi: vec<f32,16> = 20.5
+    for k in 0..2 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        c += vcompress(out, c, (v > lo) & (v < hi), v)
+    }
+    return c + i32(out[0]) + i32(out[9])
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "range.ll")
+            exe = os.path.join(td, "range")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_range_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"range filter link check={check}")
+                print(f"FAIL range filter link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 11..20 の10個、out[0]=11, out[9]=20 -> 10+11+20=41
+            if r.returncode != 41:
+                FAILED.append(f"range filter run check={check}")
+                print(f"FAIL range filter run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: range filter runtime values check={check}")
+
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)

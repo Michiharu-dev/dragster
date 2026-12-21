@@ -3293,10 +3293,26 @@ class Codegen:
                     r = self.fresh("not")
                     self.cur.emit(f"  {r} = xor i1 {v[0]}, true")
                     return (r, "i1", None)
+                if is_vec(v[1]) and vec_parts(v[1])[0] == "i1":
+                    # マスクの反転。型は vec<i1,N> のまま保つので
+                    # vcompress / vexpand / vmask / ?: の cond に
+                    # そのまま渡せる。
+                    n = vec_parts(v[1])[1]
+                    true_v = "<" + ", ".join(["i1 true"] * n) + ">"
+                    r = self.fresh("not")
+                    self.cur.emit(
+                        f"  {r} = xor {llvm_of_kind(v[1])} "
+                        f"{v[0]}, {true_v}")
+                    return (r, v[1], None)
                 if is_ptr_kind(v[1]):
                     r = self.fresh("not")
                     self.cur.emit(f"  {r} = icmp eq ptr {v[0]}, null")
                     return (r, "i1", None)
+                if is_vec(v[1]):
+                    raise ValueError(
+                        "! on a vec needs a comparison result "
+                        f"(vec<i1,N>), got {self._kind_desc(v[1])}; "
+                        "compare first, e.g. !(v > th)")
                 k = self.common_kind(v[1], "const")
                 v = self.coerce(v, k)
                 r = self.fresh("not")
@@ -3548,6 +3564,21 @@ class Codegen:
                     return (str(folded), "const", None)
         if is_ptr_kind(a[1]) or is_ptr_kind(b[1]):
             return self.gen_ptr_binop(oper, a, b, node)
+        if oper in ("&", "|", "^") and is_vec(a[1]) and is_vec(b[1]) \
+                and vec_parts(a[1])[0] == "i1" \
+                and vec_parts(b[1])[0] == "i1":
+            # マスク同士の論理演算。共通型経由だと vec<i32,N> に
+            # 昇格して cond に渡せなくなるので、vec<i1,N> のまま
+            # and/or/xor を出す。範囲 filter の
+            # (v > lo) & (v < hi) がこれで書ける。
+            if vec_parts(a[1])[1] != vec_parts(b[1])[1]:
+                raise ValueError(
+                    f"vec width mismatch {a[1]} vs {b[1]}")
+            ins = {"&": "and", "|": "or", "^": "xor"}[oper]
+            r = self.fresh("mask")
+            self.cur.emit(f"  {r} = {ins} {llvm_of_kind(a[1])} "
+                          f"{a[0]}, {b[0]}")
+            return (r, a[1], None)
         if oper in ("<<", ">>"):
             if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
                     or (is_vec(a[1]) and vec_parts(a[1])[0] in ("float", "double")):
