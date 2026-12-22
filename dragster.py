@@ -18,7 +18,10 @@ vpdpbusd(acc,u8,i8→i32、VNNI。--target-features を明示して VNNI が
 IRは -march=native（同一マシン）か --target-features 明示でコンパイルする
 こと。未指定のまま対象機能なしで clang に通すと clang が落ちうる）/
 飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
-比較マスク vmask(vec<i1,N>)->u64・末尾ゼロ cttz(u64)->i32（SIMD探索用）/
+比較マスク vec<i1,N>（明示レーン数必須。ローカル変数・引数・戻り値の
+値型として宣言でき、再利用できる。スカラー i1 / array<i1,N> / ptr<i1> /
+structフィールド / static 格納は不可）・vmask(vec<i1,N>)->u64・
+末尾ゼロ cttz(u64)->i32（SIMD探索用）/
 圧縮ストア vcompress(p,i,cond,v)->i32（filter用、書いた個数を返す）/
 展開ロード vexpand(p,i,cond,v)->(vec<T,N>,i32)（詰まった列を真レーンへ
 散らし、偽レーンはvを残す。読んだ個数も返すので (v,c)=vexpand(...) で受ける）/
@@ -849,6 +852,14 @@ class Parser:
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
             return Type("u64")
+        if t.text == "i1":
+            # i1 は比較マスクの要素専用。スカラー型としては開けない
+            # （array<i1,N> / ptr<i1> もここを通って同じ案内になる）。
+            raise self.error(
+                "i1 is not a scalar type; a comparison mask is "
+                "vec<i1,N> with an explicit lane count, usable as a "
+                "local variable, parameter, or return value "
+                "(no scalar i1, array<i1,N>, or ptr<i1>)", t)
         if t.text in ("i8", "u8", "i16", "u16", "i32", "u32"):
             return Type(t.text)
         if t.text in ("f32", "f64"):
@@ -862,7 +873,20 @@ class Parser:
             return Type(t.text, attrs=attrs)
         if t.text == "vec":
             # vec<f32,16> 明示幅 / vec<f32> ネイティブ幅（--simd-bits）
+            # vec<i1,16> 比較マスクの値型（明示レーン数必須。ネイティブ
+            # 幅にすると 512 レーンになって比較結果と合わないため）
             self.expect("<")
+            if self.peek().text == "i1":
+                self.next()
+                elem = Type("i1")
+                if not self.accept(","):
+                    raise self.error(
+                        "vec<i1,N> needs an explicit lane count "
+                        "(vec<i1> has no native width; write the "
+                        "comparison's lane count, e.g. vec<i1,16>)", t)
+                size = self.parse_size_expr((">",))
+                self.expect_gt()
+                return Type("vec", elem=elem, size=size)
             elem = self.parse_type()
             size = 0
             if self.accept(","):
@@ -879,9 +903,15 @@ class Parser:
             attrs = []
             elem = None
             if self.accept("<"):
+                if self.peek().text == "vec":
+                    raise self.error(
+                        "ptr element cannot be vec<...>; a mask "
+                        "vec<i1,N> is a value, not storage "
+                        "(keep it in a variable, parameter, or "
+                        "return value)", t)
                 if self.peek().text in ("int", "u64", "f32", "f64", "array",
-                                        "i8", "u8", "i16", "u16", "i32",
-                                        "u32", "ptr", "soa") \
+                                        "i1", "i8", "u8", "i16", "u16",
+                                        "i32", "u32", "ptr", "soa") \
                         or self.peek().text in self.struct_names:
                     elem = self.parse_type()
                     if self.peek().text in (">", ">>"):
@@ -1518,6 +1548,20 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
             raise ValueError(
                 f"vec element must be a numeric scalar, "
                 f"got {ty.elem.kind}<...>")
+        if ty.elem.kind == "i1":
+            # 比較マスクの値型。レーン数は明示必須（パーサでも
+            # 止めるが、内部生成の Type でも素通りさせない）。
+            # 上限は置かない: 比較結果のレーン数をそのまま名前で
+            # 持てることが目的で、vmask / vcompress / vexpand の
+            # 64 レーン上限は各組み込み側で検査する。
+            if not ty.size:
+                raise ValueError(
+                    "vec<i1,N> needs an explicit positive lane "
+                    "count (vec<i1> has no native width)")
+            n = resolve_size(ty.size, tune_values, consts)
+            if n <= 0:
+                raise ValueError(f"vec size must be positive, got {n}")
+            return f"vec:i1:{n}"
         elem = kind_of_type(ty.elem, simd_bits, tune_values, consts)
         if isinstance(ty.size, str):   # vec<f32,tune_vecwidth> / const幅
             n = resolve_size(ty.size, tune_values, consts)
@@ -1557,7 +1601,7 @@ def llvm_type(ty, simd_bits=512, tune_values=None, consts=None):
         return llvm_of_kind(
             kind_of_type(ty, simd_bits, tune_values, consts))
     return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
-            "ptr": "ptr", "void": "void",
+            "ptr": "ptr", "void": "void", "i1": "i1",
             **{k: LLVM_SCALAR.get(k, k) for k in INT_KINDS}}[ty.kind]
 
 
@@ -1570,6 +1614,11 @@ def is_vec(k):
 def vec_parts(k):
     _, elem, n = k.split(":")
     return elem, int(n)
+
+
+def is_mask_kind(k):
+    """比較マスク vec<i1,N> の kind か。"""
+    return is_vec(k) and vec_parts(k)[0] == "i1"
 
 
 def llvm_of_kind(k):
@@ -1600,11 +1649,17 @@ def align_of(kind):
         return 1
     if is_vec(kind):
         elem, n = vec_parts(kind)
+        if elem == "i1":
+            # <N x i1> の ABI 整列は詰めたバイト数の2の冪への
+            # 切り上げ（<16 x i1> は2バイト・align 2、実測）。
+            # @parallel のコンテキスト配置が LLVM レイアウトと
+            # 食い違うと stride がずれるので正確に合わせる。
+            return min(64, 1 << max(0, ((n + 7) // 8 - 1).bit_length()))
         return min(64, align_of(elem) * n)
     if isinstance(kind, str) and kind.startswith("ptr"):
         return 8
-    return {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4,
-            "i64": 8, "float": 4, "double": 8}[kind]
+    return {"i1": 1, "i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4,
+            "u32": 4, "i64": 8, "float": 4, "double": 8}[kind]
 
 
 def is_ptr_kind(k):
@@ -2033,6 +2088,17 @@ class Codegen:
                            self.consts)
         return (ssa, kind, f"{self.fn_name}:{name}")
 
+    @staticmethod
+    def _type_contains_mask(ty):
+        """型のどこかに vec<i1,N> マスクが含まれるか（格納禁止判定）。"""
+        if ty is None:
+            return False
+        if ty.kind == "vec":
+            return ty.elem is not None and ty.elem.kind == "i1"
+        if ty.kind in ("array", "ptr", "soa"):
+            return Codegen._type_contains_mask(ty.elem)
+        return False
+
     # ----- struct（値型。LLVM 名前付き構造体型にそのまま落ちる） -----
     def _validate_struct_field(self, sname, fname, fty):
         if fty.kind == "soa":
@@ -2064,6 +2130,12 @@ class Codegen:
             raise ValueError(
                 f"struct {sname} field {fname}: vec element cannot "
                 "be a struct")
+        if fty.kind == "vec" and fty.elem.kind == "i1":
+            raise ValueError(
+                f"struct {sname} field {fname}: vec<i1,N> mask "
+                "fields are not supported; keep the mask in a "
+                "local variable, parameter, or return value "
+                "(store vmask(m) as u64 if it must be kept)")
 
     def _check_struct_cycle(self, sname, stack):
         if sname in stack:
@@ -2124,6 +2196,10 @@ class Codegen:
             return (offset + a - 1) // a * a
         if is_vec(kind):
             elem, n = vec_parts(kind)
+            if elem == "i1":
+                # <N x i1> の alloc size（詰めたバイト数の2の冪
+                # 切り上げ。<24 x i1> は3でなく4、実測）
+                return 1 << max(0, ((n + 7) // 8 - 1).bit_length())
             return align_of(elem) * n
         if kind.startswith("ptr"):
             return 8
@@ -2417,6 +2493,21 @@ class Codegen:
                 f"cannot assign {self._kind_desc(kind)} to "
                 f"{self._kind_desc(target_kind)} in {what} "
                 "(structs only assign to the same struct type)")
+        if is_mask_kind(target_kind) or is_mask_kind(kind):
+            # マスクは同レーン数のマスクへだけ代入できる。数値 vec /
+            # スカラー / リテラルからの暗黙変換（broadcast 含む）や
+            # マスクから数値変数への代入は、切り捨て・ゼロ拡張を
+            # 黙って挟まないようエラーにする。数値が欲しければ
+            # vmask(m) か m ? 1 : 0 と書く。
+            if kind == target_kind:
+                return val
+            raise ValueError(
+                f"cannot assign {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target_kind)} in {what} "
+                "(a vec<i1,N> mask only assigns to a mask with "
+                "the same lane count; make it by comparison, "
+                "e.g. v > th, and read it with vmask(m) or "
+                "m ? a : b)")
         # vec: 要素同士で判定
         if is_vec(target_kind) and is_vec(kind):
             te, _ = vec_parts(target_kind)
@@ -2489,6 +2580,18 @@ class Codegen:
                 "with tuple assignment: (a, b) = ...")
         if kind == target:
             return val
+        if is_mask_kind(target):
+            # 数値・スカラー・リテラルからマスクへの変換は作らない
+            # （複合代入やループ合流で数値 vec がマスク変数へ
+            # 切り捨てで戻る経路もここで止める）。マスクから数値
+            # vec への昇格は式の中だけ従来通り許す（代入は
+            # coerce_checked が止める）。
+            raise ValueError(
+                f"cannot coerce {self._kind_desc(kind)} to "
+                f"{self._kind_desc(target)} "
+                "(a vec<i1,N> mask is made by comparison or "
+                "mask logic (& | ^ !), not by conversion or "
+                "broadcast)")
         if is_ptr_kind(kind) or is_ptr_kind(target):
             if is_ptr_kind(kind) and is_ptr_kind(target):
                 raise self._ptr_mismatch(kind, target, "conversion")
@@ -3143,6 +3246,13 @@ class Codegen:
     def to_bool(self, v):
         if v[1] == "i1":
             return v
+        if is_vec(v[1]):
+            # vec をスカラー条件にはできない（全レーンか一部か
+            # 曖昧で、従来は不正IRになっていた）。
+            raise ValueError(
+                f"vec value {self._kind_desc(v[1])} cannot be a "
+                "scalar condition; for a mask write "
+                "vmask(m) != 0 (any lane) or compare a scalar")
         if is_ptr_kind(v[1]):
             # ptr を条件に使う = null でないこと
             r = self.fresh("tobool")
@@ -3347,7 +3457,12 @@ class Codegen:
             b = self.gen_expr(node.args[2])
             # ptr 同士は要素型が一致するときだけ選べる
             # （common_kind が不一致を案内付きエラーにする）。
-            k = self.common_kind(a[1], b[1])
+            # マスク同士はマスク型のまま選ぶ（vec<i32,N> に昇格
+            # して cond に渡せなくなるのを防ぐ）。const 同士等は
+            # 従来通り共通型（i32 等）に落とす。
+            k = a[1] if a[1] == b[1] and (
+                is_mask_kind(a[1]) or a[1] == "i1") \
+                else self.common_kind(a[1], b[1])
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             r = self.fresh("sel")
@@ -4319,6 +4434,11 @@ class Codegen:
             if not is_vec(v[1]):
                 raise ValueError(f"{name} needs vec")
             elem, _n = vec_parts(v[1])
+            if elem == "i1":
+                raise ValueError(
+                    f"{name} does not take a vec<i1,N> mask; "
+                    "count true lanes with vmask(m) and popcount, "
+                    "or select numbers first (m ? 1 : 0)")
             ty = llvm_of_kind(v[1])
             if elem in ("float", "double") and not self.fast_math \
                     and not self.check:
@@ -4961,7 +5081,9 @@ class Codegen:
             va, vb = self.env[a], self.env[b]
             if (is_ptr_kind(va[1]) or is_ptr_kind(vb[1])
                     or is_struct_kind(va[1])
-                    or is_struct_kind(vb[1])) and va[1] != vb[1]:
+                    or is_struct_kind(vb[1])
+                    or is_vec(va[1]) or is_vec(vb[1])) \
+                    and va[1] != vb[1]:
                 if is_ptr_kind(va[1]) and is_ptr_kind(vb[1]):
                     raise self._ptr_mismatch(
                         vb[1], va[1], f"swap({a}, {b})")
@@ -5210,7 +5332,13 @@ class Codegen:
                         self.ptr_extents[p] = extent
                     merged[v] = (p, k, scope)
                     continue
-                k = self.common_kind(tv[1], ev[1], promote_i8=False)
+                # マスク同士の合流はマスク型のまま（vec<i32,N> に
+                # 化けて cond に渡せなくなるのを防ぐ）。const 同士
+                # 等は従来通り共通型に落とす。
+                k = tv[1] if tv[1] == ev[1] and (
+                    is_mask_kind(tv[1]) or tv[1] == "i1") \
+                    else self.common_kind(tv[1], ev[1],
+                                          promote_i8=False)
                 self.cur = then_end
                 tv = self.coerce(tv, k)
                 self.cur = else_end
@@ -5868,8 +5996,10 @@ class Codegen:
             if kind.startswith("ptr"):
                 size = align = 8
             elif is_vec(kind):
-                elem, n = vec_parts(kind)
-                size = align_of(elem) * n
+                # マスク <N x i1> は詰め格納でサイズがレーン数と
+                # 違う。LLVM レイアウトと一致させるため size_of_kind
+                # 経由にする（数値 vec では従来と同値）。
+                size = self.size_of_kind(kind)
                 align = align_of(kind)
             elif is_struct_kind(kind):
                 size = self.size_of_kind(kind)
@@ -6544,6 +6674,13 @@ finish:
                 if s.value in self.statics:
                     raise ValueError(
                         f"duplicate static {s.value} in {name}")
+                if self._type_contains_mask(ty):
+                    raise ValueError(
+                        f"static {s.value} in {name}: vec<i1,N> "
+                        "masks are values, not storage; keep the "
+                        "mask in a local variable, parameter, or "
+                        "return value (store vmask(m) as u64 if it "
+                        "must be kept)")
                 if ty.kind in ("array", "soa") and (
                         s.value in self.consts
                         or s.value.startswith("tune_")
@@ -6847,6 +6984,9 @@ finish:
         out.append("declare double @llvm.minnum.f64(double, double)")
         out.append("declare double @llvm.maxnum.f64(double, double)")
         for line in sorted(self.declares):
+            if self.used_parallel and \
+                    line == "declare i64 @llvm.ctpop.i64(i64)":
+                continue   # プールランタイム側でも宣言するため重複させない
             if line not in out:
                 out.append(line)
         for ext in self.externs:

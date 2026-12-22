@@ -3956,6 +3956,270 @@ fn main() -> i32 {
             else:
                 print(f"ok: range filter runtime values check={check}")
 
+# --- マスク変数 vec<i1,N>（宣言・再代入・引数・戻り値で再利用） ---
+# 比較結果を1回作って vcompress / vexpand / vmask / 三項で使い回す
+# 定番形。型を宣言できなかった穴の修正。
+ir = expect_ok("mask variable decl/param/return source", """
+fn flip(m: vec<i1,16>) -> vec<i1,16> { return !m }
+fn bits(m: vec<i1,16>) -> u64 { return vmask(m) }
+fn f(out: ptr<f32, mut>, packed: ptr<f32>, v: vec<f32,16>) -> i32 {
+    lo: vec<f32,16> = 0.5
+    hi: vec<f32,16> = 2.0
+    m: vec<i1,16> = (v > lo) & (v < hi)
+    c: i32 = vcompress(out, 0, m, v)
+    (w, d) = vexpand(packed, 0, m, v)
+    m = flip(m)
+    sel: vec<f32,16> = m ? v : w
+    return c + d + i32(bits(m)) + i32(hsum(sel))
+}
+""")
+if "noundef <16 x i1> @flip(<16 x i1> noundef %m)" in ir \
+        and "llvm.masked.compressstore" in ir \
+        and "llvm.masked.expandload" in ir \
+        and "select <16 x i1>" in ir:
+    print("ok: mask variable IR (param/return/compress/expand/select)")
+else:
+    FAILED.append("mask variable IR")
+    print("FAIL: mask variable IR shape")
+# 三項の両辺・if合流でもマスク型を保つ（vec<i32,N> に化けない）
+ir = expect_ok("mask ternary/if merge keeps type", """
+fn f(v: vec<f32,16>, w: vec<f32,16>) -> u64 {
+    m: vec<i1,16> = v > w
+    m = vmask(m) > 0 ? m : !m
+    if vmask(m) > 0 { m = w > v } else { m = v == w }
+    for i in 0..2 { m = m | (v > w) }
+    return vmask(m)
+}
+""")
+if "select i1" in ir and "phi <16 x i1>" in ir:
+    print("ok: mask ternary/if/loop merge stays vec<i1,16>")
+else:
+    FAILED.append("mask merge IR")
+    print("FAIL: mask merge IR shape")
+# 64レーン超の宣言自体は可（比較結果をそのまま持てる）。上限は
+# vmask / vcompress / vexpand 側の検査。
+expect_ok("mask variable over 64 lanes decl", """
+fn f(v: vec<i8,128>, w: vec<i8,128>) -> vec<i8,128> {
+    m: vec<i1,128> = v > w
+    return m ? v : w
+}
+""")
+expect_error("mask variable over 64 lanes vmask", """
+fn f(v: vec<i8,128>) -> u64 {
+    m: vec<i1,128> = v > v
+    return vmask(m)
+}
+""")
+# 開けていない範囲・型検査の迂回は全部エラー
+for _name, _src in (
+    ("scalar i1 decl", """
+fn f() -> i32 { x: i1 = 1
+    return i32(x) }
+"""),
+    ("vec<i1> without lane count", """
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1> = v > v
+    return vmask(m) }
+"""),
+    ("vec<i1,0>", """
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1,0> = v > v
+    return vmask(m) }
+"""),
+    ("array<i1,N> static", """
+fn f() -> i32 { static b: array<i1, 16>
+    return 0 }
+"""),
+    ("ptr<i1> param", """
+fn f(p: ptr<i1>) -> i32 { return 0 }
+"""),
+    ("ptr<vec<i1,16>> param", """
+fn f(p: ptr<vec<i1,16>>) -> i32 { return 0 }
+"""),
+    ("struct mask field", """
+struct S { m: vec<i1,16> }
+fn f(s: S) -> i32 { return 0 }
+"""),
+    ("static mask", """
+fn f() -> i32 { static m: vec<i1,16>
+    return 0 }
+"""),
+    ("static array of masks", """
+fn f(v: vec<f32,16>) -> u64 { static b: array<vec<i1,16>, 2>
+    b[0] = v > v
+    return vmask(b[0]) }
+"""),
+    ("extern mask param", """
+extern fn g(m: vec<i1,16>) -> i32
+fn f() -> i32 { return 0 }
+"""),
+    ("mask decl from numeric vec", """
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1,16> = v
+    return vmask(m) }
+"""),
+    ("mask decl broadcast 1", """
+fn f() -> u64 { m: vec<i1,16> = 1
+    return vmask(m) }
+"""),
+    ("mask decl broadcast 0", """
+fn f() -> u64 { m: vec<i1,16> = 0
+    return vmask(m) }
+"""),
+    ("mask decl scalar comparison splat", """
+fn f(x: i32) -> u64 { m: vec<i1,16> = x > 0
+    return vmask(m) }
+"""),
+    ("mask decl lane mismatch", """
+fn f(v: vec<f32,8>) -> u64 { m: vec<i1,16> = v > v
+    return vmask(m) }
+"""),
+    ("mask reassign numeric vec", """
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1,16> = v > v
+    m = v
+    return vmask(m) }
+"""),
+    ("mask reassign lane mismatch", """
+fn f(v: vec<f32,16>, w: vec<f32,8>) -> u64 {
+    m: vec<i1,16> = v > v
+    m = w > w
+    return vmask(m) }
+"""),
+    ("numeric var from mask", """
+fn f(v: vec<f32,16>) -> i32 { m: vec<i1,16> = v > v
+    x: vec<i32,16> = m
+    return hsum(x) }
+"""),
+    ("mask arg lane mismatch", """
+fn g(m: vec<i1,8>) -> u64 { return vmask(m) }
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1,16> = v > v
+    return g(m) }
+"""),
+    ("mask arg numeric vec", """
+fn g(m: vec<i1,16>) -> u64 { return vmask(m) }
+fn f(v: vec<f32,16>) -> u64 { return g(v) }
+"""),
+    ("mask return numeric vec", """
+fn f(v: vec<f32,16>) -> vec<i1,16> { return v }
+"""),
+    ("mask return lane mismatch", """
+fn f(v: vec<f32,8>) -> vec<i1,16> { return v > v }
+"""),
+    ("mask compound +=", """
+fn f(v: vec<f32,16>) -> u64 { m: vec<i1,16> = v > v
+    m += m
+    return vmask(m) }
+"""),
+    ("mask swap lane mismatch", """
+fn f(v: vec<f32,16>, w: vec<f32,8>) -> u64 {
+    a: vec<i1,16> = v > v
+    b: vec<i1,8> = w > w
+    swap(a, b)
+    return vmask(a) }
+"""),
+    ("mask as scalar condition", """
+fn f(v: vec<f32,16>) -> i32 { m: vec<i1,16> = v > v
+    if m { return 1 }
+    return 0 }
+"""),
+    ("hsum mask", """
+fn f(v: vec<f32,16>) -> i32 { m: vec<i1,16> = v > v
+    return hsum(m) }
+"""),
+    ("bitcast to mask", """
+fn f(x: u64) -> u64 { m = bitcast<vec<i1,64>>(x)
+    return vmask(m) }
+"""),
+):
+    expect_error(_name, _src)
+# @parallel と vcompress の併用で ctpop の declare が重複しない
+ir = expect_ok("parallel + vcompress ctpop declare once", """
+fn main() -> i32 {
+    static a: array<f32, 32>
+    static out: array<f32, 32>
+    v: vec<f32,16> = vload16(a, 0)
+    th: vec<f32,16> = 0.5
+    m: vec<i1,16> = v > th
+    c: i32 = vcompress(out, 0, m, v)
+    @parallel
+    for i in 0..16 { out[i] = f32(c) }
+    return c
+}
+""")
+if ir.count("declare i64 @llvm.ctpop.i64(i64)") == 1:
+    print("ok: ctpop declared once with @parallel")
+else:
+    FAILED.append("ctpop declare duplicate")
+    print("FAIL: ctpop declare duplicate with @parallel")
+# 実行時値（通常/--check）: 同じマスクで filter して復元、引数・
+# 戻り値・三項・if合流・ループ・@parallel キャプチャ
+# （コンテキスト構造体への store/load 経由）まで通す。
+if os.path.exists(_CLANG_S):
+    _mask_main = """
+fn flip(m: vec<i1,16>) -> vec<i1,16> { return !m }
+fn bits(m: vec<i1,16>) -> u64 { return vmask(m) }
+fn main() -> i32 {
+    static a: array<f32, 32>
+    static out: array<f32, 32>
+    static back: array<f32, 32>
+    static par: array<f32, 16>
+    for i in 0..32 { a[i] = f32(i) }
+    lo: vec<f32,16> = 10.5
+    hi: vec<f32,16> = 20.5
+    zero: vec<f32,16> = 0.0
+    c: i32 = 0
+    for k in 0..2 {
+        v: vec<f32,16> = vload16(a, k * 16)
+        m: vec<i1,16> = (v > lo) & (v < hi)
+        start: i32 = c
+        c += vcompress(out, c, m, v)
+        (w, d) = vexpand(out, start, m, zero)
+        c += d - 5
+        vstore(back, k * 16, w)
+    }
+    v: vec<f32,16> = vload16(a, 0)
+    m: vec<i1,16> = (v > lo) & (v < hi)
+    score: i32 = c + i32(out[0]) + i32(out[9])
+        + i32(back[11]) + i32(back[20]) + i32(back[10])
+    score += bits(m) == 63488 ? 1 : 0
+    score += bits(flip(m)) == 2047 ? 2 : 0
+    m2: vec<i1,16> = c > 0 ? m : flip(m)
+    score += bits(m2) == 63488 ? 4 : 0
+    if c > 0 { m2 = flip(m) } else { m2 = m }
+    score += bits(m2) == 2047 ? 8 : 0
+    for i in 0..2 { m2 = m2 | m }
+    score += bits(m2) == 65535 ? 16 : 0
+    score += bits(m ^ flip(m)) == 65535 ? 32 : 0
+    score += bits(!(m & flip(m))) == 65535 ? 64 : 0
+    @parallel
+    for i in 0..16 {
+        par[i] = f32(i32((vmask(m) >> u64(i)) & 1))
+    }
+    score += i32(par[11]) + i32(par[15]) + i32(par[10])
+    return score
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "maskvar.ll")
+            exe = os.path.join(td, "maskvar")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_mask_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe, "-pthread"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"mask variable link check={check}")
+                print(f"FAIL mask variable link check={check}: "
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # c=10, out=11..20, back[11]=11, back[20]=20, back[10]=0
+            # -> 72。検査得点 1+2+4+8+16+32+64=127、par=1+1+0=2
+            if r.returncode != 201:
+                FAILED.append(f"mask variable run check={check}")
+                print(f"FAIL mask variable run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: mask variable runtime values check={check}")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
