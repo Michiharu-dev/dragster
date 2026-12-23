@@ -3463,6 +3463,18 @@ class Codegen:
             k = a[1] if a[1] == b[1] and (
                 is_mask_kind(a[1]) or a[1] == "i1") \
                 else self.common_kind(a[1], b[1])
+            if is_mask_kind(c[1]) and not is_vec(k) and (
+                    k in INT_KINDS or k in ("float", "double")):
+                # マスク条件で両辺がスカラー数値なら、辺の共通型を
+                # 条件のレーン数へ broadcast する（m ? 1 : 0 は
+                # vec<i32,N>、m ? 1.0 : 0.0 は vec<f32,N>）。片辺だけ
+                # スカラーの形は common_kind が既に vec を返すので、
+                # ここは両辺スカラーの穴だけを埋める。ptr / struct /
+                # i1（スカラー比較同士）の辺は対象外で従来通り
+                # エラー: マスクを broadcast で作る経路は開けない。
+                # 変換自体は coerce の splat に任せるので、定数
+                # スプラットも実行時スカラーの複製も既存経路と同じ。
+                k = f"vec:{k}:{vec_parts(c[1])[1]}"
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             r = self.fresh("sel")
@@ -3470,9 +3482,11 @@ class Codegen:
                 if not is_vec(k) or vec_parts(c[1])[0] != "i1" \
                         or vec_parts(c[1])[1] != vec_parts(k)[1]:
                     raise ValueError(
-                        "vec condition in ?: needs vec branches "
-                        f"of the same lane count, got condition "
-                        f"{c[1]} and branches {self._kind_desc(k)}")
+                        "vec condition in ?: needs a vec<i1,N> mask "
+                        "condition and branches that are vec of the "
+                        "same lane count or scalar numbers to "
+                        f"broadcast, got condition {c[1]} and "
+                        f"branches {self._kind_desc(k)}")
                 self.cur.emit(f"  {r} = select {llvm_of_kind(c[1])} {c[0]}, "
                               f"{llvm_of_kind(k)} {a[0]}, {llvm_of_kind(k)} {b[0]}")
             else:

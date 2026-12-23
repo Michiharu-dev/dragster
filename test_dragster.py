@@ -4220,6 +4220,127 @@ fn main() -> i32 {
             else:
                 print(f"ok: mask variable runtime values check={check}")
 
+# --- マスク条件三項のスカラー辺 broadcast（m ? 1 : 0） ---
+# GUIDE と hsum のエラー文が「数値が欲しければ m ? 1 : 0」と案内
+# していたのに、両辺スカラーだと vec 辺必須エラーになっていた穴。
+# 片辺だけスカラーは従来から通っていた。辺の共通型を条件レーン数
+# の vec に上げて coerce の splat に通す（整数リテラル辺は
+# vec<i32,N>、浮動小数点リテラル辺は vec<f32,N>）。
+ir = expect_ok("mask ternary scalar branches source", """
+fn f(v: vec<f32,16>, w: vec<f32,16>, s: i32) -> i32 {
+    m: vec<i1,16> = v > w
+    x: vec<i32,16> = m ? 1 : 0
+    y: vec<f32,16> = m ? 1.0 : 0.0
+    z: vec<i32,16> = m ? s : 0
+    return hsum(x) + i32(hsum(y)) + hsum(z)
+}
+""")
+if "select <16 x i1>" in ir and "<16 x i32> <i32 1" in ir \
+        and "<16 x float> <float 1.0" in ir \
+        and "shufflevector <16 x i32>" in ir:
+    print("ok: mask ternary scalar branches broadcast IR")
+else:
+    FAILED.append("mask ternary scalar branches IR")
+    print("FAIL: mask ternary scalar branches IR shape")
+# 64レーン超でも select なので上限なし。狭い vec への宣言は
+# 三項の値域推論（0..1）で通る（スカラー条件三項と同じ扱い）。
+expect_ok("mask ternary scalar branches over 64 lanes", """
+fn f(v: vec<i8,128>, w: vec<i8,128>) -> i32 {
+    y: vec<i32,128> = (v > w) ? 1 : 0
+    return hsum(y)
+}
+""")
+expect_ok("mask ternary scalar branches to vec<i8> decl", """
+fn f(v: vec<f32,16>) -> i32 {
+    x: vec<i8,16> = (v > v) ? 1 : 0
+    return hsum(x)
+}
+""")
+# 開けていない範囲: ptr / struct / スカラー比較同士の辺、非マスク
+# vec 条件、レーン数違いの vec 辺は従来通りエラー
+for _name, _src in (
+    ("mask ternary ptr branches", """
+fn f(v: vec<f32,16>, p: ptr<f32>, q: ptr<f32>) -> ptr<f32> {
+    return (v > v) ? p : q }
+"""),
+    ("mask ternary struct branches", """
+struct S { x: i32 }
+fn f(v: vec<f32,16>, a: S, b: S) -> S { return (v > v) ? a : b }
+"""),
+    ("mask ternary scalar bool branches", """
+fn f(v: vec<f32,16>, x: i32, y: i32) -> u64 {
+    m: vec<i1,16> = (v > v) ? (x > 0) : (y > 0)
+    return vmask(m) }
+"""),
+    ("non-mask vec cond scalar branches", """
+fn f(v: vec<f32,16>) -> i32 {
+    y: vec<i32,16> = v ? 1 : 0
+    return hsum(y) }
+"""),
+    ("mask ternary vec branch lane mismatch", """
+fn f(v: vec<f32,16>) -> i32 {
+    x: vec<i32,8> = 1
+    y: vec<i32,16> = (v > v) ? x : 0
+    return hsum(y) }
+"""),
+):
+    expect_error(_name, _src)
+# 隣接構文の回帰: スカラー条件（スカラー辺 / vec辺）、マスク条件
+# （vec辺同士 / 片辺スカラー / マスク辺同士）は従来通り
+expect_ok("ternary adjacent forms regression", """
+fn f(v: vec<f32,16>, w: vec<f32,16>, c: i32) -> i32 {
+    a: i32 = c > 0 ? 1 : 0
+    b: vec<f32,16> = c > 0 ? v : w
+    d: vec<f32,16> = (v > w) ? v : w
+    e: vec<f32,16> = (v > w) ? v : 0.0
+    m: vec<i1,16> = (v > w) ? (v > w) : (w > v)
+    return a + i32(hsum(b)) + i32(hsum(d)) + i32(hsum(e))
+        + i32(vmask(m))
+}
+""")
+# 実行時値（通常/--check）: 真レーン8個（8..15）で数える
+if os.path.exists(_CLANG_S):
+    _mask_ternary_main = """
+fn main() -> i32 {
+    static a: array<f32, 16>
+    for i in 0..16 { a[i] = f32(i) }
+    v: vec<f32,16> = vload16(a, 0)
+    th: vec<f32,16> = 7.5
+    m: vec<i1,16> = v > th
+    s: i32 = 3
+    score: i32 = hsum(m ? 1 : 0)
+    score += i32(hsum(m ? 1.0 : 0.0))
+    score += hsum(m ? s : 0)
+    score += hsum((v > th) ? 2 : 1)
+    x: vec<i8,16> = m ? 1 : 0
+    score += hsum(x)
+    score += hsum(m ? ((v < th) ? 10 : 2) : 1)
+    return score
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "maskternary.ll")
+            exe = os.path.join(td, "maskternary")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_mask_ternary_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe, "-pthread"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"mask ternary link check={check}")
+                print(f"FAIL mask ternary link check={check}: "
+                      f"{r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 真8レーン: 8 + 8 + 24 + 24 + 8 + 24 = 96
+            if r.returncode != 96:
+                FAILED.append(f"mask ternary run check={check}")
+                print(f"FAIL mask ternary run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: mask ternary runtime values check={check}")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
