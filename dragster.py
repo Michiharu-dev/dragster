@@ -3712,7 +3712,19 @@ class Codegen:
             if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
                     or (is_vec(a[1]) and vec_parts(a[1])[0] in ("float", "double")):
                 raise ValueError("shift on float")
-            if is_vec(a[1]):
+            if is_vec(a[1]) and vec_parts(a[1])[0] == "i1" \
+                    and is_vec(b[1]) and vec_parts(b[1])[0] == "i1":
+                # マスク同士のシフト。vec<i1,N> のまま shl/lshr を
+                # 出すとシフト量1がビット幅1以上で poison になる。
+                # マスク同士の + - * / % と同じく vec<i32,N> へ
+                # 昇格してからシフトする（0/1 << 0/1 = 0/1/2）。
+                # 片辺だけマスクの形（m << 1 / m << n）は従来通り
+                # エラー（m + 1 がエラーなのと揃える）。
+                if vec_parts(a[1])[1] != vec_parts(b[1])[1]:
+                    raise ValueError(
+                        f"vec width mismatch {a[1]} vs {b[1]}")
+                k = f"vec:i32:{vec_parts(a[1])[1]}"
+            elif is_vec(a[1]):
                 k = a[1]
             elif a[1] == "const":
                 k = self.common_kind(b[1], "const")

@@ -4342,6 +4342,89 @@ fn main() -> i32 {
                 print(f"ok: mask ternary runtime values check={check}")
 
 
+# マスク同士のシフト: vec<i1,N> のまま shl/lshr を出すとシフト量1が
+# ビット幅1以上で poison になる。マスク同士の + 等と同じく
+# vec<i32,N> へ昇格してからシフトする。片辺だけマスクは従来通りエラー
+ir = expect_ok("mask shift promotes to vec<i32>", """
+fn f(v: vec<f32,16>, w: vec<f32,16>) -> i32 {
+    m: vec<i1,16> = v > w
+    x: vec<i32,16> = m << m
+    y: vec<i32,16> = (v > w) >> (w > v)
+    return hsum(x) + hsum(y)
+}
+""")
+if "shl <16 x i32>" in ir and "ashr <16 x i32>" in ir \
+        and "shl <16 x i1>" not in ir and "lshr <16 x i1>" not in ir:
+    print("ok: mask shift promoted IR (no i1 shift / poison)")
+else:
+    FAILED.append("mask shift promoted IR")
+    print("FAIL: mask shift promoted IR shape")
+for _name, _src in (
+    ("mask shift by literal", """
+fn f(v: vec<f32,16>) -> i32 {
+    m: vec<i1,16> = v > v
+    x: vec<i32,16> = m << 1
+    return hsum(x) }
+"""),
+    ("mask shift by vec<i32>", """
+fn f(v: vec<f32,16>, n: vec<i32,16>) -> i32 {
+    m: vec<i1,16> = v > v
+    x: vec<i32,16> = m << n
+    return hsum(x) }
+"""),
+    ("mask shift lane mismatch", """
+fn f(v: vec<f32,16>, w: vec<f32,8>) -> i32 {
+    x: vec<i32,16> = (v > v) << (w > w)
+    return hsum(x) }
+"""),
+    ("mask shift result is not a mask", """
+fn f(v: vec<f32,16>) -> u64 {
+    m: vec<i1,16> = v > v
+    n: vec<i1,16> = m << m
+    return vmask(n) }
+"""),
+):
+    expect_error(_name, _src)
+# 実行時値（通常/--check）: m は真8レーン、m<<m は真レーンで2、
+# m>>m は真レーンで0、(v>th)<<(v<th) は真レーンで1
+if os.path.exists(_CLANG_S):
+    _mask_shift_main = """
+fn main() -> i32 {
+    static a: array<f32, 16>
+    for i in 0..16 { a[i] = f32(i) }
+    v: vec<f32,16> = vload16(a, 0)
+    th: vec<f32,16> = 7.5
+    m: vec<i1,16> = v > th
+    score: i32 = hsum(m << m)
+    score += hsum(m >> m)
+    score += hsum((v > th) << (v < th))
+    score += hsum(m + m)
+    return score
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for check in (False, True):
+            ll = os.path.join(td, "maskshift.ll")
+            exe = os.path.join(td, "maskshift")
+            with open(ll, "w") as _f:
+                _f.write(compile_src(_mask_shift_main, check=check))
+            r = subprocess.run([_CLANG_S, ll, "-o", exe, "-pthread"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                FAILED.append(f"mask shift link check={check}")
+                print(f"FAIL mask shift link check={check}: {r.stderr}")
+                continue
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=60)
+            # 真8レーン: 16 + 0 + 8 + 16 = 40
+            if r.returncode != 40:
+                FAILED.append(f"mask shift run check={check}")
+                print(f"FAIL mask shift run check={check} "
+                      f"rc={r.returncode}")
+            else:
+                print(f"ok: mask shift runtime values check={check}")
+
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)
