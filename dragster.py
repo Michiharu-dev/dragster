@@ -4406,6 +4406,31 @@ class Codegen:
 
     def gen_call(self, node):
         name = node.value
+        # 組み込みの引数個数はここで一括検査する。個数が違うと
+        # node.args[0] 等で IndexError になる／余分な引数が黙って
+        # 無視される経路があった（ユーザー関数は signatures 側で
+        # 検査済み）。min/max だけ可変長（1個以上、1個は恒等）。
+        _arity = {
+            **{n: 1 for n in (
+                "u64", "i32", "f32", "f64", "i8", "u8", "i16", "u16",
+                "u32", "hsum", "hmin", "hmax", "vmask", "cttz",
+                "clamp_i8", "clamp_u8", "clamp_i16")},
+            **{n: 2 for n in (
+                "vload", "prefetch", "maddubs", "maddubs_fallback",
+                "maddwd")},
+            **{n: 3 for n in (
+                "fma", "vstore", "vstore_nt", "vpdpbusd",
+                "vpdpbusd_fallback", "addcarry")},
+            **{n: 4 for n in ("vcompress", "vexpand")},
+        }
+        if re.fullmatch(r"vload\d+", name):
+            _arity[name] = 2
+        if name in _arity and len(node.args) != _arity[name]:
+            raise ValueError(
+                f"{name}: expected {_arity[name]} args, "
+                f"got {len(node.args)}")
+        if name in ("min", "max") and not node.args:
+            raise ValueError(f"{name}: expected at least 1 arg, got 0")
         if name in ("u64", "i32", "f32", "f64", "i8", "u8", "i16",
                     "u16", "u32"):
             target = {"u64": "i64", "i32": "i32",
@@ -4420,6 +4445,11 @@ class Codegen:
             k = vals[0][1]
             for v in vals[1:]:
                 k = self.common_kind(k, v[1])
+            if is_mask_kind(k):
+                # min(m) 単独。min(m, m) が vec<i32,N> へ昇格する
+                # のと揃える（そのまま intrinsic_suffix に渡すと
+                # KeyError 'i1' で落ちていた）。
+                k = f"vec:i32:{vec_parts(k)[1]}"
             vals = [self.coerce(v, k) for v in vals]
             elem = vec_parts(k)[0] if is_vec(k) else k
             if elem in ("float", "double"):
@@ -4429,7 +4459,8 @@ class Codegen:
             else:
                 intrinsic = "llvm.umin" if name == "min" else "llvm.umax"
             ty = llvm_of_kind(k)
-            self.declare(f"declare {ty} @{intrinsic}.{intrinsic_suffix(k)}({ty}, {ty})")
+            if len(vals) > 1:
+                self.declare(f"declare {ty} @{intrinsic}.{intrinsic_suffix(k)}({ty}, {ty})")
             acc = vals[0][0]
             for v in vals[1:]:
                 r = self.fresh(name)

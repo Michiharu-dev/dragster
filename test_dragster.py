@@ -4425,6 +4425,51 @@ fn main() -> i32 {
                 print(f"ok: mask shift runtime values check={check}")
 
 
+# 組み込みの引数個数: 不足は IndexError、余分は黙って無視、に
+# なっていた経路を行番号付き案内エラーに揃える。min/max は
+# 可変長（1個は恒等）で、min(m) 単独は min(m, m) と同じく
+# vec<i32,N> へ昇格する（KeyError 'i1' で落ちていた）。
+for _name, _call in (
+    ("hsum no args", "hsum()"),
+    ("hsum extra arg", "hsum(x, x)"),
+    ("min no args", "min()"),
+    ("max no args", "max()"),
+    ("cast no args", "i32()"),
+    ("cast extra arg", "i32(s, s)"),
+    ("fma two args", "fma(v, v)"),
+    ("fma four args", "fma(v, v, v, v)"),
+    ("vload one arg", "vload(p)"),
+    ("vload16 extra arg", "vload16(p, 0, 0)"),
+    ("vstore two args", "vstore(p, 0)"),
+    ("prefetch one arg", "prefetch(p)"),
+    ("maddubs one arg", "maddubs(x)"),
+    ("vpdpbusd two args", "vpdpbusd(x, x)"),
+    ("addcarry two args", "addcarry(s, s)"),
+    ("vcompress three args", "vcompress(p, 0, m)"),
+    ("vmask no args", "vmask()"),
+    ("cttz no args", "cttz()"),
+    ("clamp no args", "clamp_i8()"),
+):
+    expect_error(_name, f"""
+fn f(v: vec<f32,16>, x: vec<i32,16>, s: i32,
+     p: ptr<i32, mut>) -> i32 {{
+    m: vec<i1,16> = v > v
+    y = {_call}
+    return 0 }}
+""")
+ir = expect_ok("min/max single mask promotes", """
+fn f(v: vec<f32,16>, w: vec<f32,16>) -> i32 {
+    m: vec<i1,16> = v > w
+    return hsum(min(m)) + hsum(max(m))
+}
+""")
+if "zext <16 x i1>" in ir and "llvm.smin.v16i32" not in ir \
+        and "llvm.smax.v16i32" not in ir:
+    print("ok: min/max single mask IR (promoted, no intrinsic)")
+else:
+    FAILED.append("min/max single mask IR")
+    print("FAIL: min/max single mask IR shape")
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)
