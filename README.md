@@ -192,6 +192,8 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   別TUに置き、Dragster側と外部関数呼び出しの条件を揃える）
 - `test_dragster.py` — 回帰テスト（`@parallel` の書き込み検出、
   `static` の thread_local 化、前提検査モード、fork後の並列実行）
+- `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
+  （通常版と前提検査版の実行時照合、注釈との組み合わせのエラー）
 - 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で
   前提を実行時チェックに変えたデバッグ版IRを生成できる（詳細は SPEC.md）
 - 対象CPU明示: `--target-cpu` / `--target-features` /
