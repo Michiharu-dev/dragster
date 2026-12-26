@@ -544,6 +544,13 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   照合・ベンチは `bench/bench_stdlib.cpp`（12085件完全一致、詳細は BENCH.md）。
   実測で std::sort / std::lower_bound に勝ったものだけを看板にする
 
+- `shogi.dsrh`: 将棋エンジン用の部品（ヘッダ。`import "shogi.dsrh";`、
+  `shogi_` 接頭辞、計算は正確）。81マスのビットボード `ShogiBB`、
+  pext 表の飛車・角・香の利き、`bmask` + `vcompress` の指し手一覧、
+  NNUE の蓄積値の差分更新・全計算、第1層（転置重み、密・疎の VNNI 積和）。
+  用途固有の形なので標準ライブラリには入れない（パーツ分けの2問目）。
+  照合は `test_shogi.py`、測定は `bench/shogi_*.dsr`（BENCH.md）
+
 ## 加速の手（ドラッグレース用）
 
 C++で書けない速度を出すための手段。全部「前提を渡す」か「汎用性を捨てる」方向。

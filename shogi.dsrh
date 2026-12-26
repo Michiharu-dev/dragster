@@ -1,0 +1,400 @@
+// Dragster 将棋ライブラリ（ヘッダ）: 将棋エンジンの重い処理の部品。
+// 使い方: import "shogi.dsrh";（パスは import するファイルからの相対。
+// 同梱ヘッダ探索により、pip install 後は別フォルダからでも読める）。
+// 名前空間はないので、関数・構造体・定数はすべて shogi_ / Shogi / SHOGI_
+// 接頭辞。stdlib.dsrh・nitro.dsrh と併用できる。計算はすべて正確
+// （近似なし。整数は参照実装と完全一致で照合している）。
+//
+// 盤の約束: マス番号 sq = 9 × y + x（x, y は 0..8。行が 9 マスずつ並ぶ形）。
+// ビットボードは
+// ShogiBB{lo, hi}（lo がマス 0..63、hi がマス 64..80）。
+//
+// 実測（bench/shogi_*.dsr、Xeon Sapphire Rapids 系 2.1GHz の VM、clang 18）:
+// - 飛車+角の利き（pext 表）: 4.0 ns。同じ表を C++ の _pext_u64 で引く版と互角
+// - 駒打ちの指し手を並べる（45手）: 7.7 ns。pop_lsb のループ（C++）は 29 ns
+// - NNUE 順伝播 512x2-16-32 の第1層まわり（疎、0 のかたまり 50〜85%）:
+//   全体で 77〜114 ns（同じ方法の C++ intrinsics 版と互角〜6% 遅い）。
+//   重みを並べ替えない密な VNNI 版（examples/nn_nnue.dsr）は約 230 ns
+// - 蓄積値の差分更新・全計算: AVX-512 で書いた C++ と互角
+// 同じ方法を C++ の intrinsics で書けば互角になる。速さは方法から来る。
+//
+// 必要な CPU 機能: pext/pdep は BMI2（無ければ遅いループ）、一覧の
+// shogi_list16 は AVX-512 VBMI2（vpcompressw。無ければスカラー列）、
+// shogi_list32 / NNUE の疎版は AVX-512F、第1層は VNNI
+// （無ければ同じ結果のフォールバック）。
+
+struct ShogiBB { lo: u64, hi: u64 }
+
+// 線1本ぶんの pext 表の引き方。mlo/mhi: 関係するマス（線上で端を除く）、
+// nlo: mlo のビット数、off: 表の先頭
+struct ShogiLine { mlo: u64, mhi: u64, nlo: i32, off: i32 }
+
+// 線の pext 表の大きさ（4 本 × 81 マスぶん、ShogiBB の個数）
+const SHOGI_LINE_TABLE = 16384
+
+// ---------- ビットボードの基本 ----------
+
+@inline
+fn shogi_bb_set(b: ShogiBB, sq: i32) -> ShogiBB {
+    if sq < 64 {
+        return ShogiBB{b.lo | (u64(1) << u64(sq)), b.hi}
+    }
+    return ShogiBB{b.lo, b.hi | (u64(1) << u64(sq - 64))}
+}
+
+// sq のビットが立っていれば 1、なければ 0
+@inline
+fn shogi_bb_test(b: ShogiBB, sq: i32) -> i32 {
+    if sq < 64 {
+        return i32((b.lo >> u64(sq)) & 1)
+    }
+    return i32((b.hi >> u64(sq - 64)) & 1)
+}
+
+@inline
+fn shogi_popcount(b: ShogiBB) -> i32 {
+    return popcnt(b.lo) + popcnt(b.hi)
+}
+
+// 一番小さいマス（空なら 128）
+@inline
+fn shogi_lsb(b: ShogiBB) -> i32 {
+    return b.lo != 0 ? cttz(b.lo) : 64 + cttz(b.hi)
+}
+
+// 一番大きいマス（空なら -1）
+@inline
+fn shogi_msb(b: ShogiBB) -> i32 {
+    return b.hi != 0 ? 127 - ctlz(b.hi) : 63 - ctlz(b.lo)
+}
+
+// sq から (dx, dy) 向きに盤の端まで進んだマス。駒（occ）に当たったら
+// そのマスを含めて止まる。表を作るとき用（探索中に呼ぶものではない）
+fn shogi_slide(sq: i32, dx: i32, dy: i32, occ: ShogiBB) -> ShogiBB {
+    r = ShogiBB{}
+    x = sq % 9
+    y = sq / 9
+    open: i32 = 1
+    for k in 1..9 {
+        nx = x + dx * k
+        ny = y + dy * k
+        // 盤の外（u32 に読み替えると負の数は大きくなる）
+        if max(u32(nx), u32(ny)) > 8 {
+            open = 0
+        }
+        if open != 0 {
+            s = ny * 9 + nx
+            r = shogi_bb_set(r, s)
+            if shogi_bb_test(occ, s) != 0 {
+                open = 0
+            }
+        }
+    }
+    return r
+}
+
+// ---------- 飛び駒の利き（pext 表） ----------
+// 線 k: 0 = 縦（筋）、1 = 横（段）、2 = 斜め（右下がり）、3 = 斜め（左下がり）
+
+@inline
+fn shogi_line_dx(k: i32) -> i32 {
+    return k == 0 ? 0 : (k == 3 ? -1 : 1)
+}
+
+@inline
+fn shogi_line_dy(k: i32) -> i32 {
+    return k == 1 ? 0 : 1
+}
+
+// 表を作る。lm: ShogiLine を 4 × 81 個、tab: ShogiBB を SHOGI_LINE_TABLE 個
+// （256KB）。起動時に1回呼ぶ。作った ShogiBB の個数を返す
+fn shogi_init_lines(lm: ptr<ShogiLine, noalias, nonnull, mut>,
+                    tab: ptr<ShogiBB, noalias, nonnull, mut>) -> i32 {
+    off: i32 = 0
+    for k in 0..4 {
+        dx = shogi_line_dx(k)
+        dy = shogi_line_dy(k)
+        for sq in 0..81 {
+            x = sq % 9
+            y = sq / 9
+            m = ShogiBB{}
+            // 線上で、その先にまだマスがある（端でない）マスだけを対象にする
+            for t in 1..8 {
+                ax = x + dx * t
+                ay = y + dy * t
+                if max(u32(ax), u32(ay), u32(ax + dx), u32(ay + dy)) <= 8 {
+                    m = shogi_bb_set(m, ay * 9 + ax)
+                }
+                bx = x - dx * t
+                by = y - dy * t
+                if max(u32(bx), u32(by), u32(bx - dx), u32(by - dy)) <= 8 {
+                    m = shogi_bb_set(m, by * 9 + bx)
+                }
+            }
+            nlo = popcnt(m.lo)
+            nb = nlo + popcnt(m.hi)
+            lm[k * 81 + sq] = ShogiLine{m.lo, m.hi, nlo, off}
+            for i in 0..(1 << nb) {
+                o = ShogiBB{pdep(u64(i), m.lo), pdep(u64(i) >> u64(nlo), m.hi)}
+                a = shogi_slide(sq, dx, dy, o)
+                b = shogi_slide(sq, 0 - dx, 0 - dy, o)
+                tab[off + i] = ShogiBB{a.lo | b.lo, a.hi | b.hi}
+            }
+            off += 1 << nb
+        }
+    }
+    return off
+}
+
+// 線 k に沿った利き（両向き。最初に当たった駒のマスを含む。駒の色は問わない）
+@inline
+fn shogi_line_attacks(lm: ptr<ShogiLine, noalias, nonnull>,
+                      tab: ptr<ShogiBB, noalias, nonnull>,
+                      k: int<0..3>, sq: int<0..80>, occ: ShogiBB) -> ShogiBB {
+    m = lm[k * 81 + sq]
+    idx = pext(occ.lo, m.mlo) | (pext(occ.hi, m.mhi) << u64(m.nlo))
+    return tab[m.off + i32(idx)]
+}
+
+@inline
+fn shogi_rook_attacks(lm: ptr<ShogiLine, noalias, nonnull>,
+                      tab: ptr<ShogiBB, noalias, nonnull>,
+                      sq: int<0..80>, occ: ShogiBB) -> ShogiBB {
+    a = shogi_line_attacks(lm, tab, 0, sq, occ)
+    b = shogi_line_attacks(lm, tab, 1, sq, occ)
+    return ShogiBB{a.lo | b.lo, a.hi | b.hi}
+}
+
+@inline
+fn shogi_bishop_attacks(lm: ptr<ShogiLine, noalias, nonnull>,
+                        tab: ptr<ShogiBB, noalias, nonnull>,
+                        sq: int<0..80>, occ: ShogiBB) -> ShogiBB {
+    a = shogi_line_attacks(lm, tab, 2, sq, occ)
+    b = shogi_line_attacks(lm, tab, 3, sq, occ)
+    return ShogiBB{a.lo | b.lo, a.hi | b.hi}
+}
+
+// 香の利き。up != 0 なら y が小さくなる向き（マス番号が減る向き）、
+// up == 0 なら y が大きくなる向き
+@inline
+fn shogi_lance_attacks(lm: ptr<ShogiLine, noalias, nonnull>,
+                       tab: ptr<ShogiBB, noalias, nonnull>,
+                       sq: int<0..80>, up: i32, occ: ShogiBB) -> ShogiBB {
+    f = shogi_line_attacks(lm, tab, 0, sq, occ)
+    // マス番号が sq より小さいマス
+    blo: u64 = sq >= 64 ? u64(0) - 1 : (u64(1) << u64(sq)) - 1
+    bhi: u64 = sq >= 64 ? (u64(1) << u64(sq - 64)) - 1 : 0
+    if up != 0 {
+        return ShogiBB{f.lo & blo, f.hi & bhi}
+    }
+    return ShogiBB{f.lo & ~blo, f.hi & ~bhi}
+}
+
+// ---------- 指し手を並べる（ビットボード → 一覧） ----------
+// 立っているマスを番号の小さい順に「tag | マス」として out に詰めて書き、
+// 書いた個数を返す。tag は呼び出し側で決める（駒種 << 7、移動元 << 7 など）。
+// pop_lsb のループと違い、手数によらずほぼ一定の時間で終わる。
+// out は 96 個ぶん書けること（詰めた先の残りは書かない）。
+
+// iota: u16 の 0..95 を作る（shogi_list16 用、align=64 で 96 個）
+fn shogi_init_iota16(p: ptr<u16, noalias, nonnull, align=64, mut>) -> void {
+    for i in 0..96 {
+        p[i] = u16(i)
+    }
+}
+
+// iota: i32 の 0..95 を作る（shogi_list32 用、align=64 で 96 個）
+fn shogi_init_iota32(p: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    for i in 0..96 {
+        p[i] = i
+    }
+}
+
+// u16 の一覧（tag | マス が 16 ビットに収まること）。AVX-512 VBMI2 で
+// vpcompressw 3回
+@inline
+fn shogi_list16(t: ShogiBB, tag: i32, iota: ptr<u16, noalias, nonnull, align=64>,
+                out: ptr<u16, noalias, nonnull, mut>) -> i32 {
+    b: vec<u16,32> = u16(tag)
+    n = vcompress(out, 0, bmask32(t.lo), vload32(iota, 0) | b)
+    n += vcompress(out, n, bmask32(t.lo >> 32), vload32(iota, 32) | b)
+    n += vcompress(out, n, bmask32(t.hi), vload32(iota, 64) | b)
+    return n
+}
+
+// i32 の一覧。AVX-512F の vpcompressd 6回
+@inline
+fn shogi_list32(t: ShogiBB, tag: i32, iota: ptr<i32, noalias, nonnull, align=64>,
+                out: ptr<i32, noalias, nonnull, mut>) -> i32 {
+    b: vec<i32,16> = tag
+    n = vcompress(out, 0, bmask16(t.lo), vload16(iota, 0) | b)
+    n += vcompress(out, n, bmask16(t.lo >> 16), vload16(iota, 16) | b)
+    n += vcompress(out, n, bmask16(t.lo >> 32), vload16(iota, 32) | b)
+    n += vcompress(out, n, bmask16(t.lo >> 48), vload16(iota, 48) | b)
+    n += vcompress(out, n, bmask16(t.hi), vload16(iota, 64) | b)
+    n += vcompress(out, n, bmask16(t.hi >> 16), vload16(iota, 80) | b)
+    return n
+}
+
+// ---------- NNUE: 蓄積値（int16、1視点 w_len 個） ----------
+// 前提: w_len は 32 の倍数、全ポインタ 64 バイト整列。重みは行ごと
+// （特徴の番号 × w_len）。足し引きは int16 のラップ（2 の補数）で、
+// 足す順によらず同じ結果になる。
+
+// out = prev − Σ w[minus] + Σ w[plus]（指し手1つぶんの差分更新）
+@hot
+fn shogi_acc_update(prev: ptr<i16, noalias, nonnull, align=64>,
+                    w: ptr<i16, noalias, nonnull, align=64>,
+                    w_len: int<32..8192>,
+                    minus: ptr<i32, noalias, nonnull>, nm: int<0..8>,
+                    plus: ptr<i32, noalias, nonnull>, np: int<0..8>,
+                    out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    @assume(w_len % 32 == 0)
+    for j in 0..w_len / 32 {
+        a = vload32(prev, j * 32)
+        for t in 0..nm {
+            a = a - vload32(w + minus[t] * w_len, j * 32)
+        }
+        for t in 0..np {
+            a = a + vload32(w + plus[t] * w_len, j * 32)
+        }
+        vstore(out, j * 32, a)
+    }
+}
+
+// out = bias + Σ w[idx]（全計算。玉が動いたとき用）
+@hot
+fn shogi_acc_refresh(bias: ptr<i16, noalias, nonnull, align=64>,
+                     w: ptr<i16, noalias, nonnull, align=64>,
+                     w_len: int<32..8192>,
+                     idx: ptr<i32, noalias, nonnull>, n: int<0..64>,
+                     out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    @assume(w_len % 32 == 0)
+    for j in 0..w_len / 32 {
+        a = vload32(bias, j * 32)
+        for t in 0..n {
+            a = a + vload32(w + idx[t] * w_len, j * 32)
+        }
+        vstore(out, j * 32, a)
+    }
+}
+
+// ---------- NNUE: 第1層（入力 4 バイトを配る VNNI、転置重み） ----------
+// 入力 x は u8 を 4 個ずつ i32 1個として持つ（x[c] がかたまり c）。
+// 第1層の重みは転置形 wt[c][o][j] = w[o][4c + j]（出力 16 個なら 1 かたまり
+// 64 バイト）で、shogi_transpose4 で作る。かたまりの数 nch の位置に詰め物の
+// かたまり（x[nch] = 0、wt の nch 行目は全 0）を置くこと（疎版が使う）。
+
+// 行優先の重み w[outs][ins]（i8）を転置形にする。ins は 4 の倍数。
+// 詰め物の 1 行（全 0）も書くので wt は (ins / 4 + 1) × outs × 4 バイト
+fn shogi_transpose4(w: ptr<i8, noalias, nonnull>, outs: int<1..1024>, ins: int<4..65536>,
+                    wt: ptr<i8, noalias, nonnull, mut>) -> void {
+    nch = ins / 4
+    for c in 0..nch {
+        for o in 0..outs {
+            for j in 0..4 {
+                wt[(c * outs + o) * 4 + j] = w[o * ins + 4 * c + j]
+            }
+        }
+    }
+    for i in 0..outs * 4 {
+        wt[nch * outs * 4 + i] = 0
+    }
+}
+
+// 蓄積値（手番側 own・相手側 opp、各 w_len 個）→ clamp(0, 127) の u8 を
+// 手番側を先に並べて x へ（2 × w_len バイト = w_len / 2 かたまり）
+@inline
+fn shogi_clamp_acc(own: ptr<i16, noalias, nonnull, align=64>,
+                   opp: ptr<i16, noalias, nonnull, align=64>,
+                   w_len: int<32..8192>,
+                   x: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    @assume(w_len % 32 == 0)
+    for k in 0..w_len / 32 {
+        vstore(x, k * 8, bitcast<vec<i32,8>>(clamp_u8(min(max(vload32(own, k * 32), 0), 127))))
+        vstore(x, w_len / 4 + k * 8, bitcast<vec<i32,8>>(clamp_u8(min(max(vload32(opp, k * 32), 0), 127))))
+    }
+}
+
+// 0 でないかたまりの番号を idx に詰めて書き、個数を返す。nch は 16 の倍数。
+// 4 つずつ回せるよう、続く 3 個に詰め物の番号 nch を書く（idx は nch + 3 個）
+@inline
+fn shogi_nnz_chunks(x: ptr<i32, noalias, nonnull, align=64>, nch: int<16..4096>,
+                    iota: ptr<i32, noalias, nonnull, align=64>,
+                    idx: ptr<i32, noalias, nonnull, mut>) -> i32 {
+    @assume(nch % 16 == 0)
+    n: i32 = 0
+    base = vload16(iota, 0)
+    // 16 グループずつ展開する（入力 1024 バイト = 16 グループなら全部展開と
+    // 同じ形になる）。4 ずつだと、同じ処理を呼び出し元に直接書いた版より
+    // 2〜3% 遅かった。@unroll(full) は nch が定数でない単体の写しで
+    // clang が「展開できない」と警告するので使わない
+    @unroll(16)
+    for g in 0..nch / 16 {
+        v = vload16(x, g * 16)
+        n += vcompress(idx, n, v != 0, base + g * 16)
+    }
+    idx[n] = nch
+    idx[n + 1] = nch
+    idx[n + 2] = nch
+    return n
+}
+
+// 出力 16 個の第1層（疎）: bias + Σ（idx[0..n] のかたまりだけ）
+@inline
+fn shogi_affine16_sparse(x: ptr<i32, noalias, nonnull, align=64>,
+                         wt: ptr<i8, noalias, nonnull, align=64>,
+                         bias: ptr<i32, noalias, nonnull, align=64>,
+                         idx: ptr<i32, noalias, nonnull>, n: i32) -> vec<i32,16> {
+    s0 = vload16(bias, 0)
+    s1: vec<i32,16> = 0
+    s2: vec<i32,16> = 0
+    s3: vec<i32,16> = 0
+    for t4 in 0..(n + 3) / 4 {
+        t = t4 * 4
+        c0 = idx[t]
+        c1 = idx[t + 1]
+        c2 = idx[t + 2]
+        c3 = idx[t + 3]
+        bx0: vec<i32,16> = x[c0]
+        bx1: vec<i32,16> = x[c1]
+        bx2: vec<i32,16> = x[c2]
+        bx3: vec<i32,16> = x[c3]
+        s0 = vpdpbusd(s0, bitcast<vec<u8,64>>(bx0), vload64(wt, c0 * 64))
+        s1 = vpdpbusd(s1, bitcast<vec<u8,64>>(bx1), vload64(wt, c1 * 64))
+        s2 = vpdpbusd(s2, bitcast<vec<u8,64>>(bx2), vload64(wt, c2 * 64))
+        s3 = vpdpbusd(s3, bitcast<vec<u8,64>>(bx3), vload64(wt, c3 * 64))
+    }
+    return s0 + s1 + s2 + s3
+}
+
+// 出力 16 個の第1層（密）: 全かたまり。nch は 4 の倍数
+@inline
+fn shogi_affine16_dense(x: ptr<i32, noalias, nonnull, align=64>,
+                        wt: ptr<i8, noalias, nonnull, align=64>,
+                        bias: ptr<i32, noalias, nonnull, align=64>,
+                        nch: int<4..4096>) -> vec<i32,16> {
+    @assume(nch % 4 == 0)
+    s0 = vload16(bias, 0)
+    s1: vec<i32,16> = 0
+    s2: vec<i32,16> = 0
+    s3: vec<i32,16> = 0
+    for c4 in 0..nch / 4 {
+        c = c4 * 4
+        bx0: vec<i32,16> = x[c]
+        bx1: vec<i32,16> = x[c + 1]
+        bx2: vec<i32,16> = x[c + 2]
+        bx3: vec<i32,16> = x[c + 3]
+        s0 = vpdpbusd(s0, bitcast<vec<u8,64>>(bx0), vload64(wt, c * 64))
+        s1 = vpdpbusd(s1, bitcast<vec<u8,64>>(bx1), vload64(wt, c * 64 + 64))
+        s2 = vpdpbusd(s2, bitcast<vec<u8,64>>(bx2), vload64(wt, c * 64 + 128))
+        s3 = vpdpbusd(s3, bitcast<vec<u8,64>>(bx3), vload64(wt, c * 64 + 192))
+    }
+    return s0 + s1 + s2 + s3
+}
+
+// 活性化 clamp(s >> 6, 0, 127) を u8 16 個にして h[0..3]（i32 4 個）へ
+@inline
+fn shogi_act16(s: vec<i32,16>, h: ptr<i32, noalias, nonnull, align=64, mut>) -> void {
+    vstore(h, 0, bitcast<vec<i32,4>>(clamp_u8(min(max(s >> 6, 0), 127))))
+}

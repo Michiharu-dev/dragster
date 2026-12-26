@@ -1,0 +1,64 @@
+// NNUE 順伝播 halfka_hm2_512x2-16-32（蓄積 int16 512x2 -> 16 -> 32 -> 1）。整数で完全一致。
+// 重みは「入力4つ × 出力全部」を並べた転置形で受け取る:
+//   w1t[c][o][j] = w1[o][4c + j]   c=0..255（+詰め物1行は全0）, o=0..15, j=0..3（1行 = 64バイト）
+//   w2t[c][o][j] = w2[o][4c + j]   c=0..3, o=0..31, j=0..3（1行 = 128バイト。入力16..31は0なので4行）
+// 入力4バイトを全レーンに配り、vpdpbusd 1回で全出力ぶん積和する（横方向の和が要らない）。
+import "../shogi.dsrh";
+
+const W = 512
+const NCH = 256    // 第1層の入力のかたまり（4バイト）の数
+
+// 第1層の後ろ（活性化・第2層・出力層）。s: 第1層の 16 出力の和（bias 込み）
+@inline
+fn tail(s: vec<i32,16>, w2t: ptr<i8, noalias, nonnull, align=64>,
+        b2: ptr<i32, noalias, nonnull, align=64>,
+        wo: ptr<i8, noalias, nonnull, align=64>, bo: i32,
+        h: ptr<i32, noalias, nonnull, align=64, mut>) -> i32 {
+    // clamp(s >> 6, 0, 127) を u8 16個にして h[0..3] に置く
+    h1 = clamp_u8(min(max(s >> 6, 0), 127))
+    vstore(h, 0, bitcast<vec<i32,4>>(h1))
+    a0 = vload16(b2, 0)
+    a1 = vload16(b2, 16)
+    @unroll(full)
+    for c in 0..4 {
+        bx: vec<i32,16> = h[c]
+        bu = bitcast<vec<u8,64>>(bx)
+        a0 = vpdpbusd(a0, bu, vload64(w2t, c * 128))
+        a1 = vpdpbusd(a1, bu, vload64(w2t, c * 128 + 64))
+    }
+    h2a = clamp_u8(min(max(a0 >> 6, 0), 127))
+    h2b = clamp_u8(min(max(a1 >> 6, 0), 127))
+    vstore(h, 8, bitcast<vec<i32,4>>(h2a))
+    vstore(h, 12, bitcast<vec<i32,4>>(h2b))
+    z: vec<i32,8> = 0
+    o = vpdpbusd(z, bitcast<vec<u8,32>>(vload8(h, 8)), vload32(wo, 0))
+    return hsum(o) + bo
+}
+
+// 密: 256 かたまり全部（shogi.dsrh の部品）
+@hot
+fn fwd_dense(own: ptr<i16, noalias, nonnull, align=64>, opp: ptr<i16, noalias, nonnull, align=64>,
+             w1t: ptr<i8, noalias, nonnull, align=64>, b1: ptr<i32, noalias, nonnull, align=64>,
+             w2t: ptr<i8, noalias, nonnull, align=64>, b2: ptr<i32, noalias, nonnull, align=64>,
+             wo: ptr<i8, noalias, nonnull, align=64>, bo: i32,
+             x: ptr<i32, noalias, nonnull, align=64, mut>,
+             h: ptr<i32, noalias, nonnull, align=64, mut>) -> i32 {
+    shogi_clamp_acc(own, opp, W, x)
+    return tail(shogi_affine16_dense(x, w1t, b1, NCH), w2t, b2, wo, bo, h)
+}
+
+// 疎: 0 でないかたまりだけを vcompress で拾って積和する（shogi.dsrh の部品）。
+// iota は 0..15、idx は作業用（NCH + 4 個）。x[NCH] は 0、w1t の NCH 行目は 0（詰め物）
+@hot
+fn fwd_sparse(own: ptr<i16, noalias, nonnull, align=64>, opp: ptr<i16, noalias, nonnull, align=64>,
+              w1t: ptr<i8, noalias, nonnull, align=64>, b1: ptr<i32, noalias, nonnull, align=64>,
+              w2t: ptr<i8, noalias, nonnull, align=64>, b2: ptr<i32, noalias, nonnull, align=64>,
+              wo: ptr<i8, noalias, nonnull, align=64>, bo: i32,
+              x: ptr<i32, noalias, nonnull, align=64, mut>,
+              h: ptr<i32, noalias, nonnull, align=64, mut>,
+              iota: ptr<i32, noalias, nonnull, align=64>,
+              idx: ptr<i32, noalias, nonnull, align=64, mut>) -> i32 {
+    shogi_clamp_acc(own, opp, W, x)
+    n = shogi_nnz_chunks(x, NCH, iota, idx)
+    return tail(shogi_affine16_sparse(x, w1t, b1, idx, n), w2t, b2, wo, bo, h)
+}

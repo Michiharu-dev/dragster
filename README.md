@@ -58,6 +58,8 @@ dragster in.dsr out.ll            # .ll だけ出す
 正確さを捨てて速度を取る道具は `import "nitro.dsrh";`（`nitro_` 接頭辞）。
 打ち消し合いが小さい計算にだけ使うこと。誤差の目安はヘッダ冒頭と
 各関数のコメントに書いてある。
+将棋エンジン用の部品（飛び駒の利き・指し手を並べる・NNUE の蓄積値と
+第1層）は `import "shogi.dsrh";`（`shogi_` 接頭辞。計算は正確）。
 
 リポジトリを直接使う場合は、`dragster` の代わりに `python3 dragster.py`
 で同じように動く（下の例はこちらの書き方）。
@@ -176,6 +178,11 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   近似sigmoid/tanh/silu・サンプリング探索/集計/分位数・粗いヒストグラム/ソート・近似距離。`nitro_` 接頭辞で、使う場所が
   一目で分かる。打ち消し合いが小さい計算専用）
 - `examples/nitro_import.dsr` — import の使用例（ニトロ）
+- `shogi.dsrh` — 将棋ライブラリ（ヘッダ。81マスのビットボード、pext 表の
+  飛車・角・香の利き、bmask + vcompress で指し手を一気に並べる一覧、
+  NNUE の蓄積値の差分更新・全計算、第1層の密・疎の VNNI 積和。
+  `shogi_` 接頭辞。照合は `test_shogi.py`、測定は `bench/shogi_*.dsr`）
+- `examples/shogi_import.dsr` — import の使用例（将棋）
 - `bench/bench*.cpp` — ベンチマーク・照合テスト（`bench/bench_dragster.cpp` が
   Dragster版 vs C++版の2044件照合＋ベンチ、`bench/bench_nn.cpp` が浮動小数点の
   102件照合（許容誤差付き）＋ベンチ、`bench/bench_simd.cpp` がSIMD版の

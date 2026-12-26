@@ -1072,6 +1072,42 @@ for i in 0..n2 {
 保証ではないので、使う前に自分のデータで誤差を測ること。
 実例は `examples/nitro_import.dsr`、照合は `test_nitro.py`。
 
+### 将棋ライブラリ（shogi.dsrh）
+
+将棋エンジン（αβ + NNUE）にしか使わない形の部品は、標準ライブラリとは
+分けて `shogi.dsrh` に置く（パーツ分けの2問目「形や意味が用途固有か」）。
+使う側は `import "shogi.dsrh";` と書き、関数・構造体・定数はすべて
+`shogi_` / `Shogi` / `SHOGI_` 接頭辞。ニトロと違い計算は正確で、整数は
+参照実装と完全一致で照合している。汎用のビット演算（`popcnt` / `ctlz` /
+`bswap` / `bitrev` / `pext` / `pdep` / `bmaskN`）は本体の組み込みで、
+このヘッダはそれを組み合わせた用途別の部品。
+
+盤はマス番号 `sq = 9 × y + x`（行が9マスずつ並ぶ形）、ビットボードは
+`ShogiBB{lo, hi}`（lo がマス 0..63、hi がマス 64..80）。
+
+- `shogi_init_lines(lm, tab)` — 縦・横・斜め2本の pext 表を作る（起動時に1回、
+  256KB）。`shogi_rook_attacks` / `shogi_bishop_attacks` /
+  `shogi_lance_attacks` / `shogi_line_attacks` が表を引く
+  （飛車+角で 4.0 ns。同じ表を C++ の _pext_u64 で引く版と互角）
+- `shogi_list16` / `shogi_list32` — ビットボードの立っているマスを
+  「tag | マス」の一覧として詰めて書く（`bmask` + `vcompress`。
+  手数によらずほぼ一定で、45手で pop_lsb ループの約3.7倍）。
+  番号表は `shogi_init_iota16` / `shogi_init_iota32` で作る
+- `shogi_acc_update` / `shogi_acc_refresh` — NNUE 蓄積値（int16）の差分更新・
+  全計算。幅は実行時（32 の倍数）でも定数版と同じ速さだった
+- `shogi_transpose4` / `shogi_clamp_acc` / `shogi_nnz_chunks` /
+  `shogi_affine16_dense` / `shogi_affine16_sparse` / `shogi_act16` —
+  出力16個の第1層。重みを「入力4つ × 出力全部」に転置し、入力4バイトを
+  全レーンに配って VNNI 1回で16出力ぶん積和する（横方向の和が要らない）。
+  疎版は 0 でない入力のかたまりだけを `vcompress` で拾う。
+  512x2-16-32 の順伝播全体で、重みを並べ替えない従来の VNNI 版（約 230 ns）に対し
+  密 145 ns・疎 77〜114 ns（0 のかたまり 85〜50%）。第2層から先は形が
+  ネットごとに違うので置かない（`bench/shogi_fwd.dsr` に例がある）
+
+使う CPU 機能はヘッダ冒頭に書いた（pext/pdep は BMI2、一覧は
+AVX-512 VBMI2/F、第1層は VNNI。無い環境ではフォールバックで同じ結果）。
+実例は `examples/shogi_import.dsr`、照合は `test_shogi.py`。
+
 ## 8. チェックリスト
 
 新しいカーネルを書いたら、次を全部通す。

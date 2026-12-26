@@ -1,0 +1,83 @@
+// NNUE 蓄積値 (int16, 幅 W) の差分更新と全計算
+import "../shogi.dsrh";
+const W = 512
+
+// out = prev - sum(rows[minus]) + sum(rows[plus])
+@hot
+fn acc_update(prev: ptr<i16, noalias, nonnull, align=64>,
+              w: ptr<i16, noalias, nonnull, align=64>,
+              minus: ptr<i32, noalias, nonnull>, nm: int<0..3>,
+              plus: ptr<i32, noalias, nonnull>, np: int<0..3>,
+              out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    for j in 0..W / 32 {
+        a = vload32(prev, j * 32)
+        for t in 0..nm {
+            a = a - vload32(w + minus[t] * W, j * 32)
+        }
+        for t in 0..np {
+            a = a + vload32(w + plus[t] * W, j * 32)
+        }
+        vstore(out, j * 32, a)
+    }
+}
+
+// out = bias + sum(rows[idx[0..n]])
+@hot
+fn acc_refresh(bias: ptr<i16, noalias, nonnull, align=64>,
+               w: ptr<i16, noalias, nonnull, align=64>,
+               idx: ptr<i32, noalias, nonnull>, n: int<0..64>,
+               out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    for j in 0..W / 32 {
+        a = vload32(bias, j * 32)
+        for t in 0..n {
+            a = a + vload32(w + idx[t] * W, j * 32)
+        }
+        vstore(out, j * 32, a)
+    }
+}
+
+// 行を外、幅を内（完全展開）。out の 16 本は行ループの間レジスタに載る想定
+@hot
+fn acc_refresh_ro(bias: ptr<i16, noalias, nonnull, align=64>,
+                  w: ptr<i16, noalias, nonnull, align=64>,
+                  idx: ptr<i32, noalias, nonnull>, n: int<0..64>,
+                  out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    @unroll(full)
+    for j in 0..W / 32 {
+        vstore(out, j * 32, vload32(bias, j * 32))
+    }
+    for t in 0..n {
+        r = w + idx[t] * W
+        @unroll(full)
+        for j in 0..W / 32 {
+            vstore(out, j * 32, vload32(out, j * 32) + vload32(r, j * 32))
+        }
+    }
+}
+
+// 差分更新を行外ループで: prev を 16 本のレジスタに載せ、引く行・足す行を順に流す
+@hot
+fn acc_update_ro(prev: ptr<i16, noalias, nonnull, align=64>,
+                 w: ptr<i16, noalias, nonnull, align=64>,
+                 minus: ptr<i32, noalias, nonnull>, nm: int<0..3>,
+                 plus: ptr<i32, noalias, nonnull>, np: int<0..3>,
+                 out: ptr<i16, noalias, nonnull, align=64, mut>) -> void {
+    @unroll(full)
+    for j in 0..W / 32 {
+        vstore(out, j * 32, vload32(prev, j * 32))
+    }
+    for t in 0..nm {
+        r = w + minus[t] * W
+        @unroll(full)
+        for j in 0..W / 32 {
+            vstore(out, j * 32, vload32(out, j * 32) - vload32(r, j * 32))
+        }
+    }
+    for t in 0..np {
+        r = w + plus[t] * W
+        @unroll(full)
+        for j in 0..W / 32 {
+            vstore(out, j * 32, vload32(out, j * 32) + vload32(r, j * 32))
+        }
+    }
+}

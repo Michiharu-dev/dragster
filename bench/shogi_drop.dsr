@@ -1,0 +1,28 @@
+// 駒打ちの指し手を並べる: 打てるマスのビットボード → u16 の指し手（駒種 << 7 | マス）。
+// pop_lsb のループ（C++ と同じ形）と shogi.dsrh の shogi_list16（bmask + vcompress）
+import "../shogi.dsrh";
+
+@hot
+fn drops_loop(t: ShogiBB, pt: i32, out: ptr<u16, noalias, nonnull, mut>) -> i32 {
+    n: i32 = 0
+    lo = t.lo
+    hi = t.hi
+    base = pt << 7
+    for k in 0..popcnt(lo) {
+        out[n] = u16(base | cttz(lo))
+        lo = lo & (lo - 1)
+        n += 1
+    }
+    for k in 0..popcnt(hi) {
+        out[n] = u16(base | (64 + cttz(hi)))
+        hi = hi & (hi - 1)
+        n += 1
+    }
+    return n
+}
+
+@hot
+fn drops_compress(t: ShogiBB, pt: i32, iota: ptr<u16, noalias, nonnull, align=64>,
+                  out: ptr<u16, noalias, nonnull, mut>) -> i32 {
+    return shogi_list16(t, pt << 7, iota, out)
+}
