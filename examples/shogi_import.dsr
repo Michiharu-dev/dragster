@@ -1,0 +1,20 @@
+// import の使用例: 将棋ライブラリ（shogi.dsrh）を読み込んで使う。
+// 表（lm・tab・iota）は起動時に shogi_init_lines / shogi_init_iota16 で作っておく。
+import "../shogi.dsrh";
+
+// 飛車の利きのうち、相手の駒（them）がいるマスと空きマスを、指し手として並べる。
+// 指し手 = 移動元 << 7 | 移動先（u16）。書いた手の数を返す
+fn rook_moves(lm: ptr<ShogiLine, noalias, nonnull>, tab: ptr<ShogiBB, noalias, nonnull>,
+              iota: ptr<u16, noalias, nonnull, align=64>,
+              sq: int<0..80>, occ: ShogiBB, mine: ShogiBB,
+              out: ptr<u16, noalias, nonnull, mut>) -> i32 {
+    a = shogi_rook_attacks(lm, tab, sq, occ)
+    t = ShogiBB{a.lo & ~mine.lo, a.hi & ~mine.hi}
+    return shogi_list16(t, sq << 7, iota, out)
+}
+
+// 駒打ち: 空きマス（empty）に駒種 pt を打つ手を並べる（指し手 = 駒種 << 7 | マス）
+fn drop_moves(iota: ptr<u16, noalias, nonnull, align=64>, empty: ShogiBB, pt: int<1..7>,
+              out: ptr<u16, noalias, nonnull, mut>) -> i32 {
+    return shogi_list16(empty, pt << 7, iota, out)
+}

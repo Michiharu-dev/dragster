@@ -1,0 +1,19 @@
+// 飛び駒の利き: shogi.dsrh の pext 表。ビットボードは ShogiBB（lo: マス0..63, hi: マス64..80）
+import "../shogi.dsrh";
+
+@hot
+fn bench_pext(lm: ptr<ShogiLine, noalias, nonnull, align=64>, tab: ptr<ShogiBB, noalias, nonnull, align=64>,
+              occ: ptr<ShogiBB, noalias, nonnull, align=64>, sqs: ptr<i32, noalias, nonnull>,
+              n: int<0..1048576>, out: ptr<ShogiBB, noalias, nonnull, align=64, mut>) -> void {
+    xlo: u64 = 0
+    xhi: u64 = 0
+    for i in 0..n {
+        sq: int<0..80> = sqs[i]
+        o = occ[i]
+        r = shogi_rook_attacks(lm, tab, sq, o)
+        b = shogi_bishop_attacks(lm, tab, sq, o)
+        xlo = xlo ^ r.lo ^ (b.lo << 1)
+        xhi = xhi ^ r.hi ^ (b.hi << 1)
+    }
+    out[0] = ShogiBB{xlo, xhi}
+}
