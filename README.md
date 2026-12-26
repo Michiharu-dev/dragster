@@ -201,6 +201,9 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   `static` の thread_local 化、前提検査モード、fork後の並列実行）
 - `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
   （通常版と前提検査版の実行時照合、注釈との組み合わせのエラー）
+- `test_bits.py` — ビット演算の組み込み（popcnt / ctlz / cttz / bswap /
+  bitrev / pext / pdep / bmaskN）のIR・引数個数エラーと実行時照合
+  （BMI2・GFNIなしフォールバック、VNNIのLTOリンク含む）
 - 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で
   前提を実行時チェックに変えたデバッグ版IRを生成できる（詳細は SPEC.md）
 - 対象CPU明示: `--target-cpu` / `--target-features` /
