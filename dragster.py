@@ -6876,6 +6876,11 @@ finish:
             return False
         return walk(body)
 
+    @staticmethod
+    def _fn_from_header(fn):
+        f = getattr(fn, "file", "") or ""
+        return f.endswith(".dsrh")
+
     def gen_function(self, fn):
         params, ret, body = fn.args
         name, anns = fn.value
@@ -6923,8 +6928,13 @@ finish:
                 # @parallel から呼ばれる関数の static は thread_local
                 # （ワーカ間で共有せず競合を避ける）。それ以外は共有。
                 tls = "thread_local " if name in self.thread_local_fns else ""
+                # ヘッダ（.dsrh）の関数の static は、同じヘッダを import
+                # した別の .dsr と同じ1個を共有する（関数側と同じく
+                # weak_odr で、リンク時に1つにまとまる）。
+                link = "weak_odr dso_local" if self._fn_from_header(fn) \
+                    else "internal"
                 self.globals.append(
-                    f"@{symbol} = internal {tls}global {self.llvm_type_of(ty)} "
+                    f"@{symbol} = {link} {tls}global {self.llvm_type_of(ty)} "
                     f"zeroinitializer, align 64")
                 if ty.kind == "soa":
                     # 未使用でも型の誤り（非スカラーフィールド等）は
@@ -7132,7 +7142,13 @@ finish:
             ret_attr = "noundef "
 
         out = []
-        out.append(f"define dso_local {ret_attr}{llvm_of_kind(self.ret_kind)} @{name}"
+        # import したヘッダ（.dsrh）の関数は weak_odr にする（C++ の
+        # inline 関数と同じ扱い）。同じヘッダを複数の .dsr が import
+        # しても、リンク時に定義が1つにまとまる（多重定義で落ちない）。
+        # 未使用でも捨てないので、C/C++ 側から直接呼べるのは変わらない。
+        linkage = "weak_odr dso_local" if self._fn_from_header(self.fn) \
+            else "dso_local"
+        out.append(f"define {linkage} {ret_attr}{llvm_of_kind(self.ret_kind)} @{name}"
                    f"({', '.join(param_strs)}) "
                    f"local_unnamed_addr {' '.join(fn_attrs)} {{")
         for b in self.blocks:

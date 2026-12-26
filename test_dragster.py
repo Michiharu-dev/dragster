@@ -2144,7 +2144,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         ir = Codegen(load_program(main_path)).generate()
         if ir.count("@helper(") >= 1 and \
-                ir.count("define dso_local noundef i32 @helper") == 1 and \
+                ir.count("define weak_odr dso_local noundef i32 @helper") == 1 and \
                 "@mid" in ir and "@main_fn" in ir:
             print("ok: import relative/nested/dedup")
         else:
@@ -2181,7 +2181,7 @@ with tempfile.TemporaryDirectory() as td:
                  "fn dia() -> i32 { return left() + right() }\n")
     try:
         ir = Codegen(load_program(dia)).generate()
-        if ir.count("define dso_local noundef i32 @common") == 1:
+        if ir.count("define weak_odr dso_local noundef i32 @common") == 1:
             print("ok: import diamond included once")
         else:
             FAILED.append("import diamond")
@@ -4531,6 +4531,64 @@ fn f(x: i32, y: i32) -> i32 {
     return x + y
 }
 """)
+
+# --- 同じヘッダを2つの .dsr が import してもリンクできる（weak_odr） ---
+# ヘッダ（.dsrh）の関数と、その中の static は weak_odr で出す。以前は
+# 普通の dso_local 定義だったので、同じヘッダを import した .dsr を
+# 2つ一緒にリンクすると多重定義で落ちていた（stdlib.dsrh でも同じ）。
+ir = expect_ok("non-header fn linkage", """
+fn plain(x: i32) -> i32 { return x }
+""")
+if "define dso_local" in ir and "weak_odr" not in ir:
+    print("ok: non-header fn stays dso_local")
+else:
+    FAILED.append("non-header fn linkage")
+    print("FAIL: non-header fn linkage changed")
+if shutil.which("clang++"):
+    with tempfile.TemporaryDirectory() as td:
+        _write(os.path.join(td, "cnt.dsrh"),
+               "fn hcount() -> i32 {\n static c: array<i32, 4>\n"
+               " c[0] = c[0] + 1\n return c[0]\n}\n")
+        for _m in ("a", "b"):
+            _write(os.path.join(td, f"{_m}.dsr"),
+                   'import "cnt.dsrh";\nimport "stdlib.dsrh";\n'
+                   f"fn c{_m}() -> i32 {{ return hcount() }}\n")
+        _write(os.path.join(td, "m.cpp"),
+               'extern "C" int ca(); extern "C" int cb();\n'
+               "int main() { ca(); ca(); return cb() == 3 ? 0 : 1; }\n")
+        _ll = os.path.join(td, "a.ll")
+        r = subprocess.run([sys.executable, os.path.join(_here, "dragster.py"),
+                            os.path.join(td, "a.dsr"), _ll],
+                           capture_output=True, text=True)
+        _txt = open(_ll).read() if r.returncode == 0 else ""
+        if "define weak_odr dso_local" in _txt and \
+                "@hcount.c = weak_odr dso_local global" in _txt:
+            print("ok: header fn and its static are weak_odr")
+        else:
+            FAILED.append("header weak_odr IR")
+            print("FAIL: header fn/static not weak_odr")
+        _modes = [[]] + ([["--cxx=g++"]] if shutil.which("g++") else [])
+        for _extra in _modes:
+            _lab = " ".join(_extra) or "clang"
+            _exe = os.path.join(td, "m" + ("_g" if _extra else ""))
+            r = subprocess.run(
+                [sys.executable, os.path.join(_here, "dragster.py")] + _extra
+                + ["-o", _exe, os.path.join(td, "a.dsr"),
+                   os.path.join(td, "b.dsr"), os.path.join(td, "m.cpp")],
+                capture_output=True, text=True, cwd=td)
+            if r.returncode != 0:
+                FAILED.append(f"two modules import same header ({_lab})")
+                print(f"FAIL two modules import same header ({_lab}): "
+                      f"{r.stderr[-400:]}")
+                continue
+            r = subprocess.run([_exe], capture_output=True, text=True)
+            if r.returncode == 0:
+                print("ok: two modules import same header, "
+                      f"one shared static ({_lab})")
+            else:
+                FAILED.append(f"header static shared ({_lab})")
+                print(f"FAIL: header static not shared ({_lab})")
+
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
