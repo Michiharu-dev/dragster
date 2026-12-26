@@ -849,6 +849,11 @@ class Parser:
             self.expect("..")
             hi = self.parse_const_bound()
             self.expect_gt()
+            if lo > hi:
+                raise self.error(
+                    f"empty int range int<{lo}..{hi}> "
+                    "(lo must be <= hi; an empty premise makes "
+                    "every value poison)", t)
             return Type("int", lo=lo, hi=hi)
         if t.text == "u64":
             return Type("u64")
@@ -893,6 +898,13 @@ class Parser:
                 # vec<f32,16> 明示幅 / vec<f32,tune_vecwidth> つまみ幅 /
                 # vec<f32,LANES> const幅 / vec<f32,LANES*2> 式幅
                 size = self.parse_size_expr((">",))
+                if size == 0:
+                    # size=0 は「幅省略」の内部表現。明示の 0 を
+                    # そのまま通すとネイティブ幅に化ける。
+                    raise self.error(
+                        "vec size must be positive, got 0 "
+                        "(omit the lane count for native width, "
+                        "e.g. vec<f32>)", t)
             self.expect_gt()
             return Type("vec", elem=elem, size=size)
         if t.text == "void":
@@ -1058,10 +1070,16 @@ class Parser:
                 break
             if self.peek().kind == "ident" \
                     and self.peek(1).text == ":":
-                pname = self.next().text
+                pname_tok = self.next()
+                pname = pname_tok.text
                 self.expect(":")
             else:
+                pname_tok = self.peek()
                 pname = f"arg{len(params)}"
+            if any(pname == p for p, _ in params):
+                raise self.error(
+                    f"duplicate parameter {pname!r} in extern fn "
+                    f"{name}", pname_tok)
             params.append((pname, self.parse_type()))
             if not self.accept(","):
                 break
@@ -1127,8 +1145,14 @@ class Parser:
         self.expect("(")
         params = []
         while self.peek().text != ")":
-            pname = self.next().text
+            pname_tok = self.next()
+            pname = pname_tok.text
             self.expect(":")
+            if any(pname == p for p, _ in params):
+                raise self.error(
+                    f"duplicate parameter {pname!r} in fn {name} "
+                    "(the second %name would redefine the first "
+                    "in the emitted IR)", pname_tok)
             params.append((pname, self.parse_type()))
             if not self.accept(","):
                 break

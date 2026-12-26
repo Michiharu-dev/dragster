@@ -4470,6 +4470,68 @@ else:
     FAILED.append("min/max single mask IR")
     print("FAIL: min/max single mask IR shape")
 
+# 宣言側の検証漏れ: 同名引数は %x の再定義になる不正IRを出し、
+# vec<T,0> は幅省略の内部表現と衝突してネイティブ幅に化け、
+# int<10..5> は空の前提（range属性と assume が矛盾）を通していた。
+# いずれもコンパイル時のみで実行時コストはない。
+for _name, _src in (
+    ("duplicate fn parameter", """
+fn f(x: i32, x: i32) -> i32 {
+    return x
+}
+"""),
+    ("duplicate extern parameter", """
+extern fn g(x: i32, x: i32) -> i32
+fn f(x: i32) -> i32 {
+    return g(x, x)
+}
+"""),
+    ("extern auto name collides", """
+extern fn g(arg1: i32, i32) -> i32
+fn f(x: i32) -> i32 {
+    return g(x, x)
+}
+"""),
+    ("vec<i32,0> parameter", """
+fn f(v: vec<i32,0>) -> i32 {
+    return 0
+}
+"""),
+    ("vec<f32,0> local", """
+fn f(x: f32) -> f32 {
+    v: vec<f32,0> = x
+    return hsum(v)
+}
+"""),
+    ("empty int range parameter", """
+fn f(x: int<10..5>) -> i32 {
+    return x
+}
+"""),
+    ("empty int range local", """
+fn f(x: i32) -> i32 {
+    y: int<5..-5> = x
+    return y
+}
+"""),
+):
+    expect_error(_name, _src)
+expect_ok("native-width vec still ok", """
+fn f(v: vec<f32>) -> f32 {
+    return hsum(v)
+}
+""")
+expect_ok("single-value int range still ok", """
+fn f(x: int<5..5>) -> i32 {
+    return x
+}
+""")
+expect_ok("distinct parameters still ok", """
+fn f(x: i32, y: i32) -> i32 {
+    return x + y
+}
+""")
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)
