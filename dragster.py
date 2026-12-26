@@ -161,6 +161,7 @@ MIN_LLVM_VERSION = 18
 # captures(none) は LLVM 21 で nocapture を置き換えた書き方。
 CAPTURES_MIN_LLVM_VERSION = 21
 # range(i32 lo, hi) 属性は LLVM 19 で追加された書き方。
+VNNI_I8_MIN_LLVM_VERSION = 20  # VNNI intrinsic の入力が <4M x i8> になった版
 RANGE_ATTR_MIN_LLVM_VERSION = 19
 
 _detected_llvm_version = None
@@ -368,11 +369,13 @@ BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
             "vpdpbusd", "vpdpbusd_fallback",
             "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz", "vcompress",
             "vexpand",
-            "bitcast")
+            "bitcast",
+            "popcnt", "ctlz", "bswap", "bitrev", "pext", "pdep")
 
 
 def is_builtin(name):
-    return name in BUILTINS or re.fullmatch(r"vload\d+", name) is not None
+    return name in BUILTINS or re.fullmatch(r"vload\d+", name) is not None \
+        or re.fullmatch(r"bmask(8|16|32|64)", name) is not None
 
 
 class Program(list):
@@ -2428,7 +2431,7 @@ class Codegen:
                 return self.kind_range(name)
             if name == "u64":
                 return self.kind_range("i64")
-            if name == "cttz":
+            if name in ("cttz", "ctlz", "popcnt"):
                 return (0, 64)
             if name == "vcompress":
                 return (0, 64)
@@ -3843,6 +3846,78 @@ class Codegen:
     # shuffle+拡張の汎用IRで厳密に同じ結果を出すフォールバックにする。
     # target-features 未指定時はビルド機ネイティブ前提（従来の
     # -march=native 運用）として intrinsic を出す。
+    def _bit_unary_vec(self, name, v):
+        """整数 vec のレーンごとのビット演算（cttz/ctlz/popcnt/bswap/
+        bitrev）。結果は入力と同じ vec 型（cttz/ctlz はゼロのレーンで
+        要素のビット幅）。"""
+        elem, n = vec_parts(v[1])
+        if elem not in INT_KINDS or elem == "i1":
+            raise ValueError(f"{name} needs an integer vec, got {v[1]}")
+        bits = INT_KINDS[elem][0]
+        if name == "bswap" and bits == 8:
+            raise ValueError("bswap needs vec elements of 16 bits or more")
+        lt = llvm_of_kind(v[1])
+        sfx = f"v{n}i{bits}"
+        intr = {"cttz": "cttz", "ctlz": "ctlz", "popcnt": "ctpop",
+                "bswap": "bswap", "bitrev": "bitreverse"}[name]
+        r = self.fresh(name)
+        if name in ("cttz", "ctlz"):
+            self.declare(f"declare {lt} @llvm.{intr}.{sfx}({lt}, i1 immarg)")
+            self.cur.emit(f"  {r} = call {lt} @llvm.{intr}.{sfx}({lt} {v[0]}, i1 false)")
+        else:
+            self.declare(f"declare {lt} @llvm.{intr}.{sfx}({lt})")
+            self.cur.emit(f"  {r} = call {lt} @llvm.{intr}.{sfx}({lt} {v[0]})")
+        return (r, v[1], None)
+
+    def _gen_pext_pdep(self, name, node):
+        """pext(x, m) / pdep(x, m): u64 のビット抽出・ビット散布。
+        BMI2 があれば pext/pdep 1命令。--target-features を明示して
+        bmi2 が無い場合は、同じ結果を返すループ（private 関数）に切り
+        替える。"""
+        x = self.coerce(self.gen_expr(node.args[0]), "i64")
+        m = self.coerce(self.gen_expr(node.args[1]), "i64")
+        r = self.fresh(name)
+        if self._has_feature("bmi2"):
+            self.declare(f"declare i64 @llvm.x86.bmi.{name}.64(i64, i64)")
+            self.cur.emit(f"  {r} = call i64 @llvm.x86.bmi.{name}.64(i64 {x[0]}, i64 {m[0]})")
+            return (r, "i64", None)
+        fn = f"@__dragster_{name}_fallback"
+        if name == "pext":
+            # m の立っているビットを下から順に見て、x のそのビットを
+            # 結果の下から詰める
+            hit = "%xm = and i64 %x, %low\n  %on = icmp ne i64 %xm, 0"
+            put = "%add = select i1 %on, i64 %bb, i64 0"
+        else:
+            # x の下位ビットを順に、m の立っているビットの位置へ置く
+            hit = "%xm = and i64 %x, %bb\n  %on = icmp ne i64 %xm, 0"
+            put = "%add = select i1 %on, i64 %low, i64 0"
+        body = (
+            f"define private i64 {fn}(i64 %x, i64 %m) nounwind willreturn memory(none) {{\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  %res = phi i64 [ 0, %entry ], [ %res2, %body ]\n"
+            "  %bb = phi i64 [ 1, %entry ], [ %bb2, %body ]\n"
+            "  %mm = phi i64 [ %m, %entry ], [ %mm2, %body ]\n"
+            "  %done = icmp eq i64 %mm, 0\n"
+            "  br i1 %done, label %exit, label %body\n"
+            "body:\n"
+            "  %neg = sub i64 0, %mm\n"
+            "  %low = and i64 %mm, %neg\n"
+            f"  {hit}\n"
+            f"  {put}\n"
+            "  %res2 = or i64 %res, %add\n"
+            "  %bb2 = shl i64 %bb, 1\n"
+            "  %mm1 = sub i64 %mm, 1\n"
+            "  %mm2 = and i64 %mm, %mm1\n"
+            "  br label %loop\n"
+            "exit:\n"
+            "  ret i64 %res\n"
+            "}")
+        self.declare(body.replace("\\n", "\n"))
+        self.cur.emit(f"  {r} = call i64 {fn}(i64 {x[0]}, i64 {m[0]})")
+        return (r, "i64", None)
+
     def _has_feature(self, *names):
         if self.target_features is None:
             # 未指定 = ビルド機ネイティブ前提。intrinsic をそのまま
@@ -4016,12 +4091,22 @@ class Codegen:
                     "avx512vnni", "avxvnni"):
                 ty_acc = llvm_of_kind(acc[1])
                 ty_in = llvm_of_kind(a[1])
+                ia, ib = a[0], b[0]
+                if self.llvm_version < VNNI_I8_MIN_LLVM_VERSION:
+                    # LLVM 19 以前の VNNI intrinsic は入力も <M x i32>。
+                    # 新しい形（<4M x i8>）で宣言すると、同じ LTO リンクで
+                    # C/C++ 側が同じ intrinsic を使ったときに宣言が衝突し、
+                    # 片方が「.renamed」の未定義シンボルになってリンクが落ちる。
+                    ty_in = ty_acc
+                    ia, ib = self.fresh("vnni.a"), self.fresh("vnni.b")
+                    self.cur.emit(f"  {ia} = bitcast {llvm_of_kind(a[1])} {a[0]} to {ty_acc}")
+                    self.cur.emit(f"  {ib} = bitcast {llvm_of_kind(b[1])} {b[0]} to {ty_acc}")
                 self.declare(f"declare {ty_acc} @{intr}"
                              f"({ty_acc}, {ty_in}, {ty_in})")
                 r = self.fresh("vpdpbusd")
                 self.cur.emit(f"  {r} = call {ty_acc} @{intr}"
-                              f"({ty_acc} {acc[0]}, {ty_in} {a[0]}, "
-                              f"{ty_in} {b[0]})")
+                              f"({ty_acc} {acc[0]}, {ty_in} {ia}, "
+                              f"{ty_in} {ib})")
                 return (r, acc[1], None)
             return self._vpdpbusd_fallback(acc, a, b)
         raise ValueError(f"unknown int dot {name}")
@@ -4438,10 +4523,11 @@ class Codegen:
             **{n: 1 for n in (
                 "u64", "i32", "f32", "f64", "i8", "u8", "i16", "u16",
                 "u32", "hsum", "hmin", "hmax", "vmask", "cttz",
-                "clamp_i8", "clamp_u8", "clamp_i16")},
+                "clamp_i8", "clamp_u8", "clamp_i16",
+                "popcnt", "ctlz", "bswap", "bitrev")},
             **{n: 2 for n in (
                 "vload", "prefetch", "maddubs", "maddubs_fallback",
-                "maddwd")},
+                "maddwd", "pext", "pdep")},
             **{n: 3 for n in (
                 "fma", "vstore", "vstore_nt", "vpdpbusd",
                 "vpdpbusd_fallback", "addcarry")},
@@ -4449,6 +4535,8 @@ class Codegen:
         }
         if re.fullmatch(r"vload\d+", name):
             _arity[name] = 2
+        if re.fullmatch(r"bmask(8|16|32|64)", name):
+            _arity[name] = 1
         if name in _arity and len(node.args) != _arity[name]:
             raise ValueError(
                 f"{name}: expected {_arity[name]} args, "
@@ -4706,11 +4794,71 @@ class Codegen:
             r2 = self.fresh("vmask.ext")
             self.cur.emit(f"  {r2} = zext i{n} {r} to i64")
             return (r2, "i64", None)
+        m_bm = re.fullmatch(r"bmask(8|16|32|64)", name)
+        if m_bm:
+            # bmaskN(x: u64) -> vec<i1,N>: vmask の逆。x の下位 N ビットの
+            # ビット i をレーン i にしたマスク（ビットボードのマスを
+            # vcompress / vexpand / 三項演算子の条件に直接使う）。
+            # AVX-512 ではマスクレジスタへの kmov 1命令になる。
+            n = int(m_bm.group(1))
+            v = self.coerce(self.gen_expr(node.args[0]), "i64")
+            src = v[0]
+            if n < 64:
+                src = self.fresh("bmask.trunc")
+                self.cur.emit(f"  {src} = trunc i64 {v[0]} to i{n}")
+            r = self.fresh("bmask")
+            self.cur.emit(f"  {r} = bitcast i{n} {src} to <{n} x i1>")
+            return (r, f"vec:i1:{n}", None)
+        if name in ("cttz", "ctlz", "popcnt", "bswap", "bitrev"):
+            v0 = self.gen_expr(node.args[0])
+            if is_vec(v0[1]):
+                return self._bit_unary_vec(name, v0)
+        if name in ("ctlz", "popcnt"):
+            # ctlz(x: u64) -> i32: 先頭ゼロの個数（x=0 なら64）。
+            # popcnt(x: u64) -> i32: 立っているビットの数。
+            # どちらも結果は 0..64（範囲は infer_range が返す）。
+            v = self.coerce(v0, "i64")
+            intr = {"ctlz": "ctlz", "popcnt": "ctpop"}[name]
+            if name == "ctlz":
+                self.declare("declare i64 @llvm.ctlz.i64(i64, i1 immarg)")
+                r = self.fresh(name)
+                self.cur.emit(f"  {r} = call i64 @llvm.ctlz.i64(i64 {v[0]}, i1 false)")
+            else:
+                self.declare("declare i64 @llvm.ctpop.i64(i64)")
+                r = self.fresh(name)
+                self.cur.emit(f"  {r} = call i64 @llvm.ctpop.i64(i64 {v[0]})")
+            r2 = self.fresh(name + ".trunc")
+            self.cur.emit(f"  {r2} = trunc i64 {r} to i32")
+            return (r2, "i32", None)
+        if name in ("bswap", "bitrev"):
+            # bswap(x: u64) -> u64: バイト順の反転。
+            # bitrev(x: u64) -> u64: ビット順の反転（ビット i がビット 63-i へ）。
+            v = self.coerce(v0, "i64")
+            intr = {"bswap": "bswap", "bitrev": "bitreverse"}[name]
+            if name == "bitrev" and self._has_feature("gfni"):
+                # スカラーの bitreverse は LLVM だとシフトとマスクの
+                # 約15命令になる。GFNI があれば xmm に移して
+                # バイト反転（pshufb）+ バイト内のビット反転
+                # （gf2p8affineqb）の2命令で済む（実測で処理量2.2倍）。
+                vi = self.fresh("bitrev.in")
+                self.cur.emit(f"  {vi} = insertelement <2 x i64> poison, i64 {v[0]}, i64 0")
+                self.declare("declare <2 x i64> @llvm.bitreverse.v2i64(<2 x i64>)")
+                vr = self.fresh("bitrev.v")
+                self.cur.emit(f"  {vr} = call <2 x i64> @llvm.bitreverse.v2i64(<2 x i64> {vi})")
+                r = self.fresh(name)
+                self.cur.emit(f"  {r} = extractelement <2 x i64> {vr}, i64 0")
+                return (r, "i64", None)
+            self.declare(f"declare i64 @llvm.{intr}.i64(i64)")
+            r = self.fresh(name)
+            self.cur.emit(f"  {r} = call i64 @llvm.{intr}.i64(i64 {v[0]})")
+            return (r, "i64", None)
+        if name in ("pext", "pdep"):
+            return self._gen_pext_pdep(name, node)
         if name == "cttz":
             # cttz(x: u64) -> i32: 末尾ゼロの個数。x=0 なら64
             # （is_zero_poison=false。前提で x!=0 と分かっていれば
             #   LLVMが tzcnt に落とす）。
-            v = self.coerce(self.gen_expr(node.args[0]), "i64")
+            v = self.coerce(v0, "i64")
             self.declare("declare i64 @llvm.cttz.i64(i64, i1 immarg)")
             r = self.fresh("cttz")
             self.cur.emit(f"  {r} = call i64 @llvm.cttz.i64(i64 {v[0]}, i1 false)")

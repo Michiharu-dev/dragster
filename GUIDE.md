@@ -590,6 +590,14 @@ fn g(x: int<0..100>, out: ptr<u8, mut>) -> void {
 | `clamp_i16(x)` | スカラー整数 / vec | `i16` / `vec<i16,N>` | **-32768〜32767** に飽和 |
 | `vmask(cond)` | `vec<i1,N>`（比較結果、N≤64） | `u64` | レーンiがビットiのマスク |
 | `cttz(x)` | `u64` | `i32` | 末尾ゼロの個数。`x=0` なら64 |
+| `popcnt(x)` | `u64` / 整数vec | `i32`（0..64） / 同じvec | 立っているビットの数。vec はレーンごと（AVX-512 VPOPCNTDQ で `vpopcntq` 1命令） |
+| `ctlz(x)` | `u64` / 整数vec | `i32`（0..64） / 同じvec | 先頭ゼロの個数。`x=0` なら64（vec は要素のビット幅）。vec はレーンごと（AVX-512CD で `vplzcntq`） |
+| `cttz(x)`（vec） | 整数vec | 同じvec | レーンごとの末尾ゼロ（ゼロのレーンは要素のビット幅） |
+| `bswap(x)` | `u64` / 16bit以上の整数vec | `u64` / 同じvec | バイト順の反転。vec はレーンごと（`vpshufb` 1命令） |
+| `bitrev(x)` | `u64` / 整数vec | `u64` / 同じvec | ビット順の反転（ビット i がビット 63-i へ）。GFNI があれば `vgf2p8affineqb`（スカラーも xmm 経由で2命令。LLVM のままだと約15命令） |
+| `pext(x, m)` | `u64`, `u64` | `u64` | `m` の立っているビット位置の `x` のビットを下から詰める（BMI2 `pext`）。`--target-features` を明示して bmi2 が無ければ同じ結果のループ |
+| `pdep(x, m)` | `u64`, `u64` | `u64` | `x` の下位ビットを `m` の立っているビット位置へ順に散らす（BMI2 `pdep`。フォールバックは pext と同じ） |
+| `bmask8/16/32/64(x)` | `u64` | `vec<i1,N>` | `vmask` の逆。`x` の下位 N ビットのビット i をレーン i にしたマスク。ビットボードのマスを `vcompress` / `vexpand` / 三項演算子の条件にそのまま渡す（`kmov` 1命令） |
 | `vcompress(p, i, cond, v)` | `ptr<T,mut>`, 添字, `vec<i1,N>`, `vec<T,N>`（N≤64） | `i32` | condが真のレーンだけを `p+i` から隙間なく詰めて書き、書いた個数を返す（filter用）。書き込み位置がずれるので整列前提なし。AVX-512F/BWでは圧縮ストア1命令、無い環境ではスカラー列に展開（正しいが速くない） |
 | `vexpand(p, i, cond, v)` | `ptr<T>`, 添字, `vec<i1,N>`, `vec<T,N>`（N≤64） | `(vec<T,N>, i32)` | `p+i` から詰まった列を読み、condが真のレーンへ順に散らし、偽レーンは `v` の値を残す。読んだ個数も返すので `(w, d) = vexpand(...)` とタプルで受ける（filterの復元・疎な更新用）。整列前提なし。AVX-512F/BWでは展開ロード1命令、無い環境ではスカラー列に展開（正しいが速くない） |
 | `addcarry(a, b, carry)` | `u64` ×3 | `(sum, carry)` タプル | キャリー付き加算。`(s, c) = addcarry(a, b, c)` と受ける |

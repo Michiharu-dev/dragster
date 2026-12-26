@@ -73,7 +73,14 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `hsum(v)` / `hmin(v)` / `hmax(v)`（水平リダクション。整数vecも可）、
   `prefetch(p,i)`、比較マスク `vmask(cond: vec<i1,N>) -> u64`
   （レーンiがビットi、N<=64）、末尾ゼロ `cttz(x: u64) -> i32`
-  （x=0 なら64。SIMD線形探索で一致位置を取り出す用）、
+  （x=0 なら64。SIMD線形探索で一致位置を取り出す用。整数vecも可）、
+  ビット演算 `popcnt(x)` / `ctlz(x)`（u64 -> i32 0..64、整数vecは
+  レーンごと）、`bswap(x)` / `bitrev(x)`（u64 -> u64、整数vecはレーン
+  ごと。bitrev は GFNI があればスカラーも xmm 経由の2命令）、
+  `pext(x, m)` / `pdep(x, m)`（u64。BMI2 1命令。`--target-features` を
+  明示して bmi2 が無ければ同じ結果のループ）、`bmask8/16/32/64(x)`
+  （u64 -> `vec<i1,N>`。vmask の逆で、ビットボードのマスを vcompress /
+  vexpand / 三項演算子の条件に直接渡す。将棋の指し手を詰めて並べる用）、
   圧縮ストア `vcompress(p, i, cond, v) -> i32`（cond が真のレーン
   だけを p+i から詰めて書き、書いた個数を返す。filter 用。
   整列前提なし。AVX-512F/BW では圧縮ストア1命令、無い環境では
