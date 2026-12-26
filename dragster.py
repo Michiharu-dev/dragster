@@ -303,7 +303,7 @@ def detect_target_triple(clang=None, target=None):
 TOKEN_RE = re.compile(r"""
     (?P<comment>//[^\n]*)
   | (?P<ws>\s+)
-  | (?P<op>\.\.\.|\.\.=|\.\.|->|<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
+  | (?P<op>\.\.\.|\.\.=|\.\.|->|&&|\|\||<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
   | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
   | (?P<string>"(?:[^"\\\n]|\\.)*")
@@ -599,6 +599,8 @@ def collect_tunes(fns):
             if s.op == "for":
                 add(s.value[1])
                 walk(s.args[2])
+            elif s.op == "while":
+                walk(s.args[1])
             elif s.op == "if":
                 walk(s.args[1])
                 walk(s.args[2])
@@ -618,11 +620,11 @@ def collect_tunes(fns):
 ANNOTATIONS = {
     "hot": ("fn",), "cold": ("fn",), "pure": ("fn",),
     "inline": ("fn",), "fastmath": ("fn",),
-    "simd": ("for",), "unroll": ("for",), "interleave": ("for",),
+    "simd": ("for",), "unroll": ("for", "while"), "interleave": ("for",),
     "ivdep": ("for",), "parallel": ("for",),
     "acc": ("for",), "multiple": ("for",),
     "tune": ("fn", "for"),
-    "assume": ("fn", "for", "if", "stmt"),
+    "assume": ("fn", "for", "while", "if", "stmt"),
     "likely": ("if",), "unlikely": ("if",), "branchless": ("if",),
 }
 # 引数を取らない注釈 / 数値引数を取れる注釈
@@ -1200,7 +1202,7 @@ class Parser:
                     f"line {anns[0][2]}: duplicate if annotation")
             stmt.value = anns
             return stmt
-        if anns and stmt.op != "for":
+        if anns and stmt.op not in ("for", "while"):
             # for / if 以外の文に付けられるのは @assume のみ。
             # @assume(cond) 文; の形で、前提を文の前に置く。
             self.check_annotation_placement(anns, "stmt")
@@ -1210,6 +1212,8 @@ class Parser:
             return Node("seq", [seq], line=stmt.line, file=stmt.file)
         if stmt.op == "for":
             self.check_annotation_placement(anns, "for")
+        if stmt.op == "while":
+            self.check_annotation_placement(anns, "while")
         return stmt
 
     def _parse_stmt_inner(self, anns):
@@ -1234,6 +1238,17 @@ class Parser:
             body = self.parse_block()
             self.expect("}")
             return Node("for", [lo, hi, body], (var, anns, inclusive))
+        if t.text == "while":
+            self.next()
+            cond = self.parse_expr()
+            self.expect("{")
+            body = self.parse_block()
+            self.expect("}")
+            return Node("while", [cond, body], anns)
+        if t.text in ("break", "continue") and self.peek(1).text != "=" \
+                and self.peek(1).text != ":":
+            self.next()
+            return Node(t.text, [])
         if t.text == "if":
             self.next()
             cond = self.parse_expr()
@@ -1323,7 +1338,7 @@ class Parser:
 
     # 式: 優先順位はC準拠（?: < | < ^ < & < == < 比較 < シフト < 加減 < 乗除 < 単項）
     def parse_expr(self):
-        cond = self.parse_or()
+        cond = self.parse_lor()
         if self.accept("?"):
             a = self.parse_expr()
             self.expect(":")
@@ -1336,6 +1351,22 @@ class Parser:
         while self.peek().text in ops:
             op = self.next().text
             left = Node("binop", [left, sub()], op)
+        return left
+
+    # 短絡評価の && / ||（C と同じく | ^ & より弱く、三項演算子より強い）。
+    # スカラー条件だけ。マスク vec<i1,N> は & | ^（両辺とも評価）を使う
+    def parse_lor(self):
+        left = self.parse_land()
+        while self.peek().text == "||":
+            self.next()
+            left = Node("logic", [left, self.parse_land()], "||")
+        return left
+
+    def parse_land(self):
+        left = self.parse_or()
+        while self.peek().text == "&&":
+            self.next()
+            left = Node("logic", [left, self.parse_or()], "&&")
         return left
 
     def parse_or(self):
@@ -1850,6 +1881,7 @@ class Codegen:
         # （TLSアクセスのコストを本番ホットパスに持ち込まない）。
         self.thread_local_fns = self._parallel_reachable_fns(fns)
         # willreturn / nounwind を付けてよい関数（嘘の属性を付けない）
+        self.no_progress = set()
         self.may_not_return, self.may_unwind = self._fn_effects(fns)
         # モジュール全体で共有
         self.globals = []
@@ -2864,6 +2896,15 @@ class Codegen:
                 if x.op == "for" and any(
                         a == "parallel" for a, *_ in x.value[1]):
                     direct_nr.add(name)
+                if x.op == "while":
+                    # while は終わらないかもしれない（willreturn を付けない）
+                    direct_nr.add(name)
+                    if x.args[0].op == "num":
+                        # 条件が定数の while は意図した無限ループのことが
+                        # ある（C11 と同じ扱い）。副作用のない空回りを
+                        # 消されないよう、その関数には mustprogress を
+                        # 付けない
+                        self.no_progress.add(name)
                 for a in x.args:
                     scan(a, name)
                 if isinstance(x.value, (list, tuple)):
@@ -3478,6 +3519,8 @@ class Codegen:
             return (r, k, None)
         if op == "binop":
             return self.gen_binop(node)
+        if op == "logic":
+            return self.gen_logic(node)
         if op == "ternary":
             c = self.gen_expr(node.args[0])
             a = self.gen_expr(node.args[1])
@@ -5060,6 +5103,8 @@ class Codegen:
                 out |= self.assigned_vars(s.args[0])
             elif s.op == "for":
                 out |= self.assigned_vars(s.args[2])
+            elif s.op == "while":
+                out |= self.assigned_vars(s.args[1])
             elif s.op == "if":
                 out |= self.assigned_vars(s.args[1])
                 out |= self.assigned_vars(s.args[2])
@@ -5347,6 +5392,12 @@ class Codegen:
             return
         if s.op == "for":
             self.gen_for(s)
+            return
+        if s.op == "while":
+            self.gen_while(s)
+            return
+        if s.op in ("break", "continue"):
+            self.gen_loop_jump(s.op)
             return
         if s.op == "if":
             self.gen_if(s)
@@ -5963,10 +6014,16 @@ class Codegen:
         saved_factor = self._unroll_factor
         if auto_unroll:
             self._unroll_factor = saved_factor * auto_unroll
+        ctx = self._push_loop("for", anns)
         self.gen_block(body)
+        self._pop_loop(ctx)
         self._unroll_factor = saved_factor
         body_end = self.cur
-        if body_end.term is None:
+        if ctx["conts"]:
+            # continue がある: 本体の終わりと各 continue を latch で合流
+            self._merge_loop_edges(latch, body_end, ctx["conts"],
+                                   phi_vars, phi_ssa, saved_env)
+        elif body_end.term is None:
             body_end.term = f"  br label %{latch.name}"
 
         self.cur = latch
@@ -6058,12 +6115,246 @@ class Codegen:
         # ループ後はheader phiが値（0回実行でも正しい）
         for v in phi_vars:
             self.env[v] = phi_ssa[v]
+        if ctx["breaks"]:
+            # break がある: header（条件が偽）と各 break を出口で合流
+            self._merge_exit_edges(exit_b, header, ctx["breaks"],
+                                   phi_vars, phi_ssa, saved_env)
         self.env[var] = (iv, "i32", None)
         # ループ内で初めて定義された変数は外に持ち出さない
         for v in list(self.env):
             if v not in saved_env and v != var:
                 del self.env[v]
         self.cur = exit_b
+
+    # ----- while / break / continue -----
+    # ループごとの文脈。break / continue は「辺のブロック」を1つ作って
+    # そこへ飛び、その時点の変数の値（env）を覚える。ループの終わりで
+    # latch（continue）と出口（break）にまとめて phi を張る。辺ごとに
+    # 別ブロックにするのは、型合わせの命令を分岐の手前に置くため。
+    def _push_loop(self, kind, anns):
+        if not hasattr(self, "loop_stack"):
+            self.loop_stack = []
+        ctx = {"kind": kind, "anns": anns, "breaks": [], "conts": []}
+        self.loop_stack.append(ctx)
+        return ctx
+
+    def _pop_loop(self, ctx):
+        self.loop_stack.pop()
+
+    def gen_loop_jump(self, op):
+        stack = getattr(self, "loop_stack", [])
+        if not stack:
+            raise ValueError(f"{op} outside a loop (for / while)")
+        ctx = stack[-1]
+        if op == "break" and any(a == "simd" for a, *_ in ctx["anns"]):
+            raise ValueError(
+                "break in a @simd loop: a loop that can exit early is "
+                "not vectorized; drop @simd or move the exit test out "
+                "of the loop")
+        edge = self.new_block(f"{op}.edge")
+        self.cur.term = f"  br label %{edge.name}"
+        ctx["breaks" if op == "break" else "conts"].append(
+            (edge, dict(self.env)))
+        # 後続の文は gen_block が到達不能ブロックへ置く（cur は終端済み）
+
+    def _edge_value(self, env, v, kind, what):
+        """辺の env の変数 v を、合流先の kind に合わせた値にする
+        （self.cur が辺のブロックのときに呼ぶ）。latch と同じ規則。"""
+        val = env[v]
+        if is_ptr_kind(kind) or is_ptr_kind(val[1]):
+            if val[1] != kind:
+                if is_ptr_kind(kind) and is_ptr_kind(val[1]):
+                    raise self._ptr_mismatch(val[1], kind, what)
+                raise ValueError(
+                    f"loop assigns {self._kind_desc(val[1])} "
+                    f"to {v} of type {self._kind_desc(kind)}")
+            return val[0], val[2]
+        return self.coerce(val, kind)[0], val[2]
+
+    def _phi_ty(self, kind):
+        if is_ptr_kind(kind):
+            return "ptr"
+        return llvm_of_kind(kind)
+
+    def _merge_loop_edges(self, latch, body_end, conts, phi_vars,
+                          phi_ssa, saved_env):
+        """continue の辺と本体の終わりを latch で合流し、self.env を
+        latch での値にする（latch のあとの処理はそのまま使える）。"""
+        edges = list(conts)
+        if body_end.term is None:
+            edges.append((body_end, dict(self.env)))
+        incoming = {v: [] for v in phi_vars}
+        for blk, env in edges:
+            self.cur = blk
+            for v in phi_vars:
+                val, scope = self._edge_value(
+                    env, v, phi_ssa[v][1], f"loop assignment to {v}")
+                incoming[v].append((val, blk.name, scope))
+            blk.term = f"  br label %{latch.name}"
+        phis = []
+        for v in phi_vars:
+            kind = phi_ssa[v][1]
+            vals = incoming[v]
+            scope = saved_env[v][2]
+            for _val, _b, sc in vals:
+                scope = self.merge_scope(scope, sc) \
+                    if (is_ptr_kind(kind) or is_struct_kind(kind)) \
+                    else scope
+            if len(vals) == 1 or all(x[0] == vals[0][0] for x in vals):
+                self.env[v] = (vals[0][0], kind, scope)
+                continue
+            p = self.fresh(v + ".latch")
+            phis.append(f"  {p} = phi {self._phi_ty(kind)} " + ", ".join(
+                f"[ {val}, %{b} ]" for val, b, _sc in vals))
+            self.env[v] = (p, kind, scope)
+        latch.lines = phis + latch.lines
+
+    def _merge_exit_edges(self, exit_b, header_end, breaks, phi_vars,
+                          phi_ssa, saved_env):
+        """break の辺と、条件が偽で抜ける header を出口で合流する。"""
+        incoming = {v: [(phi_ssa[v][0], header_end.name, phi_ssa[v][2])]
+                    for v in phi_vars}
+        for blk, env in breaks:
+            self.cur = blk
+            for v in phi_vars:
+                val, scope = self._edge_value(
+                    env, v, phi_ssa[v][1], f"value of {v} at break")
+                incoming[v].append((val, blk.name, scope))
+            blk.term = f"  br label %{exit_b.name}"
+        phis = []
+        for v in phi_vars:
+            kind = phi_ssa[v][1]
+            vals = incoming[v]
+            scope = phi_ssa[v][2]
+            for _val, _b, sc in vals[1:]:
+                scope = self.merge_scope(scope, sc) \
+                    if (is_ptr_kind(kind) or is_struct_kind(kind)) \
+                    else scope
+            if all(x[0] == vals[0][0] for x in vals):
+                self.env[v] = (vals[0][0], kind, scope)
+                continue
+            p = self.fresh(v + ".exit")
+            phis.append(f"  {p} = phi {self._phi_ty(kind)} " + ", ".join(
+                f"[ {val}, %{b} ]" for val, b, _sc in vals))
+            self.env[v] = (p, kind, scope)
+        exit_b.lines = phis + exit_b.lines
+
+    def gen_while(self, s):
+        cond_node, body = s.args
+        anns = s.value or []
+        for a, arg, *_ in anns:
+            if a == "assume":
+                self.gen_assume(arg)
+        pre = self.cur
+        header = self.new_block("while.header")
+        body_b = self.new_block("while.body")
+        latch = self.new_block("while.latch")
+        exit_b = self.new_block("while.exit")
+        pre.term = f"  br label %{header.name}"
+
+        modified = self.assigned_vars(body)
+        phi_vars = [v for v in sorted(modified) if v in self.env]
+        saved_env = dict(self.env)
+        self.cur = header
+        phi_ssa = {}
+        for v in phi_vars:
+            old, kind, scope = saved_env[v]
+            if kind.startswith("ptr"):
+                ty = "ptr"
+            elif kind == "const":
+                ty, kind = "i32", "i32"
+            elif kind == "fconst":
+                ty, kind = "float", "float"
+                old = fmt_float(float(old), "float")
+            else:
+                ty = llvm_of_kind(kind)
+            p = self.fresh(v + ".phi")
+            header.emit(f"  {p} = phi {ty} [ {old}, %{pre.name} ], [ %NEXT_{v}, %{latch.name} ]")
+            phi_ssa[v] = (p, kind, scope)
+            self.env[v] = phi_ssa[v]
+        cond = self.to_bool(self.gen_expr(cond_node))
+        header_end = self.cur   # 条件に && / || があるとブロックが増える
+        header_end.term = (f"  br i1 {cond[0]}, label %{body_b.name}, "
+                           f"label %{exit_b.name}")
+        header_env = dict(self.env)
+
+        self.cur = body_b
+        ctx = self._push_loop("while", anns)
+        self.gen_block(body)
+        self._pop_loop(ctx)
+        body_end = self.cur
+        if ctx["conts"]:
+            self._merge_loop_edges(latch, body_end, ctx["conts"],
+                                   phi_vars, phi_ssa, saved_env)
+        elif body_end.term is None:
+            body_end.term = f"  br label %{latch.name}"
+        self.cur = latch
+        next_vals = {}
+        for v in phi_vars:
+            val, _scope = self._edge_value(
+                self.env, v, phi_ssa[v][1], f"loop assignment to {v}")
+            next_vals[v] = val
+        latch.term = f"  br label %{header.name}"
+        for v in phi_vars:
+            header.lines = [ln.replace(f"%NEXT_{v}", next_vals[v])
+                            for ln in header.lines]
+        loop_props = ([] if cond_node.op == "num"
+                      else ['!{!"llvm.loop.mustprogress"}'])
+        for name, arg, *_ in ([] if self.check else anns):
+            if name == "unroll":
+                loop_props.append('!{!"llvm.loop.unroll.enable"}')
+                if arg and arg != "full":
+                    loop_props.append(f'!{{!"llvm.loop.unroll.count", i32 {arg}}}')
+                elif arg == "full":
+                    loop_props.append('!{!"llvm.loop.unroll.full"}')
+        prop_ids = [self.meta(p) for p in loop_props]
+        loop_id = self.meta("!{" + ", ".join(["!LOOPSELF"] + [f"!{i}" for i in prop_ids]) + "}")
+        self.metadata = [(i, t.replace("!LOOPSELF", f"!{loop_id}")) for i, t in self.metadata]
+        self.meta_ids = {t: i for i, t in self.metadata}
+        latch.term += f", !llvm.loop !{loop_id}"
+
+        self.env = dict(header_env)
+        for v in phi_vars:
+            self.env[v] = phi_ssa[v]
+        if ctx["breaks"]:
+            self._merge_exit_edges(exit_b, header_end, ctx["breaks"],
+                                   phi_vars, phi_ssa, saved_env)
+        for v in list(self.env):
+            if v not in saved_env:
+                del self.env[v]
+        self.cur = exit_b
+
+    # ----- 短絡評価の && / || -----
+    def gen_logic(self, node):
+        op = node.value
+        a = self.gen_expr(node.args[0])
+        if is_vec(a[1]):
+            raise ValueError(
+                f"{op} works on scalar conditions; for vec<i1,N> masks "
+                "use & | ^ (both sides are evaluated, lane by lane)")
+        a = self.to_bool(a)
+        a_end = self.cur
+        rhs_b = self.new_block("logic.rhs")
+        join_b = self.new_block("logic.join")
+        if op == "&&":
+            a_end.term = f"  br i1 {a[0]}, label %{rhs_b.name}, label %{join_b.name}"
+            short = "false"
+        else:
+            a_end.term = f"  br i1 {a[0]}, label %{join_b.name}, label %{rhs_b.name}"
+            short = "true"
+        self.cur = rhs_b
+        b = self.gen_expr(node.args[1])
+        if is_vec(b[1]):
+            raise ValueError(
+                f"{op} works on scalar conditions; for vec<i1,N> masks "
+                "use & | ^ (both sides are evaluated, lane by lane)")
+        b = self.to_bool(b)
+        b_end = self.cur
+        b_end.term = f"  br label %{join_b.name}"
+        self.cur = join_b
+        r = self.fresh("logic")
+        join_b.emit(f"  {r} = phi i1 [ {short}, %{a_end.name} ], [ {b[0]}, %{b_end.name} ]")
+        return (r, "i1", None)
 
     # ----- @parallel for（マルチスレッド並列実行） -----
     # 前提: イテレーション間に依存がないことをプログラマが宣言する。
@@ -6108,6 +6399,7 @@ class Codegen:
                 for a in x:
                     walk_expr(a, locals_)
 
+        loop_depth = [0]   # @parallel 本体の中の入れ子ループの深さ（break の可否）
         def walk_block(stmts, locals_):
             # locals_ はこのブロックで見えているローカル名の集合。
             # ブロック内で宣言した名前は呼び出し側に返して伝播させる
@@ -6178,6 +6470,23 @@ class Codegen:
                 elif s.op == "return":
                     raise ValueError(
                         "return inside @parallel loop is not supported")
+                elif s.op == "break":
+                    if loop_depth[0] == 0:
+                        raise ValueError(
+                            "break in a @parallel loop: iterations run on "
+                            "several threads at once, so there is no "
+                            "single point to stop; use continue to skip "
+                            "an iteration, or a plain for loop")
+                elif s.op == "continue":
+                    pass  # その回を飛ばすだけなのでどのスレッドでも成り立つ
+                elif s.op == "while":
+                    for a, arg, *_ in (s.value or []):
+                        if a == "assume":
+                            walk_expr(arg, locals_)
+                    walk_expr(s.args[0], locals_)
+                    loop_depth[0] += 1
+                    walk_block(s.args[1], locals_)
+                    loop_depth[0] -= 1
                 elif s.op == "for":
                     if any(a == "parallel" for a, *_ in s.value[1]):
                         raise ValueError(
@@ -6187,7 +6496,9 @@ class Codegen:
                             walk_expr(arg, locals_)
                     walk_expr(s.args[0], locals_)
                     walk_expr(s.args[1], locals_)
+                    loop_depth[0] += 1
                     walk_block(s.args[2], locals_ | {s.value[0]})
+                    loop_depth[0] -= 1
                 elif s.op == "if":
                     for a, arg, *_ in (s.value or []):
                         if a == "assume":
@@ -7122,7 +7433,8 @@ finish:
         fn_attrs = [] if name in self.may_unwind else ["nounwind"]
         if not self.check and name not in self.may_not_return:
             fn_attrs.append("willreturn")
-        fn_attrs.append("mustprogress")
+        if name not in self.no_progress:
+            fn_attrs.append("mustprogress")
         if any(a == "hot" for a, *_ in anns):
             fn_attrs.append("hot")
         if any(a == "cold" for a, *_ in anns):

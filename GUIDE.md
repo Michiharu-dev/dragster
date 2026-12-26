@@ -206,6 +206,48 @@ fn update(n: int<0..65536>) -> void {
   持つ構造体は `array<Struct, N>` のまま使う
 - 例は `examples/soa.dsr`
 
+### 0.1.2 制御構文（while / break / continue / && / ||）
+
+for のほかに while があり、どちらでも `break` と `continue` が使える。
+条件の `&&` / `||` は C と同じ短絡評価で、右辺は必要なときだけ評価する。
+
+```dragster
+fn first_match(a: ptr<i32, noalias, nonnull>, n: int<0..1000000>,
+               lo: i32, hi: i32) -> i32 {
+    r: i32 = -1
+    for i in 0..n {
+        if a[i] < 0 { continue }          // この回を飛ばす
+        if a[i] > lo && a[i] < hi {
+            r = i
+            break                          // ループを抜ける
+        }
+    }
+    return r
+}
+
+fn count_bits(x: u64) -> i32 {
+    n: i32 = 0
+    v = x
+    while v != 0 {
+        v = v & (v - 1)
+        n += 1
+    }
+    return n
+}
+```
+
+- `break` / `continue` は一番内側のループに効く。ループの外ではエラー
+- `p != 0 && p[0] > n` は p が null なら `p[0]` を読まない
+- `&&` / `||` はスカラー条件専用。マスク `vec<i1,N>` は `&` `|` `^`
+  （両辺をレーンごとに評価する）。マスクに `&&` を書くとエラー
+- `while 1 { ... }` のように条件が定数のループは、break で抜ける
+  前提の無限ループとして扱う（副作用のない空回りでも消されない）
+- while に付く注釈は `@unroll` と `@assume`。`@simd` の for の中では
+  `break` できない（途中で抜けるループはベクトル化されない）。
+  `@parallel` の本体直下の `break` もエラーで、`continue` はよい
+- 生成コードは同じ形の C++ と同じか短い（`count_bits` は popcnt 1命令に
+  畳まれる）
+
 ### 0.2 ドライバーで実行ファイルまで作る
 
 `-o OUT FILE...` を付けると、`.ll` 生成からリンクまで一撃でやる。
@@ -718,6 +760,7 @@ fn matvec_relu_par(w: ptr<f32, noalias, nonnull, align=64>,
   型注釈付き宣言・タプル代入）はコンパイルエラー。リダクションは
   直接書けない。各イテレーションが自分の出力位置に書く形にする。
 - 本体内の `return`・`@parallel` のネスト・本体内の `static` 宣言もエラー。
+  本体直下の `break` もエラー（`continue` で回を飛ばすのはよい）。
   `@parallel` 本体から呼ばれる関数の `static` は `thread_local` になる。
 - Windows ターゲットでは `@parallel` は生成時に行番号付きエラー
   （スレッドプールが pthread 前提のため）。
