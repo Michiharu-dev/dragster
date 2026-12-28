@@ -952,8 +952,16 @@ fn g(x: i32, d: int<-100..0>) -> i32 {
     return 0
 }
 """)
-if ("add nuw" not in _comp_ir
-        and _comp_ir.count("call void @llvm.assume") <= 3):
+def _no_assume_after_add(ir):
+    # 関数ごとに、+= の add より後ろに llvm.assume が無いこと
+    # （引数の範囲型による関数入口の assume は数えない）
+    for fn in ir.split("define ")[1:]:
+        body = fn.split("\n}")[0]
+        pos = body.find(" = add ")
+        if pos < 0 or "call void @llvm.assume" in body[pos:]:
+            return False
+    return True
+if "add nuw" not in _comp_ir and _no_assume_after_add(_comp_ir):
     print("ok: compound += of a negative has no nuw and does not "
           "re-assert the declared range")
 else:
