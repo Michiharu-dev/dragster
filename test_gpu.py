@@ -124,8 +124,11 @@ def main():
     if nv_asm is not None:
         assert ".visible .entry saxpy" in nv_asm
         assert ".maxntid 256" in nv_asm
-        assert "ld.global.b32" in nv_asm
-        assert "st.global.b32" in nv_asm
+        # clang 18 は .f32、clang 23 は .b32 で出す
+        assert ("ld.global.b32" in nv_asm
+                or "ld.global.f32" in nv_asm)
+        assert ("st.global.b32" in nv_asm
+                or "st.global.f32" in nv_asm)
         assert "bar.sync" in nv_asm
     gate_asm = asm(gate, ["-target", "amdgcn-amd-amdhsa",
                           "-mcpu=gfx1201", "-nogpulib"])
@@ -144,7 +147,11 @@ def main():
                                   "-mcpu=gfx1201", "-nogpulib"])
     if gate_amd_asm is not None:
         assert "v_fmac_f16" in gate_amd_asm
-        assert "v_med3_num_f16" in gate_amd_asm
+        # clip は clang 23 で v_med3_num_f16、clang 18 では
+        # v_pk_max_num_f16 + v_pk_min_num_f16 になる
+        assert ("v_med3_num_f16" in gate_amd_asm
+                or ("v_pk_max_num_f16" in gate_amd_asm
+                    and "v_pk_min_num_f16" in gate_amd_asm))
         assert "global_store_b16" in gate_amd_asm
     pk = gen("""
 fn pk(a: vec<f16,2>, b: vec<f16,2>, c: vec<f16,2>) -> vec<f16,2> {
