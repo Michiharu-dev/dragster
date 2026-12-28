@@ -1090,6 +1090,23 @@ else:
     FAILED.append("--check range compound/inc/swap")
     print("FAIL --check range compound/inc/swap")
 
+# --- clamp_* は float 入力を黙って変換しない（GUIDE 明記）---
+_okf = True
+for _srcf in ("fn main() -> i32 { return clamp_u8(300.9) }",
+              "fn f(v: vec<f32, 4>) -> vec<u8, 4> {"
+              " return clamp_u8(v) }\n"
+              "fn main() -> i32 { return 0 }"):
+    try:
+        compile_src(_srcf)
+        _okf = False
+    except Exception:
+        pass
+if _okf:
+    print("ok: clamp_* rejects float input")
+else:
+    FAILED.append("clamp float input")
+    print("FAIL clamp float input")
+
 # --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
 _lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "examples", "lev2.dsr")

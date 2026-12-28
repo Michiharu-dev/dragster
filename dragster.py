@@ -4963,6 +4963,11 @@ class Codegen:
         if name in ("clamp_i8", "clamp_u8", "clamp_i16"):
             target = name[len("clamp_"):]
             v = self.gen_expr(node.args[0])
+            _ce = vec_parts(v[1])[0] if is_vec(v[1]) else v[1]
+            if _ce in ("half", "float", "double", "fconst"):
+                raise ValueError(
+                    f"{name} takes an integer, got float; "
+                    f"convert explicitly first (e.g. {name}(i32(x)))")
             if is_vec(v[1]):
                 return self._clamp_vec(v, target)
             return self._clamp_scalar(v, target)
