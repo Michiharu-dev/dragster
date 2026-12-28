@@ -1074,6 +1074,22 @@ else:
     FAILED.append("2026-12-28 bug report 8")
     print("FAIL 2026-12-28 bug report 8 regressions")
 
+# --- --check の範囲検査漏れ（複合代入・++・swap）---
+_okc = True
+for _srcc in (
+        "fn main() -> i32 { x: int<0..9> = 5\n x += 300\n"
+        " return x }",
+        "fn main() -> i32 { x: int<0..9> = 9\n x++\n return x }",
+        "fn main() -> i32 { a: int<0..9> = 5\n b: i32 = 300\n"
+        " swap(a, b)\n return a }"):
+    _okc = _okc and "dragster check failed" in compile_src(
+        _srcc, check=True)
+if _okc:
+    print("ok: --check range on compound/++/swap")
+else:
+    FAILED.append("--check range compound/inc/swap")
+    print("FAIL --check range compound/inc/swap")
+
 # --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
 _lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "examples", "lev2.dsr")

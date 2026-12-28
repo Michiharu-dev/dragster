@@ -5412,6 +5412,13 @@ class Codegen:
                             result[0], ty.lo, ty.hi,
                             f"assign {lhs.value} in {self.fn_name}")
                     else:
+                        if self.check:
+                            # 通常版は前提を落として広げるが、
+                            # --check では範囲を出たことを止める
+                            self.trust_range(
+                                result[0], ty.lo, ty.hi,
+                                f"assign {lhs.value} in "
+                                f"{self.fn_name}")
                         del self.var_types[lhs.value]
                 self.env[lhs.value] = result
             elif lhs.op == "field":
@@ -5448,6 +5455,13 @@ class Codegen:
                     f"{self._kind_desc(va[1])} and "
                     f"{self._kind_desc(vb[1])}")
             self.env[a], self.env[b] = vb, va
+            if self.check:
+                for _n in (a, b):
+                    _t = self.var_types.get(_n)
+                    if _t is not None and _t.kind == "int":
+                        self.trust_range(
+                            self.env[_n][0], _t.lo, _t.hi,
+                            f"assign {_n} in {self.fn_name}")
             return
         if s.op == "return":
             if self.ret_kind == "void":
