@@ -1,0 +1,43 @@
+// BoardMix gate の GPU 版: y[i][k] = clip(u[i][k]) * clip(sum_j m[i][j] * v[j][k] + b[i][k])
+// i, j は 81、k は 320。u / v / m / b / y はすべて f16 で読み書きする。
+// 1 グループ = 1 行 i、作業員 1 人が 1 要素 (i, k) を受け持つ。
+// 起動は grid=81, group=320。
+//
+// AMD:    dragster --target-triple=amdgcn-amd-amdhsa --target-cpu=gfx1201 \
+//           --llvm-version=18 examples/gpu_gate.dsr gpu_gate.ll
+// NVIDIA: dragster --target-triple=nvptx64-nvidia-cuda --target-cpu=sm_90 \
+//           --llvm-version=18 examples/gpu_gate.dsr gpu_gate.ll
+
+// 積和も f16 のまま回す版
+@kernel
+@group(320)
+fn gate_f16(u: ptr<f16>, v: ptr<f16>, m: ptr<f16>, b: ptr<f16>,
+            y: ptr<f16, mut>) -> void {
+    i = group_id(0)
+    k = local_id(0)
+    r = i * 320 + k
+    acc: f16 = b[r]
+    for j in 0..81 {
+        acc = fma(m[i * 81 + j], v[j * 320 + k], acc)
+    }
+    cu: f16 = min(max(u[r], f16(-128.0)), f16(128.0))
+    ca: f16 = min(max(acc, f16(-128.0)), f16(128.0))
+    y[r] = cu * ca
+}
+
+// f32 で足して、最後に f16 へ戻す版
+@kernel
+@group(320)
+fn gate_f32acc(u: ptr<f16>, v: ptr<f16>, m: ptr<f16>, b: ptr<f16>,
+               y: ptr<f16, mut>) -> void {
+    i = group_id(0)
+    k = local_id(0)
+    r = i * 320 + k
+    acc: f32 = f32(b[r])
+    for j in 0..81 {
+        acc = fma(f32(m[i * 81 + j]), f32(v[j * 320 + k]), acc)
+    }
+    cu: f32 = min(max(f32(u[r]), -128.0), 128.0)
+    ca: f32 = min(max(acc, -128.0), 128.0)
+    y[r] = f16(cu * ca)
+}

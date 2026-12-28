@@ -149,7 +149,8 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   有意に速い候補だけを採用する統計判定。CPU別に
   `~/.cache/dragster/` へキャッシュ）
 - `dragster.py` — コンパイラ（パーサー→LLVM IR生成。複数関数・前方参照・再帰、
-  u64・ビット演算・キャリー付き加算 `addcarry`、f32/f64・fast-math前提、
+  u64・ビット演算・キャリー付き加算 `addcarry`、f16/f32/f64・fast-math前提、
+  GPUカーネル（`@kernel` / `@group` / `local_id` / `group_id` / `barrier`）、
   整数SIMD・int8積和 `maddubs`/`maddwd`/`vpdpbusd`（VNNIなし環境向け
   厳密フォールバック付き）・飽和変換 `clamp_*`、
   if/for・2次元静的バッファ対応）
@@ -167,6 +168,10 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
 - `examples/nn_int8.dsr` — int8積和の第1層風カーネル（合成データ。
   maddubs/VNNI 256/512bit比較、整数完全一致照合）
 - `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
+- `examples/gpu_saxpy.dsr` — GPUカーネル最小例（AMD gfx1201 / NVIDIA sm_90）
+- `examples/gpu_saxpy_hip.cpp` — HSACOをHIPから読み込んでCPUの答えと比べる確認用
+- `examples/gpu_gate.dsr` — BoardMix gate のGPU版（f16積和版とf32蓄積版）
+- `examples/gpu_gate_hip.cpp` — HIP C++版gateとの誤差・実行時間の比較用
 - `stdlib.dsrh` — 標準ライブラリ（ヘッダ。`import "stdlib.dsrh";` で
   読み込む。SIMD線形探索、分岐なしlower_bound、Eytzinger配置、
   固定ソートネットワーク、LSD基数ソート、イントロソート。
@@ -201,6 +206,8 @@ LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
   `static` の thread_local 化、前提検査モード、fork後の並列実行）
 - `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
   （通常版と前提検査版の実行時照合、注釈との組み合わせのエラー）
+- `test_gpu.py` — GPUカーネル（@kernel / @group / addrspace(1) / f16）の
+  IRと gfx1201 / sm_90 命令生成の照合
 - `test_bits.py` — ビット演算の組み込み（popcnt / ctlz / cttz / bswap /
   bitrev / pext / pdep / bmaskN）のIR・引数個数エラーと実行時照合
   （BMI2・GFNIなしフォールバック、VNNIのLTOリンク含む）

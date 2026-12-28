@@ -362,7 +362,8 @@ class Node:
 
 
 # ---------- パーサー ----------
-BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
+BUILTINS = ("min", "max", "u64", "i32", "f16", "f32", "f64", "addcarry",
+            "local_id", "group_id", "barrier",
             "i8", "u8", "i16", "u16", "u32",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
@@ -626,12 +627,13 @@ ANNOTATIONS = {
     "tune": ("fn", "for"),
     "assume": ("fn", "for", "while", "if", "stmt"),
     "likely": ("if",), "unlikely": ("if",), "branchless": ("if",),
+    "kernel": ("fn",), "group": ("fn",),
 }
 # 引数を取らない注釈 / 数値引数を取れる注釈
 ANN_NO_ARG = ("hot", "cold", "pure", "inline", "fastmath", "ivdep",
-              "branchless")
+              "branchless", "kernel")
 ANN_NUM_ARG = ("simd", "parallel", "interleave",
-               "likely", "unlikely", "acc", "multiple")
+               "likely", "unlikely", "acc", "multiple", "group")
 # @acc は引数省略可（既定4）。@multiple は引数必須。
 
 
@@ -738,6 +740,10 @@ class Parser:
                         raise self.error(
                             f"@multiple argument must be a power of "
                             f"two (2..4096), got {arg!r}", name_tok)
+                    if name == "group" and not 1 <= int(arg) <= 1024:
+                        raise self.error(
+                            "@group argument is the work-group size "
+                            f"(1..1024), got {arg!r}", name_tok)
                     if name in ("likely", "unlikely") \
                             and not 51 <= int(arg) <= 99:
                         raise self.error(
@@ -756,6 +762,10 @@ class Parser:
                 raise self.error(
                     "@multiple needs a count: @multiple(16) declares "
                     "the trip count is a multiple of 16", name_tok)
+            elif name == "group":
+                raise self.error(
+                    "@group needs a size: @group(256) declares "
+                    "the work-group size", name_tok)
             anns.append((name, arg, at.line))
         return anns
 
@@ -872,7 +882,7 @@ class Parser:
                 "(no scalar i1, array<i1,N>, or ptr<i1>)", t)
         if t.text in ("i8", "u8", "i16", "u16", "i32", "u32"):
             return Type(t.text)
-        if t.text in ("f32", "f64"):
+        if t.text in ("f16", "f32", "f64"):
             attrs = []
             if self.accept("<"):
                 while True:
@@ -926,7 +936,7 @@ class Parser:
                         "vec<i1,N> is a value, not storage "
                         "(keep it in a variable, parameter, or "
                         "return value)", t)
-                if self.peek().text in ("int", "u64", "f32", "f64", "array",
+                if self.peek().text in ("int", "u64", "f16", "f32", "f64", "array",
                                         "i1", "i8", "u8", "i16", "u16",
                                         "i32", "u32", "ptr", "soa") \
                         or self.peek().text in self.struct_names:
@@ -1502,7 +1512,7 @@ class Parser:
                 while self.accept(","):
                     args.append(self.parse_expr())
             self.expect(")")
-            node = Node("call", args, t.text)
+            node = Node("call", args, t.text, line=t.line, file=t.file)
         else:
             node = Node("var", [], t.text)
         while True:
@@ -1543,7 +1553,7 @@ LLVM_SCALAR = {"u8": "i8", "u16": "i16", "u32": "i32"}
 def elem_bits(kind):
     if kind in INT_KINDS:
         return INT_KINDS[kind][0]
-    return {"float": 32, "double": 64, "i1": 1}[kind]
+    return {"half": 16, "float": 32, "double": 64, "i1": 1}[kind]
 
 
 def is_signed(kind):
@@ -1637,7 +1647,7 @@ def kind_of_type(ty, simd_bits=512, tune_values=None, consts=None):
             "array<T, N> is not a value type; declare it as static "
             "(static buf: array<T, N>, the name decays to ptr<T, "
             "mut>) or pass ptr<T, ...>")
-    return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
+    return {"int": "i32", "u64": "i64", "f16": "half", "f32": "float", "f64": "double",
             "void": "void"}.get(ty.kind, ty.kind if ty.kind in INT_KINDS
                                  else "ptr")
 
@@ -1658,7 +1668,7 @@ def llvm_type(ty, simd_bits=512, tune_values=None, consts=None):
     if ty.kind == "vec":
         return llvm_of_kind(
             kind_of_type(ty, simd_bits, tune_values, consts))
-    return {"int": "i32", "u64": "i64", "f32": "float", "f64": "double",
+    return {"int": "i32", "u64": "i64", "f16": "half", "f32": "float", "f64": "double",
             "ptr": "ptr", "void": "void", "i1": "i1",
             **{k: LLVM_SCALAR.get(k, k) for k in INT_KINDS}}[ty.kind]
 
@@ -1693,11 +1703,11 @@ def llvm_of_kind(k):
 def intrinsic_suffix(k):
     if is_vec(k):
         elem, n = vec_parts(k)
-        return f"v{n}" + {"float": "f32", "double": "f64",
+        return f"v{n}" + {"half": "f16", "float": "f32", "double": "f64",
                            "i32": "i32", "u32": "i32", "i64": "i64",
                            "i16": "i16", "u16": "i16",
                            "i8": "i8", "u8": "i8"}[elem]
-    return {"float": "f32", "double": "f64"}.get(k, k)
+    return {"half": "f16", "float": "f32", "double": "f64"}.get(k, k)
 
 
 def align_of(kind):
@@ -1717,7 +1727,7 @@ def align_of(kind):
     if isinstance(kind, str) and kind.startswith("ptr"):
         return 8
     return {"i1": 1, "i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4,
-            "u32": 4, "i64": 8, "float": 4, "double": 8}[kind]
+            "u32": 4, "i64": 8, "half": 2, "float": 4, "double": 8}[kind]
 
 
 def is_ptr_kind(k):
@@ -1748,6 +1758,12 @@ def ptr_kind_of(ty, simd_bits=512, tune_values=None, consts=None):
 
 def fmt_float(v, kind):
     """LLVM IRの浮動小数点リテラル。f32は単精度に丸めてから書く。"""
+    if kind == "half":
+        try:
+            bits = struct.unpack("<H", struct.pack("<e", v))[0]
+        except OverflowError:
+            bits = 0x7C00 if v > 0 else 0xFC00
+        return f"0xH{bits:04X}"
     if kind == "float":
         v = struct.unpack("f", struct.pack("f", v))[0]
     if v == 0.0:
@@ -1806,6 +1822,10 @@ class Codegen:
             raise ValueError(
                 f"bad --prefer-vector-width {prefer_vector_width!r}")
         self.target_cpu = target_cpu
+        self.gpu_kind = ("amdgpu" if self.target_triple.startswith("amdgcn-")
+                         else "nvptx" if self.target_triple.startswith("nvptx")
+                         else None)
+        self.nvvm_annotations = []
         self.target_features = target_features
         self.prefer_vector_width = prefer_vector_width
         # @tune つまみ: 宣言を集め、選択値を解決する（未指定は候補の先頭）。
@@ -1851,6 +1871,7 @@ class Codegen:
                     f"duplicate function {name} "
                     f"(first defined at {fn_locs[name]})")
             fn_locs[name] = _loc(getattr(fn, "file", ""), fn.line)
+            self._validate_kernel(fn, name, anns, ret)
             self.signatures[name] = (params, ret, anns, False)
             if name == "main":
                 self._validate_main(fn, params, ret)
@@ -1927,6 +1948,35 @@ class Codegen:
         # @branchless の辺を評価中か（--check で、選ばれない側の
         # 危険演算も「反対側が安全でない」として止めるため）
         self.branchless_depth = 0
+
+    def _validate_kernel(self, fn, name, anns, ret):
+        kernels = [a for a in anns if a[0] == "kernel"]
+        groups = [a for a in anns if a[0] == "group"]
+        loc = _loc(getattr(fn, "file", ""), fn.line)
+        if len(kernels) > 1:
+            raise ValueError(f"{loc}: duplicate @kernel on {name}")
+        if len(groups) > 1:
+            raise ValueError(f"{loc}: duplicate @group on {name}")
+        if groups and not kernels:
+            raise ValueError(
+                f"{_loc(getattr(fn, 'file', ''), groups[0][2])}: "
+                f"@group on {name} needs @kernel")
+        if not kernels:
+            return
+        if self.check:
+            raise ValueError(
+                f"{_loc(getattr(fn, 'file', ''), kernels[0][2])}: "
+                "@kernel cannot be used with --check")
+        if self.gpu_kind is None:
+            raise ValueError(
+                f"{_loc(getattr(fn, 'file', ''), kernels[0][2])}: "
+                f"@kernel {name} needs a GPU target triple "
+                "(amdgcn-amd-amdhsa or nvptx64-nvidia-cuda), "
+                f"got {self.target_triple or '(none)'}")
+        if ret.kind != "void":
+            raise ValueError(
+                f"{loc}: @kernel {name} must return void, "
+                f"got {ret.kind}")
 
     def _validate_main(self, fn, params, ret):
         """fn main は入口。その名前のまま外に出すので形を固定する。
@@ -2592,7 +2642,7 @@ class Codegen:
                 self.coerce_checked(val, te, node, target_ty, what),
                 target_kind)
         if target_kind in INT_KINDS:
-            if kind in ("float", "double", "fconst"):
+            if kind in ("half", "float", "double", "fconst"):
                 raise ValueError(
                     f"implicit float -> {target_kind} conversion in "
                     f"{what}; use an explicit cast i32(x) etc.")
@@ -2685,7 +2735,7 @@ class Codegen:
             if v[1] in ("const", "fconst") or re.fullmatch(
                     r"-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?", v[0]):
                 # 定数スプラット（LLVM定数は符号付き表記に寄せる）
-                if elem in ("float", "double"):
+                if elem in ("half", "float", "double"):
                     lit = fmt_float(float(v[0]), elem)
                 elif elem in INT_KINDS and not is_signed(elem):
                     bits = elem_bits(elem)
@@ -2706,11 +2756,11 @@ class Codegen:
         if is_vec(kind):
             raise ValueError(f"cannot coerce {kind} to {target} (hsum等を使う)")
         if kind == "const":
-            if target in ("float", "double"):
+            if target in ("half", "float", "double"):
                 return (fmt_float(float(ssa), target), target, scope)
             return (ssa, target, scope)
         if kind == "fconst":
-            if target in ("float", "double"):
+            if target in ("half", "float", "double"):
                 return (fmt_float(float(ssa), target), target, scope)
             if target in INT_KINDS:
                 return (str(int(float(ssa))), target, scope)
@@ -2727,7 +2777,9 @@ class Codegen:
             self.cur.emit(f"  {r} = {ins} {llvm_of_kind(kind)} {ssa} "
                           f"to {llvm_of_kind(target)}")
             return (r, target, scope)
-        if target in ("float", "double") or kind in ("float", "double"):
+        if target in ("half", "float", "double") or kind in ("half", "float", "double"):
+            if kind in ("const", "fconst"):
+                return (fmt_float(float(ssa), target), target, scope)
             if kind == "i1":
                 return self.coerce(self.coerce(val, "i32"), target)
             ins = self._convert_ins(kind, target)
@@ -2740,11 +2792,12 @@ class Codegen:
     @staticmethod
     def _convert_ins(src, dst):
         """要素kind src->dst の変換命令名（スカラー・vec共通）。"""
-        if src in ("float", "double") and dst in ("float", "double"):
-            return "fpext" if dst == "double" else "fptrunc"
-        if dst in ("float", "double"):
+        if src in ("half", "float", "double") and dst in ("half", "float", "double"):
+            rank = {"half": 0, "float": 1, "double": 2}
+            return "fpext" if rank[dst] > rank[src] else "fptrunc"
+        if dst in ("half", "float", "double"):
             return "sitofp" if is_signed(src) else "uitofp"
-        if src in ("float", "double"):
+        if src in ("half", "float", "double"):
             return "fptosi" if is_signed(dst) else "fptoui"
         if elem_bits(dst) > elem_bits(src):
             return "sext" if is_signed(src) else "zext"
@@ -2801,12 +2854,14 @@ class Codegen:
                 return vec_k
             return (f"vec:{Codegen.common_kind(elem, other, promote_i8=False)}"
                     f":{n}")
-        floats = ("float", "double")
+        floats = ("half", "float", "double")
         if k1 == "fconst" or k2 == "fconst":
             other = k2 if k1 == "fconst" else k1
             return other if other in floats else "float"
         if k1 in floats or k2 in floats:
-            return "double" if "double" in (k1, k2) else "float"
+            if "double" in (k1, k2):
+                return "double"
+            return "float" if "float" in (k1, k2) else "half"
         if k1 == "const" and k2 == "const":
             return "i32"
         if k1 == "const" or k2 == "const":
@@ -3031,13 +3086,14 @@ class Codegen:
         if not self.check:
             return
         ssa, kind, _scope = val
-        if kind not in ("float", "double"):
+        if kind not in ("half", "float", "double"):
             return
-        suffix = "f32" if kind == "float" else "f64"
+        suffix = {"half": "f16", "float": "f32", "double": "f64"}[kind]
         self.declare(f"declare {kind} @llvm.fabs.{suffix}({kind})")
         r = self.fresh("check.fabs")
         self.cur.emit(f"  {r} = call {kind} @llvm.fabs.{suffix}({kind} {ssa})")
-        inf = "0x7FF0000000000000"
+        inf = {"half": "0xH7C00", "float": "0x7FF0000000000000",
+               "double": "0x7FF0000000000000"}[kind]
         ok = self.fresh("check.finite")
         self.cur.emit(f"  {ok} = fcmp olt {kind} {r}, {inf}")
         self.gen_check(ok, f"{what} is NaN or Inf (fast premise)")
@@ -3242,7 +3298,7 @@ class Codegen:
         body_b.emit(f"  {val} = load {llvm_elem}, ptr {gep}, "
                     f"align {align_of(elem_kind)}")
         ok = self.fresh("check.pad.zero")
-        if elem_kind in ("float", "double"):
+        if elem_kind in ("half", "float", "double"):
             body_b.emit(f"  {ok} = fcmp oeq {llvm_elem} {val}, "
                         f"0.000000e+00")
         else:
@@ -3350,7 +3406,7 @@ class Codegen:
         k = self.common_kind(v[1], "const")
         v = self.coerce(v, k)
         r = self.fresh("tobool")
-        if k in ("float", "double"):
+        if k in ("half", "float", "double"):
             self.cur.emit(f"  {r} = fcmp{self.fm()} one {k} {v[0]}, 0.000000e+00")
         else:
             self.cur.emit(f"  {r} = icmp ne {k} {v[0]}, 0")
@@ -3523,14 +3579,14 @@ class Codegen:
                 k = self.common_kind(v[1], "const")
                 v = self.coerce(v, k)
                 r = self.fresh("not")
-                if k in ("float", "double"):
+                if k in ("half", "float", "double"):
                     self.cur.emit(f"  {r} = fcmp{self.fm()} oeq {k} {v[0]}, 0.000000e+00")
                 else:
                     self.cur.emit(f"  {r} = icmp eq {k} {v[0]}, 0")
                 return (r, "i1", None)
-            if node.value == "-" and (v[1] in ("float", "double", "fconst")
+            if node.value == "-" and (v[1] in ("half", "float", "double", "fconst")
                                       or (is_vec(v[1]) and vec_parts(v[1])[0]
-                                          in ("float", "double"))):
+                                          in ("half", "float", "double"))):
                 k = self.common_kind(v[1], "const")
                 v = self.coerce(v, k)
                 r = self.fresh("fneg")
@@ -3563,7 +3619,7 @@ class Codegen:
                 is_mask_kind(a[1]) or a[1] == "i1") \
                 else self.common_kind(a[1], b[1])
             if is_mask_kind(c[1]) and not is_vec(k) and (
-                    k in INT_KINDS or k in ("float", "double")):
+                    k in INT_KINDS or k in ("half", "float", "double")):
                 # マスク条件で両辺がスカラー数値なら、辺の共通型を
                 # 条件のレーン数へ broadcast する（m ? 1 : 0 は
                 # vec<i32,N>、m ? 1.0 : 0.0 は vec<f32,N>）。片辺だけ
@@ -3808,8 +3864,8 @@ class Codegen:
                           f"{a[0]}, {b[0]}")
             return (r, a[1], None)
         if oper in ("<<", ">>"):
-            if a[1] in ("float", "double", "fconst") or b[1] in ("float", "double", "fconst") \
-                    or (is_vec(a[1]) and vec_parts(a[1])[0] in ("float", "double")):
+            if a[1] in ("half", "float", "double", "fconst") or b[1] in ("half", "float", "double", "fconst") \
+                    or (is_vec(a[1]) and vec_parts(a[1])[0] in ("half", "float", "double")):
                 raise ValueError("shift on float")
             if is_vec(a[1]) and vec_parts(a[1])[0] == "i1" \
                     and is_vec(b[1]) and vec_parts(b[1])[0] == "i1":
@@ -3848,7 +3904,7 @@ class Codegen:
             r = self.fresh("cmp")
             elem = vec_parts(k)[0] if is_vec(k) else k
             res_kind = f"vec:i1:{vec_parts(k)[1]}" if is_vec(k) else "i1"
-            if elem in ("float", "double"):
+            if elem in ("half", "float", "double"):
                 pred = {"==": "oeq", "!=": "one", "<": "olt", ">": "ogt",
                         "<=": "ole", ">=": "oge"}[oper]
                 self.cur.emit(f"  {r} = fcmp{self.fm()} {pred} "
@@ -3864,7 +3920,7 @@ class Codegen:
         a = self.coerce(a, k)
         b = self.coerce(b, k)
         elem = vec_parts(k)[0] if is_vec(k) else k
-        if elem in ("float", "double"):
+        if elem in ("half", "float", "double"):
             if oper in ("&", "|", "^"):
                 raise ValueError(f"bitwise {oper} on float")
             ins = {"+" : "fadd", "-": "fsub", "*": "fmul",
@@ -3929,7 +3985,7 @@ class Codegen:
         _bit_unary_vec 側で既にエラーだったのに、スカラーだけ
         通っていた）。値変換なら u64(x)、ビット列なら
         bitcast 経由と明示する。"""
-        if val[1] in ("float", "double", "fconst"):
+        if val[1] in ("half", "float", "double", "fconst"):
             raise ValueError(
                 f"{name} needs u64, got {self._kind_desc(val[1])}; "
                 "implicit float -> u64 conversion is not allowed "
@@ -4219,7 +4275,7 @@ class Codegen:
             return f"vec<{Codegen._kind_desc(elem)},{n}>"
         if is_ptr_kind(kind):
             return f"ptr<{Codegen._kind_desc(kind[len('ptr_'):])}>"
-        return {"i64": "u64", "float": "f32", "double": "f64",
+        return {"i64": "u64", "half": "f16", "float": "f32", "double": "f64",
                 "pair": "tuple", "pair_i64": "tuple",
                 "const": "integer literal",
                 "fconst": "float literal"}.get(kind, kind)
@@ -4246,7 +4302,7 @@ class Codegen:
         ty = node.value
         line = node.line or 0
         scalar_kinds = ("i8", "u8", "i16", "u16", "i32", "u32",
-                        "u64", "f32", "f64")
+                        "u64", "f16", "f32", "f64")
         if ty.kind == "vec":
             if ty.elem.kind not in scalar_kinds or ty.elem.attrs:
                 raise ValueError(
@@ -4265,7 +4321,7 @@ class Codegen:
         if kind in ("const", "fconst"):
             return self._bitcast_literal(v, target, target_bits, line)
         elem = vec_parts(kind)[0] if is_vec(kind) else kind
-        if elem not in tuple(INT_KINDS) + ("float", "double"):
+        if elem not in tuple(INT_KINDS) + ("half", "float", "double"):
             raise ValueError(
                 f"line {line}: bitcast source must be a numeric scalar "
                 f"or vec, got {self._kind_desc(kind)}")
@@ -4311,12 +4367,12 @@ class Codegen:
             val = float(v[0])
             if val == 0.0:
                 return ("zeroinitializer", target, None)
-            if target_bits not in (32, 64):
+            if target_bits not in (16, 32, 64):
                 raise ValueError(
                     f"line {line}: bitcast of a float literal to "
                     f"{self._kind_desc(target)} ({target_bits} bits) "
                     "is not supported; bitcast a variable instead")
-            src = "float" if target_bits == 32 else "double"
+            src = {16: "half", 32: "float", 64: "double"}[target_bits]
             ssa = fmt_float(val, src)
         if llvm_of_kind(src) == llvm_of_kind(target):
             return (ssa, target, None)
@@ -4541,7 +4597,7 @@ class Codegen:
             raise ValueError(
                 f"{name} needs ptr, got {self._kind_desc(p[1])}")
         elem = p[1].removeprefix("ptr_")
-        if elem not in tuple(INT_KINDS) + ("float", "double"):
+        if elem not in tuple(INT_KINDS) + ("half", "float", "double"):
             raise ValueError(
                 f"{name} needs a ptr to a numeric scalar, got "
                 f"{self._kind_desc(p[1])}")
@@ -4612,13 +4668,15 @@ class Codegen:
         # 検査済み）。min/max だけ可変長（1個以上、1個は恒等）。
         _arity = {
             **{n: 1 for n in (
-                "u64", "i32", "f32", "f64", "i8", "u8", "i16", "u16",
+                "u64", "i32", "f16", "f32", "f64", "i8", "u8", "i16", "u16",
+                "local_id", "group_id",
                 "u32", "hsum", "hmin", "hmax", "vmask", "cttz",
                 "clamp_i8", "clamp_u8", "clamp_i16",
                 "popcnt", "ctlz", "bswap", "bitrev")},
             **{n: 2 for n in (
                 "vload", "prefetch", "maddubs", "maddubs_fallback",
                 "maddwd", "pext", "pdep")},
+            **{n: 0 for n in ("barrier",)},
             **{n: 3 for n in (
                 "fma", "vstore", "vstore_nt", "vpdpbusd",
                 "vpdpbusd_fallback", "addcarry")},
@@ -4634,11 +4692,47 @@ class Codegen:
                 f"got {len(node.args)}")
         if name in ("min", "max") and not node.args:
             raise ValueError(f"{name}: expected at least 1 arg, got 0")
-        if name in ("u64", "i32", "f32", "f64", "i8", "u8", "i16",
+        if name in ("u64", "i32", "f16", "f32", "f64", "i8", "u8", "i16",
                     "u16", "u32"):
-            target = {"u64": "i64", "i32": "i32",
+            target = {"u64": "i64", "i32": "i32", "f16": "half",
                       "f32": "float", "f64": "double"}.get(name, name)
             return self.coerce(self.gen_expr(node.args[0]), target)
+        if name in ("local_id", "group_id", "barrier"):
+            loc = _loc(node.file, node.line)
+            if self.gpu_kind is None:
+                raise ValueError(
+                    f"{loc}: {name}() needs a GPU target triple "
+                    "(amdgcn-amd-amdhsa or nvptx64-nvidia-cuda)")
+            if name == "barrier":
+                if self.gpu_kind == "amdgpu":
+                    self.declare(
+                        "declare void @llvm.amdgcn.s.barrier()")
+                    self.cur.emit(
+                        '  fence syncscope("workgroup") release')
+                    self.cur.emit("  call void @llvm.amdgcn.s.barrier()")
+                    self.cur.emit(
+                        '  fence syncscope("workgroup") acquire')
+                else:
+                    self.declare("declare void @llvm.nvvm.barrier0()")
+                    self.cur.emit("  call void @llvm.nvvm.barrier0()")
+                return (None, "void", None)
+            dim = eval_const_expr(node.args[0], dict(self.consts))
+            if dim not in (0, 1, 2):
+                raise ValueError(
+                    f"{loc}: {name}(d) dimension must be a constant "
+                    f"0, 1, or 2, got {dim!r}")
+            axis = "xyz"[dim]
+            if self.gpu_kind == "amdgpu":
+                intr = ("llvm.amdgcn.workitem.id." if name == "local_id"
+                        else "llvm.amdgcn.workgroup.id.") + axis
+            else:
+                intr = ("llvm.nvvm.read.ptx.sreg.tid."
+                        if name == "local_id" else
+                        "llvm.nvvm.read.ptx.sreg.ctaid.") + axis
+            self.declare(f"declare i32 @{intr}()")
+            r = self.fresh(name)
+            self.cur.emit(f"  {r} = call i32 @{intr}()")
+            return (r, "i32", None)
         if name in ("min", "max"):
             vals = [self.gen_expr(a) for a in node.args]
             if any(is_ptr_kind(v[1]) for v in vals):
@@ -4655,7 +4749,7 @@ class Codegen:
                 k = f"vec:i32:{vec_parts(k)[1]}"
             vals = [self.coerce(v, k) for v in vals]
             elem = vec_parts(k)[0] if is_vec(k) else k
-            if elem in ("float", "double"):
+            if elem in ("half", "float", "double"):
                 intrinsic = "llvm.minnum" if name == "min" else "llvm.maxnum"
             elif is_signed(elem):
                 intrinsic = "llvm.smin" if name == "min" else "llvm.smax"
@@ -4667,7 +4761,7 @@ class Codegen:
             acc = vals[0][0]
             for v in vals[1:]:
                 r = self.fresh(name)
-                self.cur.emit(f"  {r} = call{self.fm() if elem in ('float', 'double') else ''} "
+                self.cur.emit(f"  {r} = call{self.fm() if elem in ('half', 'float', 'double') else ''} "
                               f"{ty} @{intrinsic}.{intrinsic_suffix(k)}"
                               f"({ty} {acc}, {ty} {v[0]})")
                 acc = r
@@ -4678,8 +4772,8 @@ class Codegen:
             for v in vals[1:]:
                 k = self.common_kind(k, v[1])
             elem = vec_parts(k)[0] if is_vec(k) else k
-            if elem not in ("float", "double"):
-                raise ValueError("fma needs float")
+            if elem not in ("half", "float", "double"):
+                raise ValueError("fma needs f16, f32, or f64")
             vals = [self.coerce(v, k) for v in vals]
             ty = llvm_of_kind(k)
             self.declare(f"declare {ty} @llvm.fma.{intrinsic_suffix(k)}"
@@ -4700,7 +4794,7 @@ class Codegen:
                     "count true lanes with vmask(m) and popcount, "
                     "or select numbers first (m ? 1 : 0)")
             ty = llvm_of_kind(v[1])
-            if elem in ("float", "double") and not self.fast_math \
+            if elem in ("half", "float", "double") and not self.fast_math \
                     and not self.check:
                 # fast前提なしの水平リダクションは順序保存が要り、
                 # 逐次抽出+加算（シャッフル多数）になる。木状に
@@ -4711,7 +4805,7 @@ class Codegen:
                     "add f32<fast>/@fastmath if the reassociation / "
                     "no-NaN premise holds, or keep a vec accumulator "
                     "and reduce once")
-            if elem in ("float", "double"):
+            if elem in ("half", "float", "double"):
                 intr = {"hsum": "llvm.vector.reduce.fadd",
                         "hmin": "llvm.vector.reduce.fmin",
                         "hmax": "llvm.vector.reduce.fmax"}[name]
@@ -4751,7 +4845,7 @@ class Codegen:
                 raise ValueError(
                     f"vload needs ptr, got {self._kind_desc(p[1])}")
             elem = p[1].removeprefix("ptr_")
-            if elem not in tuple(INT_KINDS) + ("float", "double"):
+            if elem not in tuple(INT_KINDS) + ("half", "float", "double"):
                 raise ValueError(
                     f"vload needs a ptr to a numeric scalar, got "
                     f"{self._kind_desc(p[1])} (load elements with "
@@ -4987,6 +5081,11 @@ class Codegen:
             return ((sum64, cout), "pair_i64", None)
         if name in self.signatures:
             params, ret, _anns, variadic = self.signatures[name]
+            if any(a == "kernel" for a, *_ in _anns):
+                raise ValueError(
+                    f"{_loc(node.file, node.line)}: @kernel {name} "
+                    "cannot be called from Dragster code; launch it "
+                    "from the host runtime")
             if variadic:
                 if len(node.args) < len(params):
                     raise ValueError(
@@ -5083,7 +5182,7 @@ class Codegen:
                     f"({', '.join(arg_strs)})")
             else:
                 self.cur.emit(
-                    f"  {r} = call{self.fm() if ret_elem in ('float', 'double') else ''} "
+                    f"  {r} = call{self.fm() if ret_elem in ('half', 'float', 'double') else ''} "
                     f"{llvm_of_kind(ret_kind)} @{name}({', '.join(arg_strs)})")
             if ret.kind == "int" and not self.check and \
                     self.llvm_version < RANGE_ATTR_MIN_LLVM_VERSION:
@@ -5262,11 +5361,11 @@ class Codegen:
                 "(structs only assign to the same struct type)")
         if old is not None and val[1] != old[1] and (
                 is_vec(old[1])
-                or (old[1] in ("float", "double") or old[1] in INT_KINDS)
+                or (old[1] in ("half", "float", "double") or old[1] in INT_KINDS)
                 and (val[1] in ("const", "fconst", "float", "double")
                      or val[1] in INT_KINDS)):
             # 既存変数の型を維持（sum: f32 に整数やリテラルを代入等）
-            if is_vec(old[1]) or old[1] in ("float", "double") \
+            if is_vec(old[1]) or old[1] in ("half", "float", "double") \
                     or val[1] in ("const", "fconst") \
                     or (old[1] in INT_KINDS and val[1] in INT_KINDS
                         and elem_bits(val[1]) <= elem_bits(old[1])):
@@ -5566,7 +5665,7 @@ class Codegen:
             # 既存変数の型を維持する（通常の代入と同じ規則）。
             # INT_KINDS は dict なので tuple 化してから連結する。
             old = self.env.get(t.value)
-            if old is not None and old[1] in ("float", "double") \
+            if old is not None and old[1] in ("half", "float", "double") \
                     and k in tuple(INT_KINDS) + ("const", "fconst"):
                 k = old[1]
         a = self.coerce(a, k)
@@ -5729,7 +5828,8 @@ class Codegen:
             elem, n = vec_parts(kind)
             return Type("vec", elem=Codegen._kind_to_type(elem), size=n)
         return {"const": Type("i32"), "fconst": Type("f32"),
-                "float": Type("f32"), "double": Type("f64"),
+                "half": Type("f16"), "float": Type("f32"),
+                "double": Type("f64"),
                 "i64": Type("u64")}.get(kind, Type(kind))
 
     def _gen_multiple_assume(self, trip_ssa, multiple):
@@ -5829,9 +5929,9 @@ class Codegen:
         parts = [f"{pre}.{j}" for j in range(acc_n)]
         part_ty = self._kind_to_type(acc_kind)
         zero = Node("fnum", [], 0.0) if (
-            acc_kind in ("float", "double", "fconst")
+            acc_kind in ("half", "float", "double", "fconst")
             or (is_vec(acc_kind)
-                and vec_parts(acc_kind)[0] in ("float", "double"))) \
+                and vec_parts(acc_kind)[0] in ("half", "float", "double"))) \
             else Node("num", [], 0)
 
         def decl(name, ty, e):
@@ -7309,6 +7409,10 @@ finish:
                 if leaf.kind == "int":
                     self.range_by_scope[f"{name}:{s.value}"] = (leaf.lo, leaf.hi)
         self.scope_names = self.collect_scopes(params, body)
+        is_kernel = any(a == "kernel" for a, *_ in anns)
+        group_size = next((int(arg) for a, arg, *_ in anns
+                           if a == "group"), None)
+        kernel_ptr_params = []
 
         param_strs = []
         for pname, pty in params:
@@ -7366,9 +7470,13 @@ finish:
                     attrs.append("readonly")
                 if not self.ptr_param_captured(body, pname):
                     attrs.append(self.nocapture_attr())
-                param_strs.append(f"ptr {' '.join(attrs)} %{pname}")
+                ptr_ty = "ptr addrspace(1)" if is_kernel else "ptr"
+                param_strs.append(
+                    f"{ptr_ty} {' '.join(attrs)} %{pname}")
                 self.env[pname] = (f"%{pname}", f"ptr_{elem_kind}",
                                    f"{name}:{pname}")
+                if is_kernel:
+                    kernel_ptr_params.append(pname)
                 if pty.elem is not None and pty.elem.kind == "int":
                     self.range_by_scope[f"{name}:{pname}"] = \
                         (pty.elem.lo, pty.elem.hi)
@@ -7387,6 +7495,19 @@ finish:
 
         entry = self.new_block("entry")
         self.cur = entry
+        for pname in kernel_ptr_params:
+            # 入口の大域メモリ ptr addrspace(1) を汎用 ptr へ移す。
+            # 以後の読み書き・添字・関数受け渡しは通常の ptr 経路を
+            # そのまま使う（LLVM が大域由来を辿って最適化する）。
+            cast = self.fresh(pname + ".global")
+            self.cur.emit(
+                f"  {cast} = addrspacecast ptr addrspace(1) "
+                f"%{pname} to ptr")
+            _ssa, kind, scope = self.env[pname]
+            self.env[pname] = (cast, kind, scope)
+            if f"%{pname}" in self.ptr_extents:
+                self.ptr_extents[cast] = self.ptr_extents.pop(
+                    f"%{pname}")
         if self.check:
             # 前提検査モード: 境界の前提を実行時チェックする
             noalias_ptrs = []
@@ -7411,7 +7532,7 @@ finish:
                                 f"param {pname} of {name}")
                     if "noalias" in pty.attrs:
                         noalias_ptrs.append(pname)
-                elif pty.kind in ("f32", "f64") and "fast" in pty.attrs:
+                elif pty.kind in ("f16", "f32", "f64") and "fast" in pty.attrs:
                     self.check_finite(self.env[pname],
                                       f"param {pname} of {name}")
             # noalias は範囲（extent）が分からないため基底ポインタの
@@ -7494,6 +7615,11 @@ finish:
             fn_attrs.append("memory(read)")
         if any(a == "inline" for a, *_ in anns):
             fn_attrs.append("alwaysinline")
+        if is_kernel and self.gpu_kind == "amdgpu" \
+                and group_size is not None:
+            fn_attrs.append(
+                f'"amdgpu-flat-work-group-size"='
+                f'"{group_size},{group_size}"')
         fn_attrs.extend(self.target_attrs())
         if self.check or ret.kind == "void":
             ret_attr = ""
@@ -7509,9 +7635,23 @@ finish:
         # 未使用でも捨てないので、C/C++ 側から直接呼べるのは変わらない。
         linkage = "weak_odr dso_local" if self._fn_from_header(self.fn) \
             else "dso_local"
-        out.append(f"define {linkage} {ret_attr}{llvm_of_kind(self.ret_kind)} @{name}"
+        call_conv = ""
+        meta_suffix = ""
+        if is_kernel and self.gpu_kind == "amdgpu":
+            call_conv = "amdgpu_kernel "
+            if group_size is not None:
+                mid = self.meta(
+                    f"!{{i32 {group_size}, i32 1, i32 1}}")
+                meta_suffix = f" !reqd_work_group_size !{mid}"
+        elif is_kernel and self.gpu_kind == "nvptx":
+            ann = f'!{{ptr @{name}, !"kernel", i32 1'
+            if group_size is not None:
+                ann += f', !"maxntidx", i32 {group_size}'
+            ann += "}"
+            self.nvvm_annotations.append(self.meta(ann))
+        out.append(f"define {linkage} {call_conv}{ret_attr}{llvm_of_kind(self.ret_kind)} @{name}"
                    f"({', '.join(param_strs)}) "
-                   f"local_unnamed_addr {' '.join(fn_attrs)} {{")
+                   f"local_unnamed_addr {' '.join(fn_attrs)}{meta_suffix} {{")
         for b in self.blocks:
             out.append(f"{b.name}:")
             out.extend(b.lines)
@@ -7628,6 +7768,9 @@ finish:
             out.append("")
             out.extend(lines)
         out.append("")
+        if self.nvvm_annotations:
+            ids = ", ".join(f"!{i}" for i in self.nvvm_annotations)
+            out.append(f"!nvvm.annotations = !{{{ids}}}")
         for mid, text in sorted(self.metadata):
             out.append(f"!{mid} = {text}")
         return "\n".join(out) + "\n"

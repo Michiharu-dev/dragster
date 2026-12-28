@@ -250,6 +250,43 @@ fn count_bits(x: u64) -> i32 {
 - 生成コードは同じ形の C++ と同じか短い（`count_bits` は popcnt 1命令に
   畳まれる）
 
+### 0.1.3 GPU カーネル（@kernel / @group / f16）
+
+```dragster
+@kernel
+@group(256)
+fn saxpy(x: ptr<f32>, y: ptr<f32, mut>, a: f32, n: i32) -> void {
+    i = group_id(0) * 256 + local_id(0)
+    if i < n {
+        y[i] = a * x[i] + y[i]
+    }
+    barrier()
+}
+```
+
+- `@kernel` は戻り値 `void` のみ。AMD は `--target-triple=amdgcn-amd-amdhsa`、
+  NVIDIA は `--target-triple=nvptx64-nvidia-cuda` で出す。CPU 向けに書くと
+  行番号付きエラーになる
+- カーネルの `ptr` 引数は GPU 大域メモリ `ptr addrspace(1)`。入口で汎用 ptr へ
+  移すので、本体は通常の `p[i]` 読み書き・ポインタ演算・関数受け渡しがそのまま使える
+- `local_id(d)` は組内の番号、`group_id(d)` は組の番号（d は定数 0/1/2）。
+  `barrier()` は組内同期で、ワークグループ範囲のメモリ順序も付く
+- `@group(N)` は1組の人数の宣言。起動側のブロック人数と合わせること
+- `f16` はメモリ上2バイトの半精度。`ptr<f16>` の読み書き、`f16(x)` / `f32(x)`
+  変換、`fma(a, b, c)` の f16 積和（`llvm.fma.f16`）が使える。
+  f16 同士の演算は f16 のまま、f32 と混ぜると f32 へ昇格する
+- 例は `examples/gpu_saxpy.dsr`。HIP から読み込んで CPU の答えと比べる
+  確認プログラムは `examples/gpu_saxpy_hip.cpp`:
+
+```sh
+python3 dragster.py --target-triple=amdgcn-amd-amdhsa --target-cpu=gfx1201 \
+    --llvm-version=18 examples/gpu_saxpy.dsr gpu_saxpy.ll
+clang -O2 -target amdgcn-amd-amdhsa -mcpu=gfx1201 -nogpulib \
+    -shared gpu_saxpy.ll -o gpu_saxpy.hsaco
+hipcc -O2 examples/gpu_saxpy_hip.cpp -o gpu_saxpy_hip
+./gpu_saxpy_hip gpu_saxpy.hsaco
+```
+
 ### 0.2 ドライバーで実行ファイルまで作る
 
 `-o OUT FILE...` を付けると、`.ll` 生成からリンクまで一撃でやる。
@@ -622,7 +659,9 @@ fn g(x: int<0..100>, out: ptr<u8, mut>) -> void {
 | `vstore(p, i, v)` | `ptr<T,mut>`, 添字, `vec<T,N>` | void | `p+i` へベクトルストア。要素型は完全一致必須（符号違いもエラー） |
 | `vstore_nt(p, i, v)` | 同上 | void | ノンテンポラルストア。再読しない出力専用 |
 | `prefetch(p, i)` | `ptr<T>`, 添字 | void | 読み取り用プリフェッチ（最高局所性ヒント） |
-| `fma(a, b, c)` | float/double または vec ×3 | 同型 | `a*b+c` を1回の丸めで。fast前提で再結合可 |
+| `fma(a, b, c)` | f16/f32/f64 または vec ×3 | 同型 | `a*b+c` を1回の丸めで。fast前提で再結合可 |
+| `local_id(d)` / `group_id(d)` | 定数 0/1/2 | `i32` | GPU の組内番号 / 組番号。GPU triple 専用 |
+| `barrier()` | なし | void | GPU の組内同期（メモリ順序付き）。GPU triple 専用 |
 | `hsum(v)` | `vec<T,N>` | `T` | 水平和。浮動小数点は木状リダクション（丸めが変わる） |
 | `hmin(v)` / `hmax(v)` | `vec<T,N>` | `T` | 水平最小/最大。整数は符号に従う |
 | `min(a, b, ...)` / `max(a, b, ...)` | 同種の値（vec可） | 共通型 | 整数は共通型の符号に従う。浮動小数点は minnum/maxnum（NaNはもう一方を返す） |
@@ -649,7 +688,7 @@ fn g(x: int<0..100>, out: ptr<u8, mut>) -> void {
 | `addcarry(a, b, carry)` | `u64` ×3 | `(sum, carry)` タプル | キャリー付き加算。`(s, c) = addcarry(a, b, c)` と受ける |
 | `swap(a, b)` | 変数名 ×2（文） | - | 変数の値を入れ替える |
 | `i8(x)` `u8(x)` `i16(x)` `u16(x)` `i32(x)` `u32(x)` `u64(x)` | 数値 | 各型 | 明示キャスト。縮小は**切り捨て**、符号はビット再解釈 |
-| `f32(x)` / `f64(x)` | 数値 | `f32` / `f64` | 浮動小数点への明示キャスト |
+| `f16(x)` / `f32(x)` / `f64(x)` | 数値 | `f16` / `f32` / `f64` | 浮動小数点への明示キャスト |
 | `bitcast<T>(x)` | 数値スカラー / vec | `T`（数値スカラー / vec） | **同ビット幅のビット再解釈**。値変換ではない。幅違いは行番号付きエラー。対象型は明示必須 |
 
 broadcast（スカラーの全レーン複製）は組み込みではない。

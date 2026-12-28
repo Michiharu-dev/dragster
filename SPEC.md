@@ -17,7 +17,9 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
 - 範囲付き整数: `int<0..80>`, `int<0..8>` など。値域からビット幅とオーバーフローなしを推論
 - `u64`: ビット演算用64bit符号なし。`& | ^ ~ << >>`、キャリー付き加算
   `(sum, carry) = addcarry(a, b, carry)`（i128加算としてIR化、add/adcに落ちる）
-- 浮動小数点: `f32` / `f64`。`f32<fast>` / `f64<fast>` は fast-math 前提
+- 浮動小数点: `f16` / `f32` / `f64`。`f16` は LLVM `half`（メモリ上2バイト、
+  読み書き・`f16(x)` / `f32(x)` 変換・`fma` の f16 積和に対応。extern 境界には置けない）。
+  `f16<fast>` / `f32<fast>` / `f64<fast>` は fast-math 前提
   （NaN/Infなし、結合則・再結合OK、丸め自由）。前提のある関数全体の
   浮動小数点演算・比較に LLVM の `fast` フラグが付く。リテラル `1.5`, `1.5e2`, `1.25f`
 - 前提付きポインタ: `ptr<noalias, align=64, nonnull>`（要素はu8）、
@@ -342,6 +344,20 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   本番は `llvm.assume`、`--check` では実行時検査。嘘は未定義動作。
   `@acc(N)` と組んで回数が割り切れる場合は端数ループを生成しない。
   `@parallel` と併用不可
+- `@kernel`: GPU カーネルの入口。戻り値は `void` のみで、対象 triple が
+  `amdgcn-amd-amdhsa`（`amdgpu_kernel`）または `nvptx64-nvidia-cuda`
+  （`!nvvm.annotations` の kernel 印）のときだけ使える。CPU 向けに書くと
+  行番号付きエラー。カーネルの `ptr` 引数は大域メモリ `ptr addrspace(1)`
+  として出し、入口で汎用 ptr へ移して通常の読み書き経路を使う。
+  Dragster コードからカーネルは呼べない（ホスト側から起動する）
+- `@group(N)`: `@kernel` と併記する1組（ワークグループ／ブロック）の人数宣言
+  （1..1024）。AMD では `amdgpu-flat-work-group-size="N,N"` と
+  `!reqd_work_group_size !{i32 N, i32 1, i32 1}`、NVIDIA では
+  `maxntidx` として出す
+- GPU 組み込み: `local_id(d)` / `group_id(d)`（d は定数 0/1/2、戻り値 i32）と
+  `barrier()`（組内同期＋ワークグループ範囲のメモリ順序）。CPU 向けでは
+  行番号付きエラー。行列専用回路・作業用メモリ宣言・GPU 関数呼び出しの
+  最適化はまだ無い
 - `@parallel` / `@parallel(N)`: forループのマルチスレッド並列実行。
   イテレーション間に依存がないことをプログラマが宣言する前提で、
   チェックはしない（嘘ならデータ競合＝未定義動作）。

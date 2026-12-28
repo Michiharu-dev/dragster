@@ -1,0 +1,14 @@
+// GPU カーネルの最小例: y[i] = a * x[i] + y[i]
+// AMD:    dragster --target-triple=amdgcn-amd-amdhsa --target-cpu=gfx1201 \
+//           --llvm-version=18 examples/gpu_saxpy.dsr gpu_saxpy.ll
+// NVIDIA: dragster --target-triple=nvptx64-nvidia-cuda --target-cpu=sm_90 \
+//           --llvm-version=18 examples/gpu_saxpy.dsr gpu_saxpy.ll
+@kernel
+@group(256)
+fn saxpy(x: ptr<f32>, y: ptr<f32, mut>, a: f32, n: i32) -> void {
+    i = group_id(0) * 256 + local_id(0)
+    if i < n {
+        y[i] = a * x[i] + y[i]
+    }
+    barrier()
+}
