@@ -62,9 +62,13 @@ def asm(ir, clang_args):
         ll = Path(td) / "k.ll"
         out = Path(td) / "k.s"
         ll.write_text(ir)
-        subprocess.run([clang, "-O2", *clang_args, "-S", str(ll),
-                        "-o", str(out)], check=True,
-                       capture_output=True, text=True)
+        r = subprocess.run([clang, "-O2", *clang_args, "-S",
+                            str(ll), "-o", str(out)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            if "No available targets" in r.stderr:
+                return None  # そのバックエンドが無い clang
+            raise AssertionError(r.stderr)
         return out.read_text()
 
 

@@ -8979,7 +8979,7 @@ def _driver_build_hsaco(plan, out, opts, tune_values):
                   "not stay in registers", file=sys.stderr)
         _run_driver_cmd(
             [clang, "-O2", "-target", triple, f"-mcpu={cpu}",
-             "-nogpulib", "-shared", ll_path, "-o", out],
+             "-nogpulib", ll_path, "-o", out],
             opts.get("verbose"))
     return out
 

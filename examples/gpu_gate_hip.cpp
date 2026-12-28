@@ -8,12 +8,22 @@
 //   hipcc -O2 examples/gpu_gate_hip.cpp -o gpu_gate_hip
 //   ./gpu_gate_hip gpu_gate.hsaco [iterations]
 //
+// packed 版 (gate2 / gate4) も同じ入力で測るときは、2つ目の HSACO を渡す:
+//   dragster --hsaco -o gpu_gate_packed.hsaco examples/gpu_gate_packed.dsr
+//   ./gpu_gate_hip gpu_gate.hsaco 5000 gpu_gate_packed.hsaco
+//
+// 時間は2通り出す: hipEvent で測った平均と、ホスト側の実時間
+// (1000回起動して終了を待つ、を200回測った中央値。1回あたりに換算)。
+// 短いカーネルではイベントの値がぶれるので、比較には後者を使う。
+//
 // 入力は決定的な乱数（u/v/b は標準偏差16、m は標準偏差1/9 の正規分布）。
 // 誤差は2通り出す: f16 化した入力を f32 で計算した CPU 版との差
 // （蓄積方法だけの差）と、元の f32 入力の CPU 版との差（入力の f16 化込み）。
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +43,8 @@
 constexpr int I = 81;
 constexpr int K = 320;
 constexpr int N = I * K;
+constexpr int WALL_BATCHES = 200;
+constexpr int WALL_BATCH = 1000;
 
 __global__ __launch_bounds__(320) void gate_f16_hip(
     const __half* u, const __half* v, const __half* m, const __half* b,
@@ -100,7 +112,7 @@ static void report(const char* name, const std::vector<__half>& y,
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s gpu_gate.hsaco [iterations]\n",
+        std::fprintf(stderr, "usage: %s gpu_gate.hsaco [iterations] [gpu_gate_packed.hsaco]\n",
                      argv[0]);
         return 2;
     }
@@ -154,55 +166,74 @@ int main(int argc, char** argv) {
     CHECK(hipModuleGetFunction(&dragster_f16, module, "gate_f16"));
     CHECK(hipModuleGetFunction(&dragster_f32acc, module, "gate_f32acc"));
 
+    hipModule_t packed = nullptr;
+    hipFunction_t dragster_gate2 = nullptr, dragster_gate4 = nullptr;
+    if (argc > 3) {
+        CHECK(hipModuleLoad(&packed, argv[3]));
+        CHECK(hipModuleGetFunction(&dragster_gate2, packed, "gate2"));
+        CHECK(hipModuleGetFunction(&dragster_gate4, packed, "gate4"));
+    }
+
     hipEvent_t start, stop;
     CHECK(hipEventCreate(&start));
     CHECK(hipEventCreate(&stop));
     std::vector<__half> y(N);
 
-    auto run_module = [&](const char* name, hipFunction_t fn) -> int {
-        void* args[] = {&du, &dv, &dm, &db, &dy};
-        for (int n = 0; n < 100; ++n)
-            CHECK(hipModuleLaunchKernel(fn, I, 1, 1, K, 1, 1, 0, nullptr,
-                                        args, nullptr));
+    // launch() は1回起動して hipError_t を返す
+    auto run = [&](const char* name, auto launch) -> int {
+        CHECK(hipMemset(dy, 0, N * sizeof(__half)));
+        for (int n = 0; n < 100; ++n) CHECK(launch());
         CHECK(hipDeviceSynchronize());
         CHECK(hipEventRecord(start));
-        for (int n = 0; n < iters; ++n)
-            CHECK(hipModuleLaunchKernel(fn, I, 1, 1, K, 1, 1, 0, nullptr,
-                                        args, nullptr));
+        for (int n = 0; n < iters; ++n) CHECK(launch());
         CHECK(hipEventRecord(stop));
         CHECK(hipEventSynchronize(stop));
         float ms = 0;
         CHECK(hipEventElapsedTime(&ms, start, stop));
+
+        std::vector<double> us(WALL_BATCHES);
+        for (auto& t : us) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int n = 0; n < WALL_BATCH; ++n) CHECK(launch());
+            CHECK(hipDeviceSynchronize());
+            t = std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count() /
+                WALL_BATCH;
+        }
+        std::sort(us.begin(), us.end());
+
         CHECK(hipMemcpy(y.data(), dy, N * sizeof(__half),
                         hipMemcpyDeviceToHost));
-        std::printf("%-18s %8.3f us/launch\n", name,
-                    ms * 1000.0 / iters);
+        std::printf("%-18s %8.3f us/launch (event)  %8.3f us/launch (wall median)\n",
+                    name, ms * 1000.0 / iters, us[WALL_BATCHES / 2]);
         report(name, y, ref_f16in, ref_orig);
         return 0;
     };
-    auto run_hip = [&](const char* name, auto kernel) -> int {
-        for (int n = 0; n < 100; ++n)
+    // 1次元起動: grid = I (81), group = threads
+    auto run_module = [&](const char* name, hipFunction_t fn, int threads) {
+        void* args[] = {&du, &dv, &dm, &db, &dy};
+        return run(name, [&] {
+            return hipModuleLaunchKernel(fn, I, 1, 1, threads, 1, 1, 0,
+                                         nullptr, args, nullptr);
+        });
+    };
+    auto run_hip = [&](const char* name, auto kernel) {
+        return run(name, [&] {
             kernel<<<I, K>>>(du, dv, dm, db, dy);
-        CHECK(hipDeviceSynchronize());
-        CHECK(hipEventRecord(start));
-        for (int n = 0; n < iters; ++n)
-            kernel<<<I, K>>>(du, dv, dm, db, dy);
-        CHECK(hipEventRecord(stop));
-        CHECK(hipEventSynchronize(stop));
-        float ms = 0;
-        CHECK(hipEventElapsedTime(&ms, start, stop));
-        CHECK(hipMemcpy(y.data(), dy, N * sizeof(__half),
-                        hipMemcpyDeviceToHost));
-        std::printf("%-18s %8.3f us/launch\n", name,
-                    ms * 1000.0 / iters);
-        report(name, y, ref_f16in, ref_orig);
-        return 0;
+            return hipGetLastError();
+        });
     };
 
-    if (run_module("dragster gate_f16", dragster_f16)) return 1;
-    if (run_module("dragster f32acc", dragster_f32acc)) return 1;
+    if (run_module("dragster gate_f16", dragster_f16, K)) return 1;
+    if (run_module("dragster f32acc", dragster_f32acc, K)) return 1;
     if (run_hip("hip gate_f16", gate_f16_hip)) return 1;
     if (run_hip("hip f32acc", gate_f32acc_hip)) return 1;
+    if (packed) {
+        if (run_module("dragster gate2", dragster_gate2, K / 2)) return 1;
+        if (run_module("dragster gate4", dragster_gate4, K / 4)) return 1;
+        CHECK(hipModuleUnload(packed));
+    }
 
     CHECK(hipModuleUnload(module));
     CHECK(hipFree(du));
