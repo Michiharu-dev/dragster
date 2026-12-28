@@ -6847,10 +6847,13 @@ class Codegen:
     POOL_SPIN_CYCLES = 1 << 22
 
     @staticmethod
-    def pool_runtime():
+    def pool_runtime(check=False):
         # スレッドプール（pthread）。mutex/condはglibc x86_64の
         # PTHREAD_MUTEX_INITIALIZER / PTHREAD_COND_INITIALIZER（全ゼロ）。
-        return r'''
+        # check=True のときだけ、スレッド数がアフィニティCPU数を
+        # 超えたら一度だけ stderr に警告するコードを足す（処理は止めない）。
+        # check=False の出力は従来と1文字も変わらない。
+        pool = r'''
 @dragster.pool.mutex = internal global [40 x i8] zeroinitializer, align 8
 @dragster.pool.cond.work = internal global [48 x i8] zeroinitializer, align 8
 @dragster.pool.cond.done = internal global [48 x i8] zeroinitializer, align 8
@@ -7165,6 +7168,57 @@ finish:
   ret void
 }
 '''.strip("\n").replace("SPIN_CYCLES", str(Codegen.POOL_SPIN_CYCLES))
+        if not check:
+            return pool
+        # --check 版だけ: 警告済みフラグと書式を足し、ensure の出口で
+        # 使うスレッド数とアフィニティCPU数を比べる。待機の仕組み
+        # （スピン・cond・fence）には触らない。
+        pool = pool.replace(
+            "@dragster.pool.env.name =",
+            "@dragster.pool.warned = internal global i32 0\n"
+            "@dragster.pool.warn.fmt = private unnamed_addr constant "
+            "[178 x i8] c\"dragster check warning: @parallel uses %d "
+            "threads but only %d CPU(s) are available (affinity); "
+            "oversubscription can be extremely slow. Set "
+            "DRAGSTER_THREADS to leave cores free.\\0A\\00\"\n"
+            "@dragster.pool.env.name =", 1)
+        pool = pool.replace(
+            "declare i64 @sysconf(i64)",
+            "declare i64 @sysconf(i64)\n"
+            "declare i32 @snprintf(ptr, i64, ptr, ...)", 1)
+        pool = pool.replace(
+            "  store i32 64, ptr @dragster.pool.threads.cap, align 4\n"
+            "  ret void\n}\n\n; アフィニティ",
+            "  store i32 64, ptr @dragster.pool.threads.cap, align 4\n"
+            "  store i32 0, ptr @dragster.pool.warned, align 4\n"
+            "  ret void\n}\n\n; アフィニティ", 1)
+        old_exit = """done.actual:
+  %result = phi i32 [ %desired, %done ], [ %actual, %create.done ]
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret i32 %result
+}"""
+        new_exit = """done.actual:
+  %result = phi i32 [ %desired, %done ], [ %actual, %create.done ]
+  %warned = load i32, ptr @dragster.pool.warned, align 4
+  %already = icmp ne i32 %warned, 0
+  br i1 %already, label %unlock.ret, label %check.cores
+check.cores:
+  %cores = call i32 @dragster.pool.cpu.count()
+  %over = icmp sgt i32 %result, %cores
+  br i1 %over, label %warn, label %unlock.ret
+warn:
+  store i32 1, ptr @dragster.pool.warned, align 4
+  %warn.buf = alloca [256 x i8], align 1
+  %warn.len = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %warn.buf, i64 256, ptr @dragster.pool.warn.fmt, i32 %result, i32 %cores)
+  %warn.len64 = sext i32 %warn.len to i64
+  %warn.r = call i64 @write(i32 2, ptr %warn.buf, i64 %warn.len64)
+  br label %unlock.ret
+unlock.ret:
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret i32 %result
+}"""
+        assert pool.count(old_exit) == 1
+        return pool.replace(old_exit, new_exit, 1)
 
 
     # ----- alias scope候補の事前収集 -----
@@ -7616,7 +7670,7 @@ finish:
             out.append("}")
         if self.used_parallel:
             out.append("")
-            pool = self.pool_runtime()
+            pool = self.pool_runtime(check=self.check)
             tattrs = " ".join(self.target_attrs())
             if tattrs:
                 # プール関数の define 行末 " {" の前に属性を挿入

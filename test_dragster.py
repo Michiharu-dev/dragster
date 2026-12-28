@@ -835,6 +835,35 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
                     else:
                         print(f"ok: --check aborts on {mode}: "
                               f"{(r.stdout + r.stderr).strip()}")
+                # 1コア1スレッド前提の検査: taskset で1コアに絞って
+                # DRAGSTER_THREADS=2 なら警告が一度だけ出て、処理は
+                # 止まらない。スレッド数が足りていれば警告は出ない。
+                if shutil.which("taskset"):
+                    over_env = dict(os.environ, DRAGSTER_THREADS="2")
+                    r = subprocess.run(
+                        ["taskset", "-c", "0", exe],
+                        capture_output=True, text=True, env=over_env,
+                        timeout=60)
+                    # fork 子でも一度出るので回数は1以上でよい
+                    if r.returncode != 0 or r.stderr.count(
+                            "dragster check warning") < 1:
+                        FAILED.append("parallel oversubscription warning")
+                        print(f"FAIL oversubscription warning "
+                              f"rc={r.returncode} err={r.stderr}")
+                    else:
+                        print("ok: --check warns once on oversubscription")
+                    ok_env = dict(os.environ, DRAGSTER_THREADS="1")
+                    r = subprocess.run(
+                        ["taskset", "-c", "0", exe],
+                        capture_output=True, text=True, env=ok_env,
+                        timeout=60)
+                    if r.returncode != 0 or "dragster check warning" in (
+                            r.stdout + r.stderr):
+                        FAILED.append("parallel no-warning when threads fit")
+                        print(f"FAIL no-warning rc={r.returncode} "
+                              f"err={r.stderr}")
+                    else:
+                        print("ok: --check silent when threads fit cores")
 
 
 # --- @parallel プールのスピン上限は時間（TSCサイクル）で数える ---
