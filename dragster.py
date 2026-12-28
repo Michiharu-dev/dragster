@@ -5372,7 +5372,8 @@ class Codegen:
             lhs, rhs = s.args
             cur_val = self.gen_expr(lhs)
             rhs_val = self.gen_expr(rhs)
-            result = self.gen_binop_values(s.value, cur_val, rhs_val)
+            result = self.gen_binop_values(s.value, cur_val, rhs_val,
+                                           lhs, rhs)
             if lhs.op == "var":
                 # 変数の型は維持（carry: u64 に += 1、sum: f32 に += x 等）
                 if lhs.value in self.env \
@@ -5381,8 +5382,20 @@ class Codegen:
                 ty = self.var_types.get(lhs.value)
                 if ty is not None and ty.kind == "int":
                     result = self.coerce(result, "i32")
-                    self.trust_range(result[0], ty.lo, ty.hi,
-                                     f"assign {lhs.value} in {self.fn_name}")
+                    # 複合代入の結果が宣言範囲に収まると証明できる
+                    # 時だけ範囲前提を張り直す。x += -1 のような
+                    # カウントダウンで範囲を出うる場合は前提を
+                    # 落として素の i32 に広げる（張り直すと
+                    # x < 0 の判定が -O2 で畳まれて狂う）。
+                    rr = self.infer_range(
+                        Node("binop", [lhs, rhs], s.value))
+                    if rr is not None and None not in rr \
+                            and ty.lo <= rr[0] and rr[1] <= ty.hi:
+                        self.trust_range(
+                            result[0], ty.lo, ty.hi,
+                            f"assign {lhs.value} in {self.fn_name}")
+                    else:
+                        del self.var_types[lhs.value]
                 self.env[lhs.value] = result
             elif lhs.op == "field":
                 # フィールドの型幅で回る（ラップ）。int<lo..hi>
@@ -5453,9 +5466,13 @@ class Codegen:
             return
         raise ValueError(f"unknown stmt {s.op}")
 
-    def gen_binop_values(self, oper, a, b):
-        # 複合代入用: 既に評価済みの値同士の二項演算
-        node = Node("binop", [Node("num", [], 0), Node("num", [], 0)], oper)
+    def gen_binop_values(self, oper, a, b, lhs_node=None, rhs_node=None):
+        # 複合代入用: 既に評価済みの値同士の二項演算。値域推定
+        # （add/mul の nuw 判定）には実ノードを使う。num 0 の
+        # ダミーだと両辺非負と誤判定し、x += 負数 に nuw が付く。
+        node = Node("binop",
+                    [lhs_node or Node("num", [], 0),
+                     rhs_node or Node("num", [], 0)], oper)
         saved = self.gen_expr
         vals = iter([a, b])
         self.gen_expr = lambda n: next(vals)
@@ -6109,7 +6126,9 @@ class Codegen:
         latch.term = f"  br label %{header.name}"
 
         header.lines = [ln.replace("%IVNEXT", iv_next) for ln in header.lines]
-        for v in phi_vars:
+        # %NEXT_a は %NEXT_a2 の接頭辞になるため、長い名前から
+        # 置換する（a を先に置換すると a2 の phi が壊れる）
+        for v in sorted(phi_vars, key=len, reverse=True):
             header.lines = [ln.replace(f"%NEXT_{v}", next_vals[v]) for ln in header.lines]
 
         # ループメタデータ（@unroll等）
@@ -6344,7 +6363,7 @@ class Codegen:
                 self.env, v, phi_ssa[v][1], f"loop assignment to {v}")
             next_vals[v] = val
         latch.term = f"  br label %{header.name}"
-        for v in phi_vars:
+        for v in sorted(phi_vars, key=len, reverse=True):
             header.lines = [ln.replace(f"%NEXT_{v}", next_vals[v])
                             for ln in header.lines]
         loop_props = ([] if cond_node.op == "num"
@@ -6868,6 +6887,10 @@ class Codegen:
 @dragster.pool.threads = internal global i32 0
 @dragster.pool.atfork.registered = internal global i32 0
 @dragster.pool.threads.cap = internal global i32 64
+; 各ワーカが処理済みの世代。begin は全ワーカが前世代を
+; 見終わるまで次を公開しない（active 外のワーカは待たれ
+; ないので、遅れたまま次ジョブの ctx を掴む事故を防ぐ）
+@dragster.pool.ack = internal global [64 x i64] zeroinitializer, align 64
 @dragster.pool.env.name = private unnamed_addr constant [17 x i8] c"DRAGSTER_THREADS\00"
 
 declare i32 @pthread_mutex_lock(ptr)
@@ -6906,6 +6929,7 @@ entry:
   store atomic i32 0, ptr @dragster.pool.sleeping release, align 4
   store i32 0, ptr @dragster.pool.threads, align 4
   store i32 64, ptr @dragster.pool.threads.cap, align 4
+  call void @llvm.memset.p0.i64(ptr @dragster.pool.ack, i8 0, i64 512, i1 false)
   ret void
 }
 
@@ -6983,6 +7007,10 @@ clamp:
   %need = icmp sgt i32 %desired, %cur
   br i1 %need, label %expand, label %done
 expand:
+  ; 新規ワーカには「作成時点の世代」を渡す。0 から始めると
+  ; 過去のジョブを新規と誤認して終わった ctx を再実行し、
+  ; 起動時に現在世代を読むと公開直後のジョブを取りこぼす。
+  %gen.snap = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %start0 = call i32 @llvm.smax.i32(i32 %cur, i32 1)
   br label %create.header
 create.header:
@@ -6991,7 +7019,11 @@ create.header:
   br i1 %more, label %create.body, label %create.done
 create.body:
   %tid64 = zext i32 %tid to i64
-  %arg = inttoptr i64 %tid64 to ptr
+  %ack.ptr = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %gen.snap, ptr %ack.ptr release, align 8
+  %gen.hi = shl i64 %gen.snap, 32
+  %arg64 = or i64 %tid64, %gen.hi
+  %arg = inttoptr i64 %arg64 to ptr
   %create.r = call i32 @pthread_create(ptr %th, ptr null, ptr @dragster.pool.worker, ptr %arg)
   %created = icmp eq i32 %create.r, 0
   br i1 %created, label %create.ok, label %create.fail
@@ -7026,12 +7058,16 @@ done.actual:
 ; broadcast する。fence は起こし忘れ（Dekker型）防止に必須。
 define internal ptr @dragster.pool.worker(ptr %arg) {
 entry:
-  %tid64 = ptrtoint ptr %arg to i64
-  %tid = trunc i64 %tid64 to i32
+  %arg64 = ptrtoint ptr %arg to i64
+  %tid = trunc i64 %arg64 to i32
+  %tid64 = zext i32 %tid to i64
+  ; 作成時点の世代（ensure が arg 上位32bit に詰めた）を
+  ; 「見た」ことにして始める
+  %gen.entry = lshr i64 %arg64, 32
   %spin.t.entry = call i64 @llvm.readcyclecounter()
   br label %spin
 spin:
-  %seen = phi i64 [ 0, %entry ], [ %seen, %spin.next ], [ %work.gen, %after ]
+  %seen = phi i64 [ %gen.entry, %entry ], [ %seen, %spin.next ], [ %work.gen, %after ]
   %spin.start = phi i64 [ %spin.t.entry, %entry ], [ %spin.start, %spin.next ], [ %spin.t.after, %after ]
   %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %changed = icmp ne i64 %gen, %seen
@@ -7074,6 +7110,8 @@ maybe.work:
   %mine = icmp slt i32 %tid, %active
   br i1 %mine, label %grab, label %skip
 skip:
+  %ack.ptr.skip = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %work.gen, ptr %ack.ptr.skip release, align 8
   br label %sleep.lock
 grab:
   %fn = load ptr, ptr @dragster.pool.job.fn, align 8
@@ -7092,6 +7130,8 @@ signal:
   %unlock2.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
   br label %after
 after:
+  %ack.ptr.after = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %work.gen, ptr %ack.ptr.after release, align 8
   %spin.t.after = call i64 @llvm.readcyclecounter()
   br label %spin
 }
@@ -7108,6 +7148,30 @@ trap:
   call void @abort()
   unreachable
 publish:
+  ; 前世代を全ワーカが見終わるまで待つ。active 外だった
+  ; ワーカが遅れて起き、終わったジョブの ctx を掴むのを防ぐ
+  %gen.prev = load atomic i64, ptr @dragster.pool.generation acquire, align 8
+  %pool.n = load i32, ptr @dragster.pool.threads, align 4
+  br label %ack.header
+ack.header:
+  %ack.tid = phi i32 [ 1, %publish ], [ %ack.next, %ack.next.blk ]
+  %ack.more = icmp slt i32 %ack.tid, %pool.n
+  br i1 %ack.more, label %ack.body, label %publish.go
+ack.body:
+  %ack.tid64 = zext i32 %ack.tid to i64
+  %ack.ptr = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %ack.tid64
+  br label %ack.spin
+ack.spin:
+  %ack.gen = load atomic i64, ptr %ack.ptr acquire, align 8
+  %ack.done = icmp uge i64 %ack.gen, %gen.prev
+  br i1 %ack.done, label %ack.next.blk, label %ack.pause
+ack.pause:
+  call void @llvm.x86.sse2.pause()
+  br label %ack.spin
+ack.next.blk:
+  %ack.next = add i32 %ack.tid, 1
+  br label %ack.header
+publish.go:
   store ptr %fn, ptr @dragster.pool.job.fn, align 8
   store ptr %ctx, ptr @dragster.pool.job.ctx, align 8
   store i64 %size, ptr @dragster.pool.job.ctx.size, align 8

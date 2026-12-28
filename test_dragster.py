@@ -939,6 +939,83 @@ if (re.search(r"%i\.next\d* = add nsw i32", _ivf)
 else:
     FAILED.append("loop IV nuw")
 
+# --- 複合代入: 負数 += に nuw を付けず、範囲型の前提を張り直さない ---
+_comp_ir = compile_src("""
+fn f(x: int<0..100>, d: i32) -> i32 {
+    x += d
+    if x < 0 { return 1 }
+    return 0
+}
+fn g(x: i32, d: int<-100..0>) -> i32 {
+    x += d
+    if x < 0 { return 1 }
+    return 0
+}
+""")
+if ("add nuw" not in _comp_ir
+        and _comp_ir.count("call void @llvm.assume") <= 3):
+    print("ok: compound += of a negative has no nuw and does not "
+          "re-assert the declared range")
+else:
+    FAILED.append("compound negative +=")
+    print("FAIL compound += negative (nuw / range assume)")
+
+# --- a と a2 のような接頭辞関係の変数を同じループで更新 ---
+_prefix_ir = compile_src("""
+fn f() -> i32 {
+    a = 0
+    a2 = 100
+    for i in 0..10 {
+        a += 1
+        a2 += 2
+    }
+    return a * 1000 + a2
+}
+fn g() -> i32 {
+    a = 0
+    a2 = 100
+    while a < 10 {
+        a += 1
+        a2 += 2
+    }
+    return a * 1000 + a2
+}
+""")
+if ("%NEXT_" not in _prefix_ir
+        and not re.search(r"%arith\d+2\b", _prefix_ir)):
+    print("ok: prefix-related variables (a / a2) survive loop phi "
+          "placeholder substitution")
+else:
+    FAILED.append("prefix variable phi")
+    print("FAIL a/a2 loop phi placeholder substitution")
+
+# --- @parallel(N) の N を変えて交互に回しても壊れない ---
+# 拡張で作られたワーカが過去ジョブを再実行しないことと、
+# active 外で遅れたワーカが次ジョブの ctx を掴まないこと。
+_alt_ir = compile_src("""
+fn f() -> i32 {
+    static buf: array<i32, 64>
+    for r in 0..300 {
+        @parallel(2)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(4)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(3)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(4)
+        for i in 0..64 { buf[i] += 1 }
+    }
+    return buf[0] + buf[63]
+}
+""")
+if ("@dragster.pool.ack" in _alt_ir
+        and "%gen.snap" in _alt_ir):
+    print("ok: @parallel pool workers carry creation generation "
+          "and ack before the next job is published")
+else:
+    FAILED.append("parallel alternating N")
+    print("FAIL @parallel alternating-N pool protocol")
+
 # --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
 _lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "examples", "lev2.dsr")
