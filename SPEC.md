@@ -356,8 +356,19 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   `maxntidx` として出す
 - GPU 組み込み: `local_id(d)` / `group_id(d)`（d は定数 0/1/2、戻り値 i32）と
   `barrier()`（組内同期＋ワークグループ範囲のメモリ順序）。CPU 向けでは
-  行番号付きエラー。行列専用回路・作業用メモリ宣言・GPU 関数呼び出しの
-  最適化はまだ無い
+  行番号付きエラー。GPU 関数呼び出しの最適化はまだ無い
+- `wmma(a, b, c)`: 行列専用命令。`vec<f16,8>` ×2 と `vec<f32,8>` から
+  `vec<f32,8>`。gfx1201・wave32 専用で、`@group(N)` の N が32の倍数で
+  ない場合と他の対象では行番号付きエラー
+- `sqrt(x)` / `rsqrt(x)`: f32 の平方根（`llvm.sqrt`）と逆平方根
+  （gfx1201 では `llvm.amdgcn.rsq`、他の対象では行番号付きエラー）
+- vec の定数添字 `t[i]` で1要素読める（i は定数。カーネル内
+  `@unroll(full)` のループ変数は定数として扱う）
+- カーネル内のローカル配列 `array<f32, N>` / `array<vec<f32,8>, N>`
+  （初期化なし宣言）。private alloca に置き、`@unroll(full)` で添字が
+  定数化すればレジスタに載る。scratch が残る場合は `--hsaco` が警告する
+- `--hsaco -o OUT.hsaco IN.dsr`: .dsr から .hsaco まで1コマンド
+  （既定 amdgcn-amd-amdhsa / gfx1201）
 - `@parallel` / `@parallel(N)`: forループのマルチスレッド並列実行。
   イテレーション間に依存がないことをプログラマが宣言する前提で、
   チェックはしない（嘘ならデータ競合＝未定義動作）。

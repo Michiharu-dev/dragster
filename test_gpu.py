@@ -164,6 +164,108 @@ fn pk(a: vec<f16,2>, b: vec<f16,2>, c: vec<f16,2>) -> vec<f16,2> {
     if pk_asm is not None:
         assert "v_pk_fma_f16" in pk_asm
 
+    # wmma / sqrt / rsqrt / vec 定数添字 / ローカル配列
+    wmma_src = """
+@kernel
+@group(64)
+fn k(a: ptr<f16>, b: ptr<f16>, y: ptr<f32, mut>, x: ptr<f32>) -> void {
+    va = vload8(a, 0)
+    vb = vload8(b, 0)
+    vc: vec<f32, 8> = 0.0
+    t = wmma(va, vb, vc)
+    arr: array<f32, 8>
+    @unroll(full)
+    for i in 0..8 { arr[i] = t[i] }
+    s: f32 = 0.0
+    @unroll(full)
+    for i in 0..8 { s += arr[i] }
+    y[local_id(0)] = s + sqrt(x[0]) + rsqrt(x[1])
+}
+@kernel
+@group(32)
+fn k2(y: ptr<f32, mut>, x: ptr<f32>) -> void {
+    rows: array<vec<f32, 8>, 4>
+    @unroll(full)
+    for i in 0..4 { rows[i] = vload8(x, i * 8) }
+    s: f32 = 0.0
+    @unroll(full)
+    for i in 0..4 { s += rows[i][0] }
+    y[local_id(0)] = s
+}
+"""
+    wir = gen(wmma_src, "amdgcn-amd-amdhsa", "gfx1201")
+    assert ("@llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16"
+            in wir)
+    assert "@llvm.sqrt.f32" in wir
+    assert "@llvm.amdgcn.rsq.f32" in wir
+    assert "extractelement <8 x float>" in wir
+    assert "alloca [8 x float]" in wir
+    assert "alloca [4 x <8 x float>]" in wir
+    wasm = asm(wir, ["-target", "amdgcn-amd-amdhsa",
+                      "-mcpu=gfx1201", "-nogpulib"])
+    if wasm is not None:
+        assert "v_wmma_f32_16x16x16_f16" in wasm
+        assert "sqrt_f32" in wasm
+        assert "rsq_f32" in wasm
+        # @unroll(full) のローカル配列は scratch に落ちない
+        assert "private_segment_fixed_size 0" in wasm
+    expect_error(wmma_src, "nvptx64-nvidia-cuda", "sm_90",
+                 "wmma needs AMD gfx1201")
+    expect_error(wmma_src.replace("@group(64)", "@group(48)"),
+                 "amdgcn-amd-amdhsa", "gfx1201",
+                 "multiple of 32")
+    expect_error("""
+@kernel
+@group(32)
+fn k(y: ptr<f32, mut>) -> void { y[0] = rsqrt(2.0) }
+""", "nvptx64-nvidia-cuda", "sm_90", "rsqrt needs AMD gfx1201")
+    expect_error("""
+fn f(v: vec<f32, 8>, i: i32) -> f32 { return v[i] }
+""", "amdgcn-amd-amdhsa", "gfx1201", "vec index must be a constant")
+
+    # --hsaco 1コマンド生成と scratch 警告
+    import os
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "k.dsr"
+        src.write_text(wmma_src)
+        out = Path(td) / "k.hsaco"
+        r = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent
+                                 / "dragster.py"),
+             "--hsaco", "-o", str(out), str(src)],
+            capture_output=True, text=True)
+        if shutil.which("clang"):
+            assert r.returncode == 0, r.stderr
+            assert out.exists() and out.stat().st_size > 0
+            assert "scratch" not in r.stderr
+            src.write_text("""
+@kernel
+@group(64)
+fn k(y: ptr<f32, mut>, n: i32) -> void {
+    arr: array<f32, 64>
+    for i in 0..64 { arr[i] = 1.0 }
+    y[local_id(0)] = arr[n]
+}
+""")
+            r = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent
+                                     / "dragster.py"),
+                 "--hsaco", "-o", str(out), str(src)],
+                capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            assert "scratch" in r.stderr
+
+    packed_src = (Path(__file__).resolve().parent / "examples"
+                  / "gpu_gate_packed.dsr").read_text()
+    packed_asm = asm(gen(packed_src, "amdgcn-amd-amdhsa",
+                         "gfx1201"),
+                     ["-target", "amdgcn-amd-amdhsa",
+                      "-mcpu=gfx1201", "-nogpulib"])
+    if packed_asm is not None:
+        assert "v_pk_fma_f16" in packed_asm
+        assert "global_load_b32" in packed_asm
+        assert "global_load_b64" in packed_asm
+
     print("test_gpu: ok")
 
 

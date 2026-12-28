@@ -275,7 +275,21 @@ fn saxpy(x: ptr<f32>, y: ptr<f32, mut>, a: f32, n: i32) -> void {
 - `f16` はメモリ上2バイトの半精度。`ptr<f16>` の読み書き、`f16(x)` / `f32(x)`
   変換、`fma(a, b, c)` の f16 積和（`llvm.fma.f16`）が使える。
   f16 同士の演算は f16 のまま、f32 と混ぜると f32 へ昇格する
-- 例は `examples/gpu_saxpy.dsr`。HIP から読み込んで CPU の答えと比べる
+- `wmma(a, b, c)` は行列専用命令（gfx1201・wave32 専用）。
+  `vec<f16,8>` ×2 と `vec<f32,8>` を受けて `vec<f32,8>` を返す。
+  `@group(N)` の N が32の倍数でないとエラー。他の対象でもエラー
+- `sqrt(x)` は f32 の平方根（`llvm.sqrt`）、`rsqrt(x)` は逆平方根
+  （gfx1201 では `llvm.amdgcn.rsq`、他の対象ではエラー）
+- vec から1要素読む `t[i]` が使える（i は定数。`@unroll(full)` の
+  ループ変数も定数として扱う）
+- カーネル内のローカル配列 `arr: array<f32, N>` /
+  `rows: array<vec<f32, 8>, N>`（初期化なし宣言、要素は添字で書く）。
+  `@unroll(full)` と一緒に使うと添字が定数化してレジスタに載る。
+  載らずに scratch（private segment）になると `--hsaco` が警告する
+- `.hsaco` まで1コマンド: `dragster --hsaco -o out.hsaco in.dsr`
+  （既定 gfx1201。`--target-cpu` / `--target-triple` で変更可）
+- 例は `examples/gpu_saxpy.dsr` と `examples/gpu_wmma.dsr`。
+  HIP から読み込んで CPU の答えと比べる
   確認プログラムは `examples/gpu_saxpy_hip.cpp`:
 
 ```sh
@@ -662,6 +676,9 @@ fn g(x: int<0..100>, out: ptr<u8, mut>) -> void {
 | `fma(a, b, c)` | f16/f32/f64 または vec ×3 | 同型 | `a*b+c` を1回の丸めで。fast前提で再結合可 |
 | `local_id(d)` / `group_id(d)` | 定数 0/1/2 | `i32` | GPU の組内番号 / 組番号。GPU triple 専用 |
 | `barrier()` | なし | void | GPU の組内同期（メモリ順序付き）。GPU triple 専用 |
+| `wmma(a, b, c)` | `vec<f16,8>`, `vec<f16,8>`, `vec<f32,8>` | `vec<f32,8>` | 行列専用命令。gfx1201・wave32（@group は32の倍数）専用 |
+| `sqrt(x)` | `f32` | `f32` | 平方根（llvm.sqrt） |
+| `rsqrt(x)` | `f32` | `f32` | 逆平方根。gfx1201 専用（llvm.amdgcn.rsq） |
 | `hsum(v)` | `vec<T,N>` | `T` | 水平和。浮動小数点は木状リダクション（丸めが変わる） |
 | `hmin(v)` / `hmax(v)` | `vec<T,N>` | `T` | 水平最小/最大。整数は符号に従う |
 | `min(a, b, ...)` / `max(a, b, ...)` | 同種の値（vec可） | 共通型 | 整数は共通型の符号に従う。浮動小数点は minnum/maxnum（NaNはもう一方を返す） |
@@ -809,6 +826,12 @@ fn matvec_relu_par(w: ptr<f32, noalias, nonnull, align=64>,
   （スレッドプールが pthread 前提のため）。
 - スレッド数は環境変数 `DRAGSTER_THREADS` > `@parallel(N)` >
   アフィニティで使えるCPU数。追加リンクフラグは不要。
+- **1コアに1スレッドが前提。** ワーカは短時間スピンして待つので、
+  コアを独占している前提で設計されている。同じコアに2本以上重なると
+  極端に遅くなる（実測で約1000倍の例あり）。他の重い処理と同時に
+  動かすときは、`DRAGSTER_THREADS` でコアを空けること。
+  `--check` 版では、使うスレッド数がアフィニティで使えるCPU数を
+  超えたら、実行時に一度だけ stderr に警告を出す（処理は止めない）。
 - **小さいループでは起床コストが支配的で単スレッドより遅くなりうる。**
   仕事量が小さい場合は候補として単スレッド版と実測で比べる。
 - 並列版と比較ベンチを取る場合は計測プロセスを分ける。

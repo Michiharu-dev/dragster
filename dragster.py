@@ -363,7 +363,7 @@ class Node:
 
 # ---------- パーサー ----------
 BUILTINS = ("min", "max", "u64", "i32", "f16", "f32", "f64", "addcarry",
-            "local_id", "group_id", "barrier",
+            "local_id", "group_id", "barrier", "wmma", "sqrt", "rsqrt",
             "i8", "u8", "i16", "u16", "u32",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
@@ -1308,6 +1308,8 @@ class Parser:
         # 型注釈付き宣言: x: u64 = 0
         if self.accept(":"):
             ty = self.parse_type()
+            if ty.kind == "array" and self.peek().text != "=":
+                return Node("decl", [ty, None], name)
             self.expect("=")
             return Node("decl", [ty, self.parse_expr()], name)
         # 左辺: name / name[idx] / name[i][j] / name.field /
@@ -1948,6 +1950,9 @@ class Codegen:
         # @branchless の辺を評価中か（--check で、選ばれない側の
         # 危険演算も「反対側が安全でない」として止めるため）
         self.branchless_depth = 0
+        self.in_kernel = False
+        self.kernel_group_size = None
+        self.local_arrays = {}  # name -> (Type, alloca_ssa)
 
     def _validate_kernel(self, fn, name, anns, ret):
         kernels = [a for a in anns if a[0] == "kernel"]
@@ -3337,6 +3342,22 @@ class Codegen:
             inner = self.statics[base.args[0].value].elem
             self.check_index(idx, self.type_size(inner),
                              f"static {base.args[0].value} row")
+        if base.op == "var" and base.value in self.local_arrays:
+            ty, alloca = self.local_arrays[base.value]
+            self._addr_elem_ty = ty.elem
+            self.check_index(idx, self.type_size(ty),
+                             f"local {base.value}")
+            elem = self.kind_of(ty.elem)
+            gep = self.fresh("gep")
+            self.cur.emit(
+                f"  {gep} = getelementptr inbounds "
+                f"[{self.type_size(ty)} x {llvm_of_kind(elem)}], "
+                f"ptr addrspace(5) {alloca}, i64 0, i32 {idx}")
+            cast = self.fresh("gep.generic")
+            self.cur.emit(
+                f"  {cast} = addrspacecast ptr addrspace(5) {gep} "
+                "to ptr")
+            return cast, elem, f"{self.fn_name}:{base.value}"
         base_val = self.gen_expr(base)
         if not is_ptr_kind(base_val[1]):
             raise ValueError(
@@ -3489,6 +3510,32 @@ class Codegen:
                 return (r, ptr_kind_of(
                     Type("ptr", elem=leaf), self.simd_bits,
                     self.tune_values, self.consts), scope)
+            _bv = None
+            if base.op == "var" and base.value in self.env:
+                _bv = self.env[base.value]
+            elif (self.expr_type(base) is not None
+                    and self.expr_type(base).kind == "vec"):
+                _bv = self.gen_expr(base)
+            if _bv is not None and is_vec(_bv[1]):
+                _cenv = dict(self.consts)
+                for _n, _v in self.env.items():
+                    if _v[1] == "const":
+                        try:
+                            _cenv[_n] = int(_v[0])
+                        except ValueError:
+                            pass
+                _i = eval_const_expr(idx_node, _cenv)
+                _elem, _n = vec_parts(_bv[1])
+                if _i is None or not (0 <= _i < _n):
+                    raise ValueError(
+                        f"{_loc(node.file, node.line)}: vec index "
+                        f"must be a constant in 0..{_n - 1}, "
+                        f"got {_i!r}")
+                r = self.fresh("extract")
+                self.cur.emit(
+                    f"  {r} = extractelement {llvm_of_kind(_bv[1])} "
+                    f"{_bv[0]}, i32 {_i}")
+                return (r, _elem, None)
             addr, elem, scope = self.gen_addr(node)
             val = self.fresh("ld")
             self.cur.emit(f"  {val} = load {llvm_of_kind(elem)}, ptr {addr}"
@@ -3905,7 +3952,7 @@ class Codegen:
             elem = vec_parts(k)[0] if is_vec(k) else k
             res_kind = f"vec:i1:{vec_parts(k)[1]}" if is_vec(k) else "i1"
             if elem in ("half", "float", "double"):
-                pred = {"==": "oeq", "!=": "one", "<": "olt", ">": "ogt",
+                pred = {"==": "oeq", "!=": "une", "<": "olt", ">": "ogt",
                         "<=": "ole", ">=": "oge"}[oper]
                 self.cur.emit(f"  {r} = fcmp{self.fm()} {pred} "
                               f"{llvm_of_kind(k)} {a[0]}, {b[0]}")
@@ -4146,7 +4193,10 @@ class Codegen:
             work = self.coerce(v, f"vec:i32:{n}")
         k = work[1]
         ty = llvm_of_kind(k)
-        for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
+        # u32 レーンを符号付きで挟むと大きな値が負に見えて0になる
+        pairs = (("llvm.umin", hi),) if elem == "u32" else \
+            (("llvm.smax", lo), ("llvm.smin", hi))
+        for intr, bound in pairs:
             self.declare(f"declare {ty} @{intr}.{intrinsic_suffix(k)}"
                          f"({ty}, {ty})")
             bound_v = self.coerce((str(bound), "const", None), k)
@@ -4159,15 +4209,15 @@ class Codegen:
     def _clamp_scalar(self, v, target):
         lo, hi = {"i8": (-128, 127), "u8": (0, 255),
                   "i16": (-32768, 32767)}[target]
-        work = self.coerce(v, "i32") if v[1] != "const" else v
+        work = self.coerce(v, "i64") if v[1] != "const" else v
         if work[1] == "const":
             return (str(max(lo, min(hi, int(work[0])))), target, None)
         for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
-            self.declare(f"declare i32 @{intr}.i32(i32, i32)")
+            self.declare(f"declare i64 @{intr}.i64(i64, i64)")
             r = self.fresh("clamp")
-            self.cur.emit(f"  {r} = call i32 @{intr}.i32"
-                          f"(i32 {work[0]}, i32 {bound})")
-            work = (r, "i32", None)
+            self.cur.emit(f"  {r} = call i64 @{intr}.i64"
+                          f"(i64 {work[0]}, i64 {bound})")
+            work = (r, "i64", None)
         return self.coerce(work, target)
 
     def gen_int_dot(self, name, node):
@@ -4669,7 +4719,7 @@ class Codegen:
         _arity = {
             **{n: 1 for n in (
                 "u64", "i32", "f16", "f32", "f64", "i8", "u8", "i16", "u16",
-                "local_id", "group_id",
+                "local_id", "group_id", "sqrt", "rsqrt",
                 "u32", "hsum", "hmin", "hmax", "vmask", "cttz",
                 "clamp_i8", "clamp_u8", "clamp_i16",
                 "popcnt", "ctlz", "bswap", "bitrev")},
@@ -4678,6 +4728,7 @@ class Codegen:
                 "maddwd", "pext", "pdep")},
             **{n: 0 for n in ("barrier",)},
             **{n: 3 for n in (
+                "wmma",
                 "fma", "vstore", "vstore_nt", "vpdpbusd",
                 "vpdpbusd_fallback", "addcarry")},
             **{n: 4 for n in ("vcompress", "vexpand")},
@@ -4733,6 +4784,62 @@ class Codegen:
             r = self.fresh(name)
             self.cur.emit(f"  {r} = call i32 @{intr}()")
             return (r, "i32", None)
+        if name == "wmma":
+            loc = _loc(node.file, node.line)
+            if self.gpu_kind != "amdgpu" or self.target_cpu != "gfx1201":
+                raise ValueError(
+                    f"{loc}: wmma needs AMD gfx1201 "
+                    "(--target-triple=amdgcn-amd-amdhsa "
+                    "--target-cpu=gfx1201), got "
+                    f"{self.target_triple or '(none)'} / "
+                    f"{self.target_cpu or '(none)'}")
+            if not self.kernel_group_size or \
+                    self.kernel_group_size % 32:
+                raise ValueError(
+                    f"{loc}: wmma needs @group(N) with N a multiple "
+                    f"of 32 (wave32), got {self.kernel_group_size}")
+            vals = [self.gen_expr(a) for a in node.args]
+            want = ("vec:half:8", "vec:half:8", "vec:float:8")
+            if tuple(v[1] for v in vals) != want:
+                raise ValueError(
+                    f"{loc}: wmma(a, b, c) needs vec<f16,8>, "
+                    "vec<f16,8>, vec<f32,8>, got " +
+                    ", ".join(self._kind_desc(v[1]) for v in vals))
+            intr = ("llvm.amdgcn.wmma.f32.16x16x16.f16"
+                    ".v8f32.v8f16")
+            self.declare(
+                f"declare <8 x float> @{intr}"
+                "(<8 x half>, <8 x half>, <8 x float>)")
+            r = self.fresh("wmma")
+            self.cur.emit(
+                f"  {r} = call <8 x float> @{intr}"
+                f"(<8 x half> {vals[0][0]}, <8 x half> {vals[1][0]}, "
+                f"<8 x float> {vals[2][0]})")
+            return (r, "vec:float:8", None)
+        if name in ("sqrt", "rsqrt"):
+            loc = _loc(node.file, node.line)
+            if name == "rsqrt" and not (
+                    self.gpu_kind == "amdgpu"
+                    and self.target_cpu == "gfx1201"):
+                raise ValueError(
+                    f"{loc}: rsqrt needs AMD gfx1201 "
+                    "(--target-triple=amdgcn-amd-amdhsa "
+                    "--target-cpu=gfx1201), got "
+                    f"{self.target_triple or '(none)'} / "
+                    f"{self.target_cpu or '(none)'}")
+            v = self.gen_expr(node.args[0])
+            if v[1] not in ("float", "fconst"):
+                raise ValueError(
+                    f"{loc}: {name}(x) needs f32, got "
+                    f"{self._kind_desc(v[1])}")
+            v = self.coerce(v, "float")
+            intr = "llvm.sqrt.f32" if name == "sqrt" \
+                else "llvm.amdgcn.rsq.f32"
+            self.declare(f"declare float @{intr}(float)")
+            r = self.fresh(name)
+            self.cur.emit(f"  {r} = call{self.fm()} float @{intr}"
+                          f"(float {v[0]})")
+            return (r, "float", None)
         if name in ("min", "max"):
             vals = [self.gen_expr(a) for a in node.args]
             if any(is_ptr_kind(v[1]) for v in vals):
@@ -4832,9 +4939,10 @@ class Codegen:
                     ("smin" if is_signed(elem) else "umin"),
                     "hmax": "llvm.vector.reduce." +
                     ("smax" if is_signed(elem) else "umax")}[name]
-            self.declare(f"declare {elem} @{intr}.{intrinsic_suffix(v[1])}({ty})")
+            lty = llvm_of_kind(elem)
+            self.declare(f"declare {lty} @{intr}.{intrinsic_suffix(v[1])}({ty})")
             r = self.fresh(name)
-            self.cur.emit(f"  {r} = call {elem} @{intr}.{intrinsic_suffix(v[1])}"
+            self.cur.emit(f"  {r} = call {lty} @{intr}.{intrinsic_suffix(v[1])}"
                           f"({ty} {v[0]})")
             return (r, elem, None)
         if name == "vload" or re.fullmatch(r"vload\d+", name):
@@ -5053,6 +5161,11 @@ class Codegen:
         if name in ("clamp_i8", "clamp_u8", "clamp_i16"):
             target = name[len("clamp_"):]
             v = self.gen_expr(node.args[0])
+            _ce = vec_parts(v[1])[0] if is_vec(v[1]) else v[1]
+            if _ce in ("half", "float", "double", "fconst"):
+                raise ValueError(
+                    f"{name} takes an integer, got float; "
+                    f"convert explicitly first (e.g. {name}(i32(x)))")
             if is_vec(v[1]):
                 return self._clamp_vec(v, target)
             return self._clamp_scalar(v, target)
@@ -5409,6 +5522,38 @@ class Codegen:
             return
         if s.op == "decl":
             ty, expr = s.args
+            if expr is None:
+                if not self.in_kernel:
+                    raise ValueError(
+                        f"{_loc(s.file, s.line)}: local array "
+                        f"{s.value} is only for @kernel; use "
+                        "static array<...> outside kernels")
+                _elem_ty = ty.elem
+                _ok = _elem_ty is not None and (
+                    _elem_ty.kind == "f32" or (
+                        _elem_ty.kind == "vec"
+                        and _elem_ty.elem is not None
+                        and _elem_ty.elem.kind == "f32"
+                        and resolve_size(_elem_ty.size,
+                                         self.tune_values,
+                                         self.consts) == 8))
+                if not _ok:
+                    raise ValueError(
+                        f"{_loc(s.file, s.line)}: kernel local "
+                        "array element must be f32 or vec<f32,8>")
+                _n = self.type_size(ty)
+                _elem_kind = self.kind_of(_elem_ty)
+                _alloca = self.fresh(s.value + ".local")
+                self.cur.emit(
+                    f"  {_alloca} = alloca [{_n} x "
+                    f"{llvm_of_kind(_elem_kind)}], "
+                    f"align 16, addrspace(5)")
+                self.local_arrays[s.value] = (ty, _alloca)
+                self.var_types[s.value] = ty
+                self.env[s.value] = (_alloca, f"ptr_{_elem_kind}",
+                                     f"{self.fn_name}:{s.value}")
+                self.ptr_extents[_alloca] = (_n, 0)
+                return
             val = self.convert_for_assignment(
                 s.value, self.gen_expr(expr), expr, ty, decl=True)
             self.var_types[s.value] = ty
@@ -5460,6 +5605,10 @@ class Codegen:
                 val = self.coerce_checked(
                     self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
                     "store to array/pointer element")
+            if elem_ty is not None and elem_ty.kind == "int":
+                self.trust_range(val[0], elem_ty.lo, elem_ty.hi,
+                                 f"store to {self._expr_name(s.args[0])} "
+                                 f"element in {self.fn_name}")
             align = self.align_of_kind(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
@@ -5471,7 +5620,17 @@ class Codegen:
             lhs, rhs = s.args
             cur_val = self.gen_expr(lhs)
             rhs_val = self.gen_expr(rhs)
-            result = self.gen_binop_values(s.value, cur_val, rhs_val)
+            _ce = vec_parts(cur_val[1])[0] if is_vec(cur_val[1]) \
+                else cur_val[1]
+            _re = vec_parts(rhs_val[1])[0] if is_vec(rhs_val[1]) \
+                else rhs_val[1]
+            if _ce in INT_KINDS and _re in ("half", "float", "double",
+                                             "fconst"):
+                raise ValueError(
+                    f"implicit float -> {_ce} conversion in compound "
+                    f"assignment; use an explicit cast {_ce}(x) etc.")
+            result = self.gen_binop_values(s.value, cur_val, rhs_val,
+                                           lhs, rhs)
             if lhs.op == "var":
                 # 変数の型は維持（carry: u64 に += 1、sum: f32 に += x 等）
                 if lhs.value in self.env \
@@ -5480,8 +5639,27 @@ class Codegen:
                 ty = self.var_types.get(lhs.value)
                 if ty is not None and ty.kind == "int":
                     result = self.coerce(result, "i32")
-                    self.trust_range(result[0], ty.lo, ty.hi,
-                                     f"assign {lhs.value} in {self.fn_name}")
+                    # 複合代入の結果が宣言範囲に収まると証明できる
+                    # 時だけ範囲前提を張り直す。x += -1 のような
+                    # カウントダウンで範囲を出うる場合は前提を
+                    # 落として素の i32 に広げる（張り直すと
+                    # x < 0 の判定が -O2 で畳まれて狂う）。
+                    rr = self.infer_range(
+                        Node("binop", [lhs, rhs], s.value))
+                    if rr is not None and None not in rr \
+                            and ty.lo <= rr[0] and rr[1] <= ty.hi:
+                        self.trust_range(
+                            result[0], ty.lo, ty.hi,
+                            f"assign {lhs.value} in {self.fn_name}")
+                    else:
+                        if self.check:
+                            # 通常版は前提を落として広げるが、
+                            # --check では範囲を出たことを止める
+                            self.trust_range(
+                                result[0], ty.lo, ty.hi,
+                                f"assign {lhs.value} in "
+                                f"{self.fn_name}")
+                        del self.var_types[lhs.value]
                 self.env[lhs.value] = result
             elif lhs.op == "field":
                 # フィールドの型幅で回る（ラップ）。int<lo..hi>
@@ -5491,6 +5669,12 @@ class Codegen:
             else:
                 addr, elem, scope = self.gen_addr(lhs, write=True)
                 result = self.coerce(result, elem)
+                _ety = getattr(self, "_addr_elem_ty", None)
+                if _ety is not None and _ety.kind == "int":
+                    self.trust_range(
+                        result[0], _ety.lo, _ety.hi,
+                        f"store to {self._expr_name(lhs)} element "
+                        f"in {self.fn_name}")
                 align = self.align_of_kind(elem)
                 sc, na = self.alias_meta(scope)
                 self.cur.emit(
@@ -5501,11 +5685,8 @@ class Codegen:
         if s.op == "swap":
             a, b = s.value
             va, vb = self.env[a], self.env[b]
-            if (is_ptr_kind(va[1]) or is_ptr_kind(vb[1])
-                    or is_struct_kind(va[1])
-                    or is_struct_kind(vb[1])
-                    or is_vec(va[1]) or is_vec(vb[1])) \
-                    and va[1] != vb[1]:
+            if va[1] != vb[1] and "const" not in (va[1], vb[1]) \
+                    and "fconst" not in (va[1], vb[1]):
                 if is_ptr_kind(va[1]) and is_ptr_kind(vb[1]):
                     raise self._ptr_mismatch(
                         vb[1], va[1], f"swap({a}, {b})")
@@ -5514,6 +5695,13 @@ class Codegen:
                     f"{self._kind_desc(va[1])} and "
                     f"{self._kind_desc(vb[1])}")
             self.env[a], self.env[b] = vb, va
+            if self.check:
+                for _n in (a, b):
+                    _t = self.var_types.get(_n)
+                    if _t is not None and _t.kind == "int":
+                        self.trust_range(
+                            self.env[_n][0], _t.lo, _t.hi,
+                            f"assign {_n} in {self.fn_name}")
             return
         if s.op == "return":
             if self.ret_kind == "void":
@@ -5552,9 +5740,13 @@ class Codegen:
             return
         raise ValueError(f"unknown stmt {s.op}")
 
-    def gen_binop_values(self, oper, a, b):
-        # 複合代入用: 既に評価済みの値同士の二項演算
-        node = Node("binop", [Node("num", [], 0), Node("num", [], 0)], oper)
+    def gen_binop_values(self, oper, a, b, lhs_node=None, rhs_node=None):
+        # 複合代入用: 既に評価済みの値同士の二項演算。値域推定
+        # （add/mul の nuw 判定）には実ノードを使う。num 0 の
+        # ダミーだと両辺非負と誤判定し、x += 負数 に nuw が付く。
+        node = Node("binop",
+                    [lhs_node or Node("num", [], 0),
+                     rhs_node or Node("num", [], 0)], oper)
         saved = self.gen_expr
         vals = iter([a, b])
         self.gen_expr = lambda n: next(vals)
@@ -6021,8 +6213,8 @@ class Codegen:
             if len(level) % 2:
                 nxt.append(level[-1])
             level = nxt
-        self.gen_block([Node("assign", [level[0]], acc,
-                             line=s.line, file=s.file)])
+        _sum = self.gen_expr(level[0])
+        self.env[acc] = self.coerce(_sum, acc_kind)
         # 一時変数・部分和は外に持ち出さない
         for name in [lo_t, end_t, trip_t, main_t, k_t] + parts:
             self.env.pop(name, None)
@@ -6079,6 +6271,36 @@ class Codegen:
             if a == "assume":
                 self.gen_assume(arg)
         lo_node, hi_node, body = s.args
+        # カーネル内 @unroll(full) はフロントエンドで展開する。
+        # 添字が定数化し、ローカル配列がレジスタに載る
+        # （vec の t[i] 定数添字もこの形で使える）
+        if self.in_kernel and any(
+                a == "unroll" and arg == "full"
+                for a, arg, *_ in anns):
+            _merged = dict(self.consts)
+            _lo = eval_const_expr(lo_node, _merged)
+            _hi = eval_const_expr(hi_node, _merged)
+            def _has_jump(stmts):
+                for st in stmts:
+                    if st.op in ("break", "continue", "return"):
+                        return True
+                    for a in st.args:
+                        if isinstance(a, list) and _has_jump(a):
+                            return True
+                return False
+            if _lo is not None and _hi is not None \
+                    and not _has_jump(body):
+                _trip = _hi - _lo + (1 if inclusive else 0)
+                if 0 <= _trip <= 64:
+                    _saved = self.env.get(var)
+                    for _i in range(_lo, _lo + _trip):
+                        self.env[var] = (str(_i), "const", None)
+                        self.gen_block(copy.deepcopy(body))
+                    if _saved is None:
+                        self.env.pop(var, None)
+                    else:
+                        self.env[var] = _saved
+                    return
         # 形の決め打ちループ: 境界が const 参照の定数式で回数が小さ
         # ければ完全展開を指示する（端数処理なし・直線コード化）。
         # リテラルだけのループには付けない（従来挙動維持）。@simd /
@@ -6209,7 +6431,9 @@ class Codegen:
         latch.term = f"  br label %{header.name}"
 
         header.lines = [ln.replace("%IVNEXT", iv_next) for ln in header.lines]
-        for v in phi_vars:
+        # %NEXT_a は %NEXT_a2 の接頭辞になるため、長い名前から
+        # 置換する（a を先に置換すると a2 の phi が壊れる）
+        for v in sorted(phi_vars, key=len, reverse=True):
             header.lines = [ln.replace(f"%NEXT_{v}", next_vals[v]) for ln in header.lines]
 
         # ループメタデータ（@unroll等）
@@ -6444,7 +6668,7 @@ class Codegen:
                 self.env, v, phi_ssa[v][1], f"loop assignment to {v}")
             next_vals[v] = val
         latch.term = f"  br label %{header.name}"
-        for v in phi_vars:
+        for v in sorted(phi_vars, key=len, reverse=True):
             header.lines = [ln.replace(f"%NEXT_{v}", next_vals[v])
                             for ln in header.lines]
         loop_props = ([] if cond_node.op == "num"
@@ -6748,6 +6972,9 @@ class Codegen:
             "scope_parents": {k: set(v) for k, v
                               in self.scope_parents.items()},
             "fast_math": self.fast_math, "fn_name": self.fn_name,
+            "var_types": {n: self.var_types[n]
+                          for n, *_ in captures
+                          if n in self.var_types},
         })
         self.declare("declare ptr @llvm.stacksave.p0()")
         self.declare("declare void @llvm.stackrestore.p0(ptr)")
@@ -6887,7 +7114,7 @@ class Codegen:
         self.scope_names = job["scope_names"]
         self.ret_kind = "void"
         self.ret_type = Type("void")
-        self.var_types = {}
+        self.var_types = dict(job.get("var_types", {}))
         self.fast_math = job["fast_math"]
         self.in_parallel_worker = True
         try:
@@ -6947,10 +7174,13 @@ class Codegen:
     POOL_SPIN_CYCLES = 1 << 22
 
     @staticmethod
-    def pool_runtime():
+    def pool_runtime(check=False):
         # スレッドプール（pthread）。mutex/condはglibc x86_64の
         # PTHREAD_MUTEX_INITIALIZER / PTHREAD_COND_INITIALIZER（全ゼロ）。
-        return r'''
+        # check=True のときだけ、スレッド数がアフィニティCPU数を
+        # 超えたら一度だけ stderr に警告するコードを足す（処理は止めない）。
+        # check=False の出力は従来と1文字も変わらない。
+        pool = r'''
 @dragster.pool.mutex = internal global [40 x i8] zeroinitializer, align 8
 @dragster.pool.cond.work = internal global [48 x i8] zeroinitializer, align 8
 @dragster.pool.cond.done = internal global [48 x i8] zeroinitializer, align 8
@@ -6965,6 +7195,10 @@ class Codegen:
 @dragster.pool.threads = internal global i32 0
 @dragster.pool.atfork.registered = internal global i32 0
 @dragster.pool.threads.cap = internal global i32 64
+; 各ワーカが処理済みの世代。begin は全ワーカが前世代を
+; 見終わるまで次を公開しない（active 外のワーカは待たれ
+; ないので、遅れたまま次ジョブの ctx を掴む事故を防ぐ）
+@dragster.pool.ack = internal global [64 x i64] zeroinitializer, align 64
 @dragster.pool.env.name = private unnamed_addr constant [17 x i8] c"DRAGSTER_THREADS\00"
 
 declare i32 @pthread_mutex_lock(ptr)
@@ -7003,6 +7237,7 @@ entry:
   store atomic i32 0, ptr @dragster.pool.sleeping release, align 4
   store i32 0, ptr @dragster.pool.threads, align 4
   store i32 64, ptr @dragster.pool.threads.cap, align 4
+  call void @llvm.memset.p0.i64(ptr @dragster.pool.ack, i8 0, i64 512, i1 false)
   ret void
 }
 
@@ -7080,6 +7315,10 @@ clamp:
   %need = icmp sgt i32 %desired, %cur
   br i1 %need, label %expand, label %done
 expand:
+  ; 新規ワーカには「作成時点の世代」を渡す。0 から始めると
+  ; 過去のジョブを新規と誤認して終わった ctx を再実行し、
+  ; 起動時に現在世代を読むと公開直後のジョブを取りこぼす。
+  %gen.snap = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %start0 = call i32 @llvm.smax.i32(i32 %cur, i32 1)
   br label %create.header
 create.header:
@@ -7088,7 +7327,11 @@ create.header:
   br i1 %more, label %create.body, label %create.done
 create.body:
   %tid64 = zext i32 %tid to i64
-  %arg = inttoptr i64 %tid64 to ptr
+  %ack.ptr = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %gen.snap, ptr %ack.ptr release, align 8
+  %gen.hi = shl i64 %gen.snap, 32
+  %arg64 = or i64 %tid64, %gen.hi
+  %arg = inttoptr i64 %arg64 to ptr
   %create.r = call i32 @pthread_create(ptr %th, ptr null, ptr @dragster.pool.worker, ptr %arg)
   %created = icmp eq i32 %create.r, 0
   br i1 %created, label %create.ok, label %create.fail
@@ -7123,12 +7366,16 @@ done.actual:
 ; broadcast する。fence は起こし忘れ（Dekker型）防止に必須。
 define internal ptr @dragster.pool.worker(ptr %arg) {
 entry:
-  %tid64 = ptrtoint ptr %arg to i64
-  %tid = trunc i64 %tid64 to i32
+  %arg64 = ptrtoint ptr %arg to i64
+  %tid = trunc i64 %arg64 to i32
+  %tid64 = zext i32 %tid to i64
+  ; 作成時点の世代（ensure が arg 上位32bit に詰めた）を
+  ; 「見た」ことにして始める
+  %gen.entry = lshr i64 %arg64, 32
   %spin.t.entry = call i64 @llvm.readcyclecounter()
   br label %spin
 spin:
-  %seen = phi i64 [ 0, %entry ], [ %seen, %spin.next ], [ %work.gen, %after ]
+  %seen = phi i64 [ %gen.entry, %entry ], [ %seen, %spin.next ], [ %work.gen, %after ]
   %spin.start = phi i64 [ %spin.t.entry, %entry ], [ %spin.start, %spin.next ], [ %spin.t.after, %after ]
   %gen = load atomic i64, ptr @dragster.pool.generation acquire, align 8
   %changed = icmp ne i64 %gen, %seen
@@ -7171,6 +7418,8 @@ maybe.work:
   %mine = icmp slt i32 %tid, %active
   br i1 %mine, label %grab, label %skip
 skip:
+  %ack.ptr.skip = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %work.gen, ptr %ack.ptr.skip release, align 8
   br label %sleep.lock
 grab:
   %fn = load ptr, ptr @dragster.pool.job.fn, align 8
@@ -7189,6 +7438,8 @@ signal:
   %unlock2.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
   br label %after
 after:
+  %ack.ptr.after = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %tid64
+  store atomic i64 %work.gen, ptr %ack.ptr.after release, align 8
   %spin.t.after = call i64 @llvm.readcyclecounter()
   br label %spin
 }
@@ -7205,6 +7456,30 @@ trap:
   call void @abort()
   unreachable
 publish:
+  ; 前世代を全ワーカが見終わるまで待つ。active 外だった
+  ; ワーカが遅れて起き、終わったジョブの ctx を掴むのを防ぐ
+  %gen.prev = load atomic i64, ptr @dragster.pool.generation acquire, align 8
+  %pool.n = load i32, ptr @dragster.pool.threads, align 4
+  br label %ack.header
+ack.header:
+  %ack.tid = phi i32 [ 1, %publish ], [ %ack.next, %ack.next.blk ]
+  %ack.more = icmp slt i32 %ack.tid, %pool.n
+  br i1 %ack.more, label %ack.body, label %publish.go
+ack.body:
+  %ack.tid64 = zext i32 %ack.tid to i64
+  %ack.ptr = getelementptr inbounds [64 x i64], ptr @dragster.pool.ack, i64 0, i64 %ack.tid64
+  br label %ack.spin
+ack.spin:
+  %ack.gen = load atomic i64, ptr %ack.ptr acquire, align 8
+  %ack.done = icmp uge i64 %ack.gen, %gen.prev
+  br i1 %ack.done, label %ack.next.blk, label %ack.pause
+ack.pause:
+  call void @llvm.x86.sse2.pause()
+  br label %ack.spin
+ack.next.blk:
+  %ack.next = add i32 %ack.tid, 1
+  br label %ack.header
+publish.go:
   store ptr %fn, ptr @dragster.pool.job.fn, align 8
   store ptr %ctx, ptr @dragster.pool.job.ctx, align 8
   store i64 %size, ptr @dragster.pool.job.ctx.size, align 8
@@ -7265,6 +7540,57 @@ finish:
   ret void
 }
 '''.strip("\n").replace("SPIN_CYCLES", str(Codegen.POOL_SPIN_CYCLES))
+        if not check:
+            return pool
+        # --check 版だけ: 警告済みフラグと書式を足し、ensure の出口で
+        # 使うスレッド数とアフィニティCPU数を比べる。待機の仕組み
+        # （スピン・cond・fence）には触らない。
+        pool = pool.replace(
+            "@dragster.pool.env.name =",
+            "@dragster.pool.warned = internal global i32 0\n"
+            "@dragster.pool.warn.fmt = private unnamed_addr constant "
+            "[178 x i8] c\"dragster check warning: @parallel uses %d "
+            "threads but only %d CPU(s) are available (affinity); "
+            "oversubscription can be extremely slow. Set "
+            "DRAGSTER_THREADS to leave cores free.\\0A\\00\"\n"
+            "@dragster.pool.env.name =", 1)
+        pool = pool.replace(
+            "declare i64 @sysconf(i64)",
+            "declare i64 @sysconf(i64)\n"
+            "declare i32 @snprintf(ptr, i64, ptr, ...)", 1)
+        pool = pool.replace(
+            "  store i32 64, ptr @dragster.pool.threads.cap, align 4\n"
+            "  ret void\n}\n\n; アフィニティ",
+            "  store i32 64, ptr @dragster.pool.threads.cap, align 4\n"
+            "  store i32 0, ptr @dragster.pool.warned, align 4\n"
+            "  ret void\n}\n\n; アフィニティ", 1)
+        old_exit = """done.actual:
+  %result = phi i32 [ %desired, %done ], [ %actual, %create.done ]
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret i32 %result
+}"""
+        new_exit = """done.actual:
+  %result = phi i32 [ %desired, %done ], [ %actual, %create.done ]
+  %warned = load i32, ptr @dragster.pool.warned, align 4
+  %already = icmp ne i32 %warned, 0
+  br i1 %already, label %unlock.ret, label %check.cores
+check.cores:
+  %cores = call i32 @dragster.pool.cpu.count()
+  %over = icmp sgt i32 %result, %cores
+  br i1 %over, label %warn, label %unlock.ret
+warn:
+  store i32 1, ptr @dragster.pool.warned, align 4
+  %warn.buf = alloca [256 x i8], align 1
+  %warn.len = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %warn.buf, i64 256, ptr @dragster.pool.warn.fmt, i32 %result, i32 %cores)
+  %warn.len64 = sext i32 %warn.len to i64
+  %warn.r = call i64 @write(i32 2, ptr %warn.buf, i64 %warn.len64)
+  br label %unlock.ret
+unlock.ret:
+  %unlock.r = call i32 @pthread_mutex_unlock(ptr @dragster.pool.mutex)
+  ret i32 %result
+}"""
+        assert pool.count(old_exit) == 1
+        return pool.replace(old_exit, new_exit, 1)
 
 
     # ----- alias scope候補の事前収集 -----
@@ -7412,6 +7738,9 @@ finish:
         is_kernel = any(a == "kernel" for a, *_ in anns)
         group_size = next((int(arg) for a, arg, *_ in anns
                            if a == "group"), None)
+        self.in_kernel = is_kernel
+        self.kernel_group_size = group_size
+        self.local_arrays = {}
         kernel_ptr_params = []
 
         param_strs = []
@@ -7756,7 +8085,7 @@ finish:
             out.append("}")
         if self.used_parallel:
             out.append("")
-            pool = self.pool_runtime()
+            pool = self.pool_runtime(check=self.check)
             tattrs = " ".join(self.target_attrs())
             if tattrs:
                 # プール関数の define 行末 " {" の前に属性を挿入
@@ -8499,6 +8828,7 @@ def _parse_driver_args(args):
             "llvm_version": None, "target_triple": None,
             "cxx": None, "cc": None,
             "tune": False, "cache_dir": None, "verbose": False,
+            "hsaco": False,
             "extra_flags": []}
     tune_values = {}
     inputs = []
@@ -8522,6 +8852,8 @@ def _parse_driver_args(args):
             out = value("-o")
         elif a == "--check":
             opts["check"] = True
+        elif a == "--hsaco":
+            opts["hsaco"] = True
         elif a in ("-v", "--verbose"):
             opts["verbose"] = True
         elif a.startswith("--simd-bits"):
@@ -8591,6 +8923,67 @@ def _parse_driver_args(args):
     return out, inputs, opts, tune_values
 
 
+def _driver_build_hsaco(plan, out, opts, tune_values):
+    """--hsaco: .dsr から .hsaco まで1コマンドで作る。
+
+    既定は amdgcn-amd-amdhsa / gfx1201。--target-triple /
+    --target-cpu で変えられる。private segment（scratch）が
+    残っていたら警告する（ローカル配列がレジスタに載らな
+    かった合図）。
+    """
+    if len(plan["dsr_paths"]) != 1 or plan["native_paths"]:
+        raise DriverError(
+            "--hsaco needs exactly one .dsr input")
+    if opts["check"] or opts["tune"]:
+        raise DriverError("--hsaco cannot be combined with "
+                          "--check / --tune")
+    triple = opts.get("target_triple") or "amdgcn-amd-amdhsa"
+    cpu = opts.get("target_cpu") or "gfx1201"
+    clang, version = _find_clang(cxx=False)
+    llvm_version = opts.get("llvm_version") or version
+    if llvm_version > version:
+        raise DriverError(
+            f"--llvm-version={llvm_version} is newer than clang "
+            f"{version}")
+    path = plan["dsr_paths"][0]
+    fns, declared = plan["programs"][path]
+    values = {k: v for k, v in tune_values.items() if k in declared}
+    try:
+        cg = Codegen(
+            fns, simd_bits=opts.get("simd_bits") or 512,
+            target_cpu=cpu,
+            target_features=opts.get("target_features"),
+            tune_values=values, llvm_version=llvm_version,
+            target_triple=triple)
+        ir = cg.generate()
+    except (SyntaxError, ValueError) as e:
+        raise DriverError(f"{path}: error: {e}") from e
+    for w in sorted(getattr(cg, "warnings", ())):
+        print(f"warning: {w}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="dragster-hsaco-") as work:
+        ll_path = os.path.join(work, "kernel.ll")
+        with open(ll_path, "w") as f:
+            f.write(ir)
+        asm_path = os.path.join(work, "kernel.s")
+        _run_driver_cmd(
+            [clang, "-O2", "-target", triple, f"-mcpu={cpu}",
+             "-nogpulib", "-S", ll_path, "-o", asm_path],
+            opts.get("verbose"))
+        with open(asm_path) as f:
+            asm = f.read()
+        scratch = [int(m) for m in re.findall(
+            r"private_segment_fixed_size\s+(\d+)", asm)]
+        if scratch and max(scratch) > 0:
+            print(f"warning: kernel uses {max(scratch)} bytes of "
+                  "scratch (private segment); local arrays did "
+                  "not stay in registers", file=sys.stderr)
+        _run_driver_cmd(
+            [clang, "-O2", "-target", triple, f"-mcpu={cpu}",
+             "-nogpulib", "-shared", ll_path, "-o", out],
+            opts.get("verbose"))
+    return out
+
+
 def driver_main(args):
     try:
         out, inputs, opts, tune_values = _parse_driver_args(args)
@@ -8605,6 +8998,11 @@ def driver_main(args):
                 raise DriverError(
                     f"@tune {k}={v} is not in candidates "
                     f"{plan['knobs'][k]}")
+        if opts.get("hsaco"):
+            out = _driver_build_hsaco(plan, out, opts, tune_values)
+            print(f"{', '.join(os.path.basename(p) for p in inputs)}"
+                  f" -> {out}")
+            return
         compilers = _driver_compilers(plan, opts)
         if opts["tune"]:
             tune_values, opts = _driver_tune(
@@ -8632,12 +9030,15 @@ def _dragster_version():
 
 _USAGE = """\
 usage: dragster -o OUT FILE...   build an executable (.dsr/.cpp/.c)
+       dragster --hsaco -o OUT.hsaco IN.dsr
+                                 build an AMD GPU code object
        dragster IN.dsr OUT.ll    emit LLVM IR only
        dragster --version        print the Dragster version
        dragster --help           print this help
 
 options:
   --check                    check premises at run time
+  --hsaco                    build .hsaco (default gfx1201)
   --tune                     measure @tune candidates, then build
   --tune NAME=VALUE          pin a @tune knob to a value
   --simd-bits=N              SIMD width for vec<T> (default 512)
@@ -8662,8 +9063,9 @@ def main():
     if args in (["--help"], ["-h"]):
         print(_USAGE)
         return
-    if any(a == "-o" or (a.startswith("-o") and len(a) > 2)
-           for a in args):
+    if "--hsaco" in args or any(
+            a == "-o" or (a.startswith("-o") and len(a) > 2)
+            for a in args):
         driver_main(args)
         return
     simd_bits = 512

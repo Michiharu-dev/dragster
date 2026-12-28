@@ -1,0 +1,35 @@
+// BoardMix gate の packed 版: 1人が k を2個 / 4個受け持ち、
+// vec<f16,2> / vec<f16,4> の積和（v_pk_fma_f16）で回す。
+// 起動は gate2 が grid=81, group=160 / gate4 が grid=81, group=80。
+// 生成: dragster --hsaco -o gpu_gate_packed.hsaco examples/gpu_gate_packed.dsr
+
+@kernel
+@group(160)
+fn gate2(u: ptr<f16>, v: ptr<f16>, m: ptr<f16>, b: ptr<f16>, y: ptr<f16, mut>) -> void {
+    i = group_id(0)
+    k = local_id(0) * 2
+    r = i * 320 + k
+    acc = vload2(b, r)
+    for j in 0..81 {
+        mv: vec<f16, 2> = m[i * 81 + j]
+        acc = fma(mv, vload2(v, j * 320 + k), acc)
+    }
+    cu = min(max(vload2(u, r), f16(-128.0)), f16(128.0))
+    ca = min(max(acc, f16(-128.0)), f16(128.0))
+    vstore(y, r, cu * ca)
+}
+@kernel
+@group(80)
+fn gate4(u: ptr<f16>, v: ptr<f16>, m: ptr<f16>, b: ptr<f16>, y: ptr<f16, mut>) -> void {
+    i = group_id(0)
+    k = local_id(0) * 4
+    r = i * 320 + k
+    acc = vload4(b, r)
+    for j in 0..81 {
+        mv: vec<f16, 4> = m[i * 81 + j]
+        acc = fma(mv, vload4(v, j * 320 + k), acc)
+    }
+    cu = min(max(vload4(u, r), f16(-128.0)), f16(128.0))
+    ca = min(max(acc, f16(-128.0)), f16(128.0))
+    vstore(y, r, cu * ca)
+}

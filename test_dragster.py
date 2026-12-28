@@ -835,6 +835,35 @@ fn fill_par(a: ptr<f32, noalias, nonnull, align=64, mut>,
                     else:
                         print(f"ok: --check aborts on {mode}: "
                               f"{(r.stdout + r.stderr).strip()}")
+                # 1コア1スレッド前提の検査: taskset で1コアに絞って
+                # DRAGSTER_THREADS=2 なら警告が一度だけ出て、処理は
+                # 止まらない。スレッド数が足りていれば警告は出ない。
+                if shutil.which("taskset"):
+                    over_env = dict(os.environ, DRAGSTER_THREADS="2")
+                    r = subprocess.run(
+                        ["taskset", "-c", "0", exe],
+                        capture_output=True, text=True, env=over_env,
+                        timeout=60)
+                    # fork 子でも一度出るので回数は1以上でよい
+                    if r.returncode != 0 or r.stderr.count(
+                            "dragster check warning") < 1:
+                        FAILED.append("parallel oversubscription warning")
+                        print(f"FAIL oversubscription warning "
+                              f"rc={r.returncode} err={r.stderr}")
+                    else:
+                        print("ok: --check warns once on oversubscription")
+                    ok_env = dict(os.environ, DRAGSTER_THREADS="1")
+                    r = subprocess.run(
+                        ["taskset", "-c", "0", exe],
+                        capture_output=True, text=True, env=ok_env,
+                        timeout=60)
+                    if r.returncode != 0 or "dragster check warning" in (
+                            r.stdout + r.stderr):
+                        FAILED.append("parallel no-warning when threads fit")
+                        print(f"FAIL no-warning rc={r.returncode} "
+                              f"err={r.stderr}")
+                    else:
+                        print("ok: --check silent when threads fit cores")
 
 
 # --- @parallel プールのスピン上限は時間（TSCサイクル）で数える ---
@@ -909,6 +938,174 @@ if (re.search(r"%i\.next\d* = add nsw i32", _ivf)
     print("ok: loop IV increment has nuw only when the start is >= 0")
 else:
     FAILED.append("loop IV nuw")
+
+# --- 複合代入: 負数 += に nuw を付けず、範囲型の前提を張り直さない ---
+_comp_ir = compile_src("""
+fn f(x: int<0..100>, d: i32) -> i32 {
+    x += d
+    if x < 0 { return 1 }
+    return 0
+}
+fn g(x: i32, d: int<-100..0>) -> i32 {
+    x += d
+    if x < 0 { return 1 }
+    return 0
+}
+""")
+def _no_assume_after_add(ir):
+    # 関数ごとに、+= の add より後ろに llvm.assume が無いこと
+    # （引数の範囲型による関数入口の assume は数えない）
+    for fn in ir.split("define ")[1:]:
+        body = fn.split("\n}")[0]
+        pos = body.find(" = add ")
+        if pos < 0 or "call void @llvm.assume" in body[pos:]:
+            return False
+    return True
+if "add nuw" not in _comp_ir and _no_assume_after_add(_comp_ir):
+    print("ok: compound += of a negative has no nuw and does not "
+          "re-assert the declared range")
+else:
+    FAILED.append("compound negative +=")
+    print("FAIL compound += negative (nuw / range assume)")
+
+# --- a と a2 のような接頭辞関係の変数を同じループで更新 ---
+_prefix_ir = compile_src("""
+fn f() -> i32 {
+    a = 0
+    a2 = 100
+    for i in 0..10 {
+        a += 1
+        a2 += 2
+    }
+    return a * 1000 + a2
+}
+fn g() -> i32 {
+    a = 0
+    a2 = 100
+    while a < 10 {
+        a += 1
+        a2 += 2
+    }
+    return a * 1000 + a2
+}
+""")
+if ("%NEXT_" not in _prefix_ir
+        and not re.search(r"%arith\d+2\b", _prefix_ir)):
+    print("ok: prefix-related variables (a / a2) survive loop phi "
+          "placeholder substitution")
+else:
+    FAILED.append("prefix variable phi")
+    print("FAIL a/a2 loop phi placeholder substitution")
+
+# --- @parallel(N) の N を変えて交互に回しても壊れない ---
+# 拡張で作られたワーカが過去ジョブを再実行しないことと、
+# active 外で遅れたワーカが次ジョブの ctx を掴まないこと。
+_alt_ir = compile_src("""
+fn f() -> i32 {
+    static buf: array<i32, 64>
+    for r in 0..300 {
+        @parallel(2)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(4)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(3)
+        for i in 0..64 { buf[i] += 1 }
+        @parallel(4)
+        for i in 0..64 { buf[i] += 1 }
+    }
+    return buf[0] + buf[63]
+}
+""")
+if ("@dragster.pool.ack" in _alt_ir
+        and "%gen.snap" in _alt_ir):
+    print("ok: @parallel pool workers carry creation generation "
+          "and ack before the next job is published")
+else:
+    FAILED.append("parallel alternating N")
+    print("FAIL @parallel alternating-N pool protocol")
+
+# --- 2026-12-28 バグ報告8件の回帰 ---
+_nan_ir = compile_src("""
+fn isnan(x: f32) -> i32 { if x != x { return 1 } return 0 }
+""")
+_clamp_ir = compile_src("""
+fn f(x: u32) -> u8 { return clamp_u8(x) }
+fn g(v: vec<u32, 8>) -> vec<u8, 8> { return clamp_u8(v) }
+fn h(v: vec<u32, 8>) -> u32 { return hsum(v) }
+""")
+_ok8 = ("fcmp une" in _nan_ir
+        and "llvm.smax.i64" in _clamp_ir
+        and "llvm.umin" in _clamp_ir
+        and "call i32 @llvm.vector.reduce.add" in _clamp_ir
+        and "call u32" not in _clamp_ir)
+for _src8 in (
+        "fn main() -> i32 { y: i32 = 5\n y += 1.9\n return y }",
+        "fn main() -> i32 { a: u8 = 1\n b: i32 = 300\n"
+        " swap(a, b)\n return a }"):
+    try:
+        compile_src(_src8)
+        _ok8 = False
+    except Exception:
+        pass
+for _src8 in (
+        "fn main() -> i32 { static buf: array<u8, 64>\n"
+        " for i in 0..64 { buf[i] = 3 }\n sum: u8 = 0\n"
+        " @acc(4)\n for i in 0..64 { sum += buf[i] }\n"
+        " return sum }",
+        "fn f(n: int<0..9>) -> i32 { static buf: array<u8, 64>\n"
+        " @parallel(2)\n for i in 0..64 { x: u8 = n\n"
+        " buf[i] = x }\n return buf[0] }\n"
+        "fn main() -> i32 { return f(3) }"):
+    try:
+        compile_src(_src8)
+    except Exception:
+        _ok8 = False
+_arr_ir = compile_src("""
+fn main() -> i32 { static buf: array<int<0..9>, 4>
+    buf[0] = 300
+    return buf[0] }
+""", check=True)
+_ok8 = _ok8 and "dragster check failed" in _arr_ir
+if _ok8:
+    print("ok: NaN !=, clamp_u8(u32), compound float, swap types, "
+          "--check array range store, hsum u32, @acc u8, "
+          "@parallel capture range")
+else:
+    FAILED.append("2026-12-28 bug report 8")
+    print("FAIL 2026-12-28 bug report 8 regressions")
+
+# --- --check の範囲検査漏れ（複合代入・++・swap）---
+_okc = True
+for _srcc in (
+        "fn main() -> i32 { x: int<0..9> = 5\n x += 300\n"
+        " return x }",
+        "fn main() -> i32 { x: int<0..9> = 9\n x++\n return x }",
+        "fn main() -> i32 { a: int<0..9> = 5\n b: i32 = 300\n"
+        " swap(a, b)\n return a }"):
+    _okc = _okc and "dragster check failed" in compile_src(
+        _srcc, check=True)
+if _okc:
+    print("ok: --check range on compound/++/swap")
+else:
+    FAILED.append("--check range compound/inc/swap")
+    print("FAIL --check range compound/inc/swap")
+
+# --- clamp_* は float 入力を黙って変換しない（GUIDE 明記）---
+_okf = True
+for _srcf in ("fn main() -> i32 { return clamp_u8(300.9) }",
+              "fn f(v: vec<f32, 4>) -> vec<u8, 4> {"
+              " return clamp_u8(v) }\n"
+              "fn main() -> i32 { return 0 }"):
+    try:
+        compile_src(_srcf)
+        _okf = False
+    except Exception:
+        pass
+if _okf:
+    print("ok: clamp_* rejects float input")
+else:
+    FAILED.append("clamp float input")
+    print("FAIL clamp float input")
 
 # --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
 _lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
