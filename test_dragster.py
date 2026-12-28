@@ -1024,6 +1024,56 @@ else:
     FAILED.append("parallel alternating N")
     print("FAIL @parallel alternating-N pool protocol")
 
+# --- 2026-12-28 バグ報告8件の回帰 ---
+_nan_ir = compile_src("""
+fn isnan(x: f32) -> i32 { if x != x { return 1 } return 0 }
+""")
+_clamp_ir = compile_src("""
+fn f(x: u32) -> u8 { return clamp_u8(x) }
+fn g(v: vec<u32, 8>) -> vec<u8, 8> { return clamp_u8(v) }
+fn h(v: vec<u32, 8>) -> u32 { return hsum(v) }
+""")
+_ok8 = ("fcmp une" in _nan_ir
+        and "llvm.smax.i64" in _clamp_ir
+        and "llvm.umin" in _clamp_ir
+        and "call i32 @llvm.vector.reduce.add" in _clamp_ir
+        and "call u32" not in _clamp_ir)
+for _src8 in (
+        "fn main() -> i32 { y: i32 = 5\n y += 1.9\n return y }",
+        "fn main() -> i32 { a: u8 = 1\n b: i32 = 300\n"
+        " swap(a, b)\n return a }"):
+    try:
+        compile_src(_src8)
+        _ok8 = False
+    except Exception:
+        pass
+for _src8 in (
+        "fn main() -> i32 { static buf: array<u8, 64>\n"
+        " for i in 0..64 { buf[i] = 3 }\n sum: u8 = 0\n"
+        " @acc(4)\n for i in 0..64 { sum += buf[i] }\n"
+        " return sum }",
+        "fn f(n: int<0..9>) -> i32 { static buf: array<u8, 64>\n"
+        " @parallel(2)\n for i in 0..64 { x: u8 = n\n"
+        " buf[i] = x }\n return buf[0] }\n"
+        "fn main() -> i32 { return f(3) }"):
+    try:
+        compile_src(_src8)
+    except Exception:
+        _ok8 = False
+_arr_ir = compile_src("""
+fn main() -> i32 { static buf: array<int<0..9>, 4>
+    buf[0] = 300
+    return buf[0] }
+""", check=True)
+_ok8 = _ok8 and "dragster check failed" in _arr_ir
+if _ok8:
+    print("ok: NaN !=, clamp_u8(u32), compound float, swap types, "
+          "--check array range store, hsum u32, @acc u8, "
+          "@parallel capture range")
+else:
+    FAILED.append("2026-12-28 bug report 8")
+    print("FAIL 2026-12-28 bug report 8 regressions")
+
 # --- 同じ入力なら同じIR（PYTHONHASHSEED に依らない）---
 _lev2 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "examples", "lev2.dsr")

@@ -3849,7 +3849,7 @@ class Codegen:
             elem = vec_parts(k)[0] if is_vec(k) else k
             res_kind = f"vec:i1:{vec_parts(k)[1]}" if is_vec(k) else "i1"
             if elem in ("float", "double"):
-                pred = {"==": "oeq", "!=": "one", "<": "olt", ">": "ogt",
+                pred = {"==": "oeq", "!=": "une", "<": "olt", ">": "ogt",
                         "<=": "ole", ">=": "oge"}[oper]
                 self.cur.emit(f"  {r} = fcmp{self.fm()} {pred} "
                               f"{llvm_of_kind(k)} {a[0]}, {b[0]}")
@@ -4090,7 +4090,10 @@ class Codegen:
             work = self.coerce(v, f"vec:i32:{n}")
         k = work[1]
         ty = llvm_of_kind(k)
-        for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
+        # u32 レーンを符号付きで挟むと大きな値が負に見えて0になる
+        pairs = (("llvm.umin", hi),) if elem == "u32" else \
+            (("llvm.smax", lo), ("llvm.smin", hi))
+        for intr, bound in pairs:
             self.declare(f"declare {ty} @{intr}.{intrinsic_suffix(k)}"
                          f"({ty}, {ty})")
             bound_v = self.coerce((str(bound), "const", None), k)
@@ -4103,15 +4106,15 @@ class Codegen:
     def _clamp_scalar(self, v, target):
         lo, hi = {"i8": (-128, 127), "u8": (0, 255),
                   "i16": (-32768, 32767)}[target]
-        work = self.coerce(v, "i32") if v[1] != "const" else v
+        work = self.coerce(v, "i64") if v[1] != "const" else v
         if work[1] == "const":
             return (str(max(lo, min(hi, int(work[0])))), target, None)
         for intr, bound in (("llvm.smax", lo), ("llvm.smin", hi)):
-            self.declare(f"declare i32 @{intr}.i32(i32, i32)")
+            self.declare(f"declare i64 @{intr}.i64(i64, i64)")
             r = self.fresh("clamp")
-            self.cur.emit(f"  {r} = call i32 @{intr}.i32"
-                          f"(i32 {work[0]}, i32 {bound})")
-            work = (r, "i32", None)
+            self.cur.emit(f"  {r} = call i64 @{intr}.i64"
+                          f"(i64 {work[0]}, i64 {bound})")
+            work = (r, "i64", None)
         return self.coerce(work, target)
 
     def gen_int_dot(self, name, node):
@@ -4738,9 +4741,10 @@ class Codegen:
                     ("smin" if is_signed(elem) else "umin"),
                     "hmax": "llvm.vector.reduce." +
                     ("smax" if is_signed(elem) else "umax")}[name]
-            self.declare(f"declare {elem} @{intr}.{intrinsic_suffix(v[1])}({ty})")
+            lty = llvm_of_kind(elem)
+            self.declare(f"declare {lty} @{intr}.{intrinsic_suffix(v[1])}({ty})")
             r = self.fresh(name)
-            self.cur.emit(f"  {r} = call {elem} @{intr}.{intrinsic_suffix(v[1])}"
+            self.cur.emit(f"  {r} = call {lty} @{intr}.{intrinsic_suffix(v[1])}"
                           f"({ty} {v[0]})")
             return (r, elem, None)
         if name == "vload" or re.fullmatch(r"vload\d+", name):
@@ -5361,6 +5365,10 @@ class Codegen:
                 val = self.coerce_checked(
                     self.gen_expr(s.args[1]), elem, s.args[1], elem_ty,
                     "store to array/pointer element")
+            if elem_ty is not None and elem_ty.kind == "int":
+                self.trust_range(val[0], elem_ty.lo, elem_ty.hi,
+                                 f"store to {self._expr_name(s.args[0])} "
+                                 f"element in {self.fn_name}")
             align = self.align_of_kind(elem)
             sc, na = self.alias_meta(scope)
             self.cur.emit(
@@ -5372,6 +5380,15 @@ class Codegen:
             lhs, rhs = s.args
             cur_val = self.gen_expr(lhs)
             rhs_val = self.gen_expr(rhs)
+            _ce = vec_parts(cur_val[1])[0] if is_vec(cur_val[1]) \
+                else cur_val[1]
+            _re = vec_parts(rhs_val[1])[0] if is_vec(rhs_val[1]) \
+                else rhs_val[1]
+            if _ce in INT_KINDS and _re in ("half", "float", "double",
+                                             "fconst"):
+                raise ValueError(
+                    f"implicit float -> {_ce} conversion in compound "
+                    f"assignment; use an explicit cast {_ce}(x) etc.")
             result = self.gen_binop_values(s.value, cur_val, rhs_val,
                                            lhs, rhs)
             if lhs.op == "var":
@@ -5405,6 +5422,12 @@ class Codegen:
             else:
                 addr, elem, scope = self.gen_addr(lhs, write=True)
                 result = self.coerce(result, elem)
+                _ety = getattr(self, "_addr_elem_ty", None)
+                if _ety is not None and _ety.kind == "int":
+                    self.trust_range(
+                        result[0], _ety.lo, _ety.hi,
+                        f"store to {self._expr_name(lhs)} element "
+                        f"in {self.fn_name}")
                 align = self.align_of_kind(elem)
                 sc, na = self.alias_meta(scope)
                 self.cur.emit(
@@ -5415,11 +5438,8 @@ class Codegen:
         if s.op == "swap":
             a, b = s.value
             va, vb = self.env[a], self.env[b]
-            if (is_ptr_kind(va[1]) or is_ptr_kind(vb[1])
-                    or is_struct_kind(va[1])
-                    or is_struct_kind(vb[1])
-                    or is_vec(va[1]) or is_vec(vb[1])) \
-                    and va[1] != vb[1]:
+            if va[1] != vb[1] and "const" not in (va[1], vb[1]) \
+                    and "fconst" not in (va[1], vb[1]):
                 if is_ptr_kind(va[1]) and is_ptr_kind(vb[1]):
                     raise self._ptr_mismatch(
                         vb[1], va[1], f"swap({a}, {b})")
@@ -5938,8 +5958,8 @@ class Codegen:
             if len(level) % 2:
                 nxt.append(level[-1])
             level = nxt
-        self.gen_block([Node("assign", [level[0]], acc,
-                             line=s.line, file=s.file)])
+        _sum = self.gen_expr(level[0])
+        self.env[acc] = self.coerce(_sum, acc_kind)
         # 一時変数・部分和は外に持ち出さない
         for name in [lo_t, end_t, trip_t, main_t, k_t] + parts:
             self.env.pop(name, None)
@@ -6667,6 +6687,9 @@ class Codegen:
             "scope_parents": {k: set(v) for k, v
                               in self.scope_parents.items()},
             "fast_math": self.fast_math, "fn_name": self.fn_name,
+            "var_types": {n: self.var_types[n]
+                          for n, *_ in captures
+                          if n in self.var_types},
         })
         self.declare("declare ptr @llvm.stacksave.p0()")
         self.declare("declare void @llvm.stackrestore.p0(ptr)")
@@ -6806,7 +6829,7 @@ class Codegen:
         self.scope_names = job["scope_names"]
         self.ret_kind = "void"
         self.ret_type = Type("void")
-        self.var_types = {}
+        self.var_types = dict(job.get("var_types", {}))
         self.fast_math = job["fast_math"]
         self.in_parallel_worker = True
         try:
