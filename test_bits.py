@@ -2,7 +2,8 @@
 """ビット演算組み込みのテスト（将棋エンジンのビットボード・指し手生成向け）。
 
 - popcnt / ctlz / cttz / bswap / bitrev（u64 と整数 vec）、pext / pdep、
-  bmaskN（u64 -> vec<i1,N>、vmask の逆）の IR と引数個数エラー
+  bmaskN（u64 -> vec<i1,N>、vmask の逆）の IR と引数個数エラー、
+  スカラー float の暗黙変換エラー（fptoui 素通しの回帰）
 - pext / pdep は bmi2 なしの --target-features で同じ結果のループに切り替わる
 - bitrev は gfni があれば xmm 経由（pshufb + gf2p8affineqb）、無ければ
   LLVM の bitreverse.i64
@@ -131,6 +132,40 @@ fn f(x: u64) -> i32 {
     return 0
 }
 """)
+# スカラー float は fptoui が黙って挟まっていた（負値・NaN では
+# poison）。float vec は既にエラーだったのにスカラーだけ通っていた。
+# 浮動小数点->整数の暗黙変換はエラーという言語規則に揃える。
+# 整数の小さい型は従来通り暗黙拡張で通る（符号付きは符号拡張）。
+for _name, _call, _decl in (
+    ("popcnt float", "popcnt(x)", "x: f32"),
+    ("ctlz float", "ctlz(x)", "x: f64"),
+    ("cttz float", "cttz(x)", "x: f32"),
+    ("bswap float", "bswap(x)", "x: f32"),
+    ("bitrev float", "bitrev(x)", "x: f64"),
+    ("pext float value", "pext(x, 255)", "x: f32"),
+    ("pdep float mask", "pdep(1, x)", "x: f64"),
+    ("bmask16 float", "bmask16(x)", "x: f32"),
+    ("popcnt float literal", "popcnt(1.5)", "x: i32"),
+):
+    expect_error(_name, f"""
+fn f({_decl}) -> i32 {{
+    y = {_call}
+    return 0 }}
+""")
+expect_error("addcarry float", """
+fn f(x: f32) -> u64 {
+    s: u64 = 0
+    c: u64 = 0
+    (s, c) = addcarry(x, 1, 0)
+    return s
+}
+""")
+check("popcnt(i32) still sign-extends implicitly",
+      "sext i32" in compile_src(
+          "fn f(x: i32) -> i32 { return popcnt(x) }"))
+check("popcnt(u64(x)) explicit float conversion still works",
+      "fptoui" in compile_src(
+          "fn f(x: f32) -> i32 { return popcnt(u64(x)) }"))
 
 # --- VNNI の宣言の形（LLVM 19 以前は入力も <M x i32>） ---
 VNNI = """

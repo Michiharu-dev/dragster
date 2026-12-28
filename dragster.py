@@ -2752,6 +2752,17 @@ class Codegen:
 
     @staticmethod
     def common_kind(k1, k2, promote_i8=True):
+        # void / タプルは値として演算に混ぜられない。ここで止めないと
+        # 複合代入（x += g()）等が elem_bits の KeyError で落ちる。
+        for k in (k1, k2):
+            if k == "void":
+                raise ValueError(
+                    "void value cannot be used in an expression "
+                    "(a void call has no result to combine)")
+            if k in ("pair", "pair_i64"):
+                raise ValueError(
+                    "tuple result (addcarry / vexpand) must be "
+                    "received with tuple assignment: (a, b) = ...")
         if is_ptr_kind(k1) or is_ptr_kind(k2):
             # ptr 同士は要素型が完全一致するときだけ共通型を持つ
             # （三項演算子・比較・min/max 等がここを通る）。
@@ -3314,6 +3325,16 @@ class Codegen:
     def to_bool(self, v):
         if v[1] == "i1":
             return v
+        if v[1] == "void":
+            # 止めないと icmp ne void None, 0 という不正IRが出る
+            # （while / && / || / if / @assume / 三項の条件が全部ここ）。
+            raise ValueError(
+                "void value cannot be a condition "
+                "(a void call has no result to test)")
+        if is_struct_kind(v[1]):
+            raise ValueError(
+                f"struct {self._kind_desc(v[1])} cannot be a "
+                "condition; compare a field instead")
         if is_vec(v[1]):
             # vec をスカラー条件にはできない（全レーンか一部か
             # 曖昧で、従来は不正IRになっていた）。
@@ -3467,6 +3488,14 @@ class Codegen:
                 if -(1 << 31) <= folded < (1 << 31):
                     return (str(folded), "const", None)
             if node.value == "!":
+                if v[1] == "void":
+                    raise ValueError(
+                        "void value cannot be a condition "
+                        "(a void call has no result to test)")
+                if is_struct_kind(v[1]):
+                    raise ValueError(
+                        f"struct {self._kind_desc(v[1])} cannot be "
+                        "a condition; compare a field instead")
                 if v[1] == "i1":
                     r = self.fresh("not")
                     self.cur.emit(f"  {r} = xor i1 {v[0]}, true")
@@ -3889,6 +3918,25 @@ class Codegen:
     # shuffle+拡張の汎用IRで厳密に同じ結果を出すフォールバックにする。
     # target-features 未指定時はビルド機ネイティブ前提（従来の
     # -march=native 運用）として intrinsic を出す。
+    def _u64_arg(self, name, val):
+        """u64 引数の組み込み（popcnt/ctlz/cttz/bswap/bitrev/
+        pext/pdep/bmaskN/addcarry）の引数変換。
+
+        整数は暗黙変換の規則通り（符号付き小整数は符号拡張、
+        符号なしはゼロ拡張）で u64 に広げる。浮動小数点は
+        暗黙変換エラーにする: 素通しすると fptoui が挟まり、
+        負値・NaN・範囲外では poison になる（float vec は
+        _bit_unary_vec 側で既にエラーだったのに、スカラーだけ
+        通っていた）。値変換なら u64(x)、ビット列なら
+        bitcast 経由と明示する。"""
+        if val[1] in ("float", "double", "fconst"):
+            raise ValueError(
+                f"{name} needs u64, got {self._kind_desc(val[1])}; "
+                "implicit float -> u64 conversion is not allowed "
+                "(write u64(x) for value conversion, or bitcast "
+                "for the bit pattern)")
+        return self.coerce(val, "i64")
+
     def _bit_unary_vec(self, name, v):
         """整数 vec のレーンごとのビット演算（cttz/ctlz/popcnt/bswap/
         bitrev）。結果は入力と同じ vec 型（cttz/ctlz はゼロのレーンで
@@ -3917,8 +3965,8 @@ class Codegen:
         BMI2 があれば pext/pdep 1命令。--target-features を明示して
         bmi2 が無い場合は、同じ結果を返すループ（private 関数）に切り
         替える。"""
-        x = self.coerce(self.gen_expr(node.args[0]), "i64")
-        m = self.coerce(self.gen_expr(node.args[1]), "i64")
+        x = self._u64_arg(name, self.gen_expr(node.args[0]))
+        m = self._u64_arg(name, self.gen_expr(node.args[1]))
         r = self.fresh(name)
         if self._has_feature("bmi2"):
             self.declare(f"declare i64 @llvm.x86.bmi.{name}.64(i64, i64)")
@@ -4844,7 +4892,7 @@ class Codegen:
             # vcompress / vexpand / 三項演算子の条件に直接使う）。
             # AVX-512 ではマスクレジスタへの kmov 1命令になる。
             n = int(m_bm.group(1))
-            v = self.coerce(self.gen_expr(node.args[0]), "i64")
+            v = self._u64_arg(name, self.gen_expr(node.args[0]))
             src = v[0]
             if n < 64:
                 src = self.fresh("bmask.trunc")
@@ -4860,7 +4908,7 @@ class Codegen:
             # ctlz(x: u64) -> i32: 先頭ゼロの個数（x=0 なら64）。
             # popcnt(x: u64) -> i32: 立っているビットの数。
             # どちらも結果は 0..64（範囲は infer_range が返す）。
-            v = self.coerce(v0, "i64")
+            v = self._u64_arg(name, v0)
             intr = {"ctlz": "ctlz", "popcnt": "ctpop"}[name]
             if name == "ctlz":
                 self.declare("declare i64 @llvm.ctlz.i64(i64, i1 immarg)")
@@ -4876,7 +4924,7 @@ class Codegen:
         if name in ("bswap", "bitrev"):
             # bswap(x: u64) -> u64: バイト順の反転。
             # bitrev(x: u64) -> u64: ビット順の反転（ビット i がビット 63-i へ）。
-            v = self.coerce(v0, "i64")
+            v = self._u64_arg(name, v0)
             intr = {"bswap": "bswap", "bitrev": "bitreverse"}[name]
             if name == "bitrev" and self._has_feature("gfni"):
                 # スカラーの bitreverse は LLVM だとシフトとマスクの
@@ -4901,7 +4949,7 @@ class Codegen:
             # cttz(x: u64) -> i32: 末尾ゼロの個数。x=0 なら64
             # （is_zero_poison=false。前提で x!=0 と分かっていれば
             #   LLVMが tzcnt に落とす）。
-            v = self.coerce(v0, "i64")
+            v = self._u64_arg(name, v0)
             self.declare("declare i64 @llvm.cttz.i64(i64, i1 immarg)")
             r = self.fresh("cttz")
             self.cur.emit(f"  {r} = call i64 @llvm.cttz.i64(i64 {v[0]}, i1 false)")
@@ -4919,7 +4967,8 @@ class Codegen:
             # i128加算で表現する: LLVMが add/adc のキャリーチェーンに落とす
             # （uadd.with.overflow 2段だとキャリーが値化して setb/or が
             #   依存チェーンに入り、実測で約14%遅かった）
-            a, b, cin = (self.coerce(self.gen_expr(x), "i64") for x in node.args)
+            a, b, cin = (self._u64_arg(name, self.gen_expr(x))
+                         for x in node.args)
             ext = []
             for v in (a, b, cin):
                 r = self.fresh("adc.ext")

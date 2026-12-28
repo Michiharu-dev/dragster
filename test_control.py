@@ -7,7 +7,8 @@
 - 注釈との組み合わせ: while には @unroll と @assume が付く。@simd の
   ループでは break できない。@parallel の本体では continue はよいが、
   本体直下の break はできない（中の入れ子ループの break はよい）
-- エラー: ループの外の break / continue、マスク（vec<i1,N>）への && / ||
+- エラー: ループの外の break / continue、マスク（vec<i1,N>）への && / ||、
+  void 呼び出しを条件に使う形（不正IR・KeyError の回帰）
 - while を含む関数には willreturn を付けない（終わらないかもしれない）
 - 実行時照合（clang++ があれば）: 通常ビルドと --check ビルドの両方
 
@@ -335,6 +336,29 @@ fn f(n: i32) -> i32 {
     return i
 }
 """)
+# void 呼び出しを条件にすると icmp ne void None, 0 という不正IRが
+# 出ていた（while / && / || / @assume / ! の全経路）。行番号付き
+# エラーにする。複合代入の void は KeyError トレースバックだった。
+for _name, _src in (
+    ("void while condition",
+     "fn g() -> void {}\nfn f() -> i32 { while g() { return 1 }\n"
+     "  return 0 }"),
+    ("void && operand",
+     "fn g() -> void {}\nfn f() -> i32 { if g() && 1 { return 1 }\n"
+     "  return 0 }"),
+    ("void || operand",
+     "fn g() -> void {}\nfn f() -> i32 { if 1 || g() { return 1 }\n"
+     "  return 0 }"),
+    ("void @assume",
+     "fn g() -> void {}\nfn f(x: i32) -> i32 { @assume(g())\n"
+     "  return x }"),
+    ("void ! operand",
+     "fn g() -> void {}\nfn f() -> i32 { return !g() ? 1 : 0 }"),
+    ("void compound assignment",
+     "fn g() -> void {}\nfn f() -> i32 { x: i32 = 0\n"
+     "  x += g()\n  return x }"),
+):
+    expect_error(_name, _src, "void")
 
 # --- 実行時照合 ---
 CLANG = shutil.which("clang++")
