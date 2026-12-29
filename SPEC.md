@@ -17,8 +17,9 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
 - 範囲付き整数: `int<0..80>`, `int<0..8>` など。値域からビット幅とオーバーフローなしを推論
 - `u64`: ビット演算用64bit符号なし。`& | ^ ~ << >>`、キャリー付き加算
   `(sum, carry) = addcarry(a, b, carry)`（i128加算としてIR化、add/adcに落ちる）
-- 浮動小数点: `f32` / `f64`。
-  `f32<fast>` / `f64<fast>` は fast-math 前提
+- 浮動小数点: `f16` / `f32` / `f64`。`f16` は LLVM `half`（メモリ上2バイト、
+  読み書き・`f16(x)` / `f32(x)` 変換・`fma` の f16 積和に対応。extern 境界には置けない）。
+  `f16<fast>` / `f32<fast>` / `f64<fast>` は fast-math 前提
   （NaN/Infなし、結合則・再結合OK、丸め自由）。前提のある関数全体の
   浮動小数点演算・比較に LLVM の `fast` フラグが付く。リテラル `1.5`, `1.5e2`, `1.25f`
 - 前提付きポインタ: `ptr<noalias, align=64, nonnull>`（要素はu8）、
@@ -119,13 +120,13 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   片方が NaN なら **NaN でないほうの値を返す**（両方 NaN なら NaN）。
   無限大は通常の大小で扱う。したがって `min(max(x, lo), hi)` の
   合成では x の NaN は消える（lo 側の値になる）
-- `clamp(x, lo, hi)`: NaN を通す浮動小数点 clamp。`f32` と
+- `clamp(x, lo, hi)`: NaN を通す浮動小数点 clamp。`f32` / `f16` と
   その vec 専用（整数・f64 は行番号付きエラー。整数の飽和は
   `clamp_i8` 等）。lo / hi は x と同型か、リテラル・スカラー
   broadcast 等の既存の暗黙変換規則に従う（負のリテラルも相手の
   型に合わせる）。実装は NaN 伝播する `llvm.maximum` /
   `llvm.minimum` の合成で、**x が NaN なら NaN を返す**
-  （lo / hi が NaN の場合も NaN）
+  （lo / hi が NaN の場合も NaN）。CPU・GPU 共通
 - `void`: 戻り値なし関数
 - 構造体（値型）: `struct Point { x: i32, y: i32 }` と定義し、
   型名そのままで使う。リテラルは `Point{1, 2}`（位置指定）/
@@ -357,6 +358,32 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   本番は `llvm.assume`、`--check` では実行時検査。嘘は未定義動作。
   `@acc(N)` と組んで回数が割り切れる場合は端数ループを生成しない。
   `@parallel` と併用不可
+- `@kernel`: GPU カーネルの入口。戻り値は `void` のみで、対象 triple が
+  `amdgcn-amd-amdhsa`（`amdgpu_kernel`）または `nvptx64-nvidia-cuda`
+  （`!nvvm.annotations` の kernel 印）のときだけ使える。CPU 向けに書くと
+  行番号付きエラー。カーネルの `ptr` 引数は大域メモリ `ptr addrspace(1)`
+  として出し、入口で汎用 ptr へ移して通常の読み書き経路を使う。
+  Dragster コードからカーネルは呼べない（ホスト側から起動する）
+- `@group(N)`: `@kernel` と併記する1組（ワークグループ／ブロック）の人数宣言
+  （1..1024）。AMD では `amdgpu-flat-work-group-size="N,N"` と
+  `!reqd_work_group_size !{i32 N, i32 1, i32 1}`、NVIDIA では
+  `maxntidx` として出す
+- GPU 組み込み: `local_id(d)` / `group_id(d)`（d は定数 0/1/2、戻り値 i32）と
+  `barrier()`（組内同期＋ワークグループ範囲のメモリ順序）。CPU 向けでは
+  行番号付きエラー。GPU 関数呼び出しの最適化はまだ無い
+- `wmma(a, b, c)`: 行列専用命令。`vec<f16,8>` ×2 と `vec<f32,8>` から
+  `vec<f32,8>`。gfx1201・wave32 専用で、`@group(N)` の N が32の倍数で
+  ない場合と他の対象では行番号付きエラー
+- `sqrt(x)` / `rsqrt(x)`: f32 の平方根（`llvm.sqrt`）と逆平方根
+  （gfx1201 では `llvm.amdgcn.rsq`、他の対象では行番号付きエラー）
+- vec の定数添字 `t[i]` で1要素読める（i は定数。カーネル内
+  `@unroll(full)` のループ変数は定数として扱う）
+- カーネル内のローカル配列 `array<f32, N>` / `array<f16, N>` /
+  `array<vec<f32,8>, N>` / `array<vec<f16,8>, N>`
+  （初期化なし宣言）。private alloca に置き、`@unroll(full)` で添字が
+  定数化すればレジスタに載る。scratch が残る場合は `--hsaco` が警告する
+- `--hsaco -o OUT.hsaco IN.dsr`: .dsr から .hsaco まで1コマンド
+  （既定 amdgcn-amd-amdhsa / gfx1201）
 - `@parallel` / `@parallel(N)`: forループのマルチスレッド並列実行。
   イテレーション間に依存がないことをプログラマが宣言する前提で、
   チェックはしない（嘘ならデータ競合＝未定義動作）。
@@ -396,7 +423,8 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   エラー（ローカル準備計算と `return` は可）、本体直下の
   `break`/`return` はエラー、他のループの中には置けない、
   既存引数 `part`/`parts` と衝突したらエラー、`@multiple` と
-  併用不可（`@acc`・`@simd` 等とは併用可）、`main` では使えない。host 本体から呼ばれる関数の `static` は
+  併用不可（`@acc`・`@simd` 等とは併用可）、`main` と `@kernel`
+  では使えない。host 本体から呼ばれる関数の `static` は
   thread_local にならない（呼ぶ側スレッドで動くため）
 - プールを眠らせる関数: 既定では何も出さない（既存の
   `@parallel` プログラムの IR は従来と完全に同じ）。
@@ -411,7 +439,7 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   実行中のワーカも終わって待機に戻る時に眠る。次の `@parallel`
   （begin）が要求フラグを下ろして broadcast するので自動的に
   起きる。計算の途中・プール未生成で呼んでも無害。
-  Windows ターゲットでは Dragster 内呼び出しは行番号付き
+  Windows/GPU ターゲットでは Dragster 内呼び出しは行番号付き
   エラー。プールは `.dsr` ごとに別で、2個リンクすると待機
   スレッドも2組になる。眠るのはその `.dsr` のプールだけなので、
   複数リンク時は別々にコンパイルして別々の名前を付ける
@@ -477,7 +505,7 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   つまみは実測対象から外れる。つまみが無ければ既定でビルドする
 - `--export-pool-sleep[=名前]` は IR 生成・ドライバー両モードで
   使える（1ビルドに1個まで。複数 `.dsr` に別名を付けるときは
-  別々にコンパイルする）
+  別々にコンパイルする）。`--hsaco` とは併用不可
 - clang が見つからない・LLVM 18未満・`--llvm-version` が
   ビルド用 clang より新しい場合は、必要な版と対処
   （`DRAGSTER_CLANG` / `DRAGSTER_CLANGXX`）を出したエラーで止まる

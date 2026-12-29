@@ -1,0 +1,26 @@
+@kernel
+@group(64)
+fn k(a: ptr<f16>, b: ptr<f16>, y: ptr<f32, mut>, x: ptr<f32>) -> void {
+    va = vload8(a, 0)
+    vb = vload8(b, 0)
+    vc: vec<f32, 8> = 0.0
+    t = wmma(va, vb, vc)
+    arr: array<f32, 8>
+    @unroll(full)
+    for i in 0..8 { arr[i] = t[i] }
+    s: f32 = 0.0
+    @unroll(full)
+    for i in 0..8 { s += arr[i] }
+    y[local_id(0)] = s + sqrt(x[0]) + rsqrt(x[1])
+}
+@kernel
+@group(32)
+fn k2(y: ptr<f32, mut>, x: ptr<f32>) -> void {
+    rows: array<vec<f32, 8>, 4>
+    @unroll(full)
+    for i in 0..4 { rows[i] = vload8(x, i * 8) }
+    s: f32 = 0.0
+    @unroll(full)
+    for i in 0..4 { s += rows[i][0] }
+    y[local_id(0)] = s
+}

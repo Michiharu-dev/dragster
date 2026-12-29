@@ -4788,21 +4788,27 @@ if shutil.which("clang++"):
 
 
 
-# --- NaN / 無限大 / clamp の実行時テスト ---
+# --- NaN / 無限大 / f16 変換の実行時テスト ---
 # min/max は NaN でないほうを返し、clamp は NaN を通す。
+# f16 変換は 65504 が最大有限値で、それを超えると inf になる。
 _nan_src = """
 fn dmin(a: f32, b: f32) -> f32 { return min(a, b) }
 fn dmax(a: f32, b: f32) -> f32 { return max(a, b) }
 fn dclamp(a: f32) -> f32 { return clamp(a, -128.0, 128.0) }
+fn dclamp16(a: f32) -> f32 {
+    return f32(clamp(f16(a), -128.0, 128.0))
+}
 fn dclampv(p: ptr<f32>, q: ptr<f32, mut>) -> void {
     vstore(q, 0, clamp(vload8(p, 0), -1.0, 1.0))
 }
 fn dlt(a: f32, b: f32) -> i32 { return a < b ? 1 : 0 }
 fn dne(a: f32, b: f32) -> i32 { return a != b ? 1 : 0 }
 fn deq(a: f32, b: f32) -> i32 { return a == b ? 1 : 0 }
+fn dto16(a: f32) -> f32 { return f32(f16(a)) }
 """
 _nan_ir = compile_src(_nan_src)
 if "@llvm.maximum.f32" in _nan_ir and "@llvm.minimum.f32" in _nan_ir \
+        and "@llvm.maximum.f16" in _nan_ir \
         and "@llvm.minnum.f32" in _nan_ir \
         and "@llvm.maxnum.f32" in _nan_ir:
     print("ok: clamp/min/max IR (maximum/minimum vs minnum/maxnum)")
@@ -4821,10 +4827,12 @@ if shutil.which("clang++") or os.path.exists(CLANG):
 extern "C" float dmin(float, float);
 extern "C" float dmax(float, float);
 extern "C" float dclamp(float);
+extern "C" float dclamp16(float);
 extern "C" void dclampv(const float*, float*);
 extern "C" int dlt(float, float);
 extern "C" int dne(float, float);
 extern "C" int deq(float, float);
+extern "C" float dto16(float);
 static int bad = 0;
 static void eq(const char* n, float got, float want) {
     if (!(got == want)) { printf("FAIL %s: %f != %f\n", n, got, want); bad = 1; }
@@ -4848,6 +4856,9 @@ int main() {
     eq("clamp(200)", dclamp(200), 128);
     eq("clamp(-200)", dclamp(-200), -128);
     eq("clamp(3)", dclamp(3), 3);
+    isna("clamp16(nan)", dclamp16(nan));
+    eq("clamp16(inf)", dclamp16(inf), 128);
+    eq("clamp16(70000)", dclamp16(70000), 128);
     alignas(32) float in[8] = {nan, inf, -inf, 2, -2, 0.5f, -0.5f, 1};
     alignas(32) float out[8] = {};
     dclampv(in, out);
@@ -4860,6 +4871,12 @@ int main() {
         || dlt(-inf, inf) != 1 || deq(inf, inf) != 1) {
         printf("FAIL comparisons\n"); bad = 1;
     }
+    eq("to16(65504)", dto16(65504), 65504);
+    eq("to16(65520)", dto16(65520), inf);
+    eq("to16(70000)", dto16(70000), inf);
+    eq("to16(-70000)", dto16(-70000), -inf);
+    eq("to16(inf)", dto16(inf), inf);
+    isna("to16(nan)", dto16(nan));
     return bad;
 }
 """)
@@ -4871,7 +4888,7 @@ int main() {
         else:
             _r = subprocess.run([_exe], capture_output=True, text=True)
             if _r.returncode == 0:
-                print("ok: NaN/inf/clamp runtime")
+                print("ok: NaN/inf/clamp/f16 runtime")
             else:
                 FAILED.append("NaN runtime")
                 print(f"FAIL NaN runtime: {_r.stdout} {_r.stderr}")
