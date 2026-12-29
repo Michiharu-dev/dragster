@@ -6152,7 +6152,12 @@ class Codegen:
                         f"to {v} of type {self._kind_desc(kind)}")
                 next_vals[v] = self.env[v][0]
             else:
-                next_vals[v] = self.coerce(self.env[v], kind)[0]
+                # while の辺（_edge_value）と同じく代入の検査を通す
+                # （型違い再宣言・型注釈なし変数への広い型の代入が
+                # phi へ戻るときに黙って切り捨てられないように）。
+                next_vals[v] = self.coerce_checked(
+                    self.env[v], kind, None, None,
+                    f"loop assignment to {v}")[0]
         iv_next = self.fresh(var + ".next")
         # nuw は開始値が負にならないと分かるときだけ（-1+1 が poison になる）
         if self.check:
@@ -6276,7 +6281,11 @@ class Codegen:
                     f"loop assigns {self._kind_desc(val[1])} "
                     f"to {v} of type {self._kind_desc(kind)}")
             return val[0], val[2]
-        return self.coerce(val, kind)[0], val[2]
+        # 合流も代入と同じ検査を通す。ループ内で型違いに再宣言したり
+        # 型注釈なし変数へ広い型・float を代入したりすると env の型が
+        # phi の型と食い違うが、素の coerce だと黙って trunc / fptosi
+        # されて「暗黙切り捨て・float->整数はエラー」をすり抜ける。
+        return self.coerce_checked(val, kind, None, None, what)[0], val[2]
 
     def _phi_ty(self, kind):
         if is_ptr_kind(kind):
