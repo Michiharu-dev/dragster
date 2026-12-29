@@ -360,6 +360,60 @@ for _name, _src in (
 ):
     expect_error(_name, _src, "void")
 
+# ループ合流（phi）への変換も代入と同じ検査を通る。ループ内で
+# 型違いに再宣言したり、型注釈なし変数へ広い型・float を代入
+# したりすると env の型が phi の型と食い違うが、以前は合流で
+# 黙って trunc / fptosi され、暗黙切り捨て禁止をすり抜けていた
+# （直線コード・if では同じ形がエラーになる）。
+for _name, _src, _want in (
+    ("redecl wider in while",
+     "fn f() -> i32 { x: i32 = 1\n"
+     "  while x < 2 { x: u64 = 5000000000\n    break }\n"
+     "  return x }", "implicit narrowing"),
+    ("redecl float in for",
+     "fn f() -> i32 { x: i32 = 1\n"
+     "  for i in 0..3 { x: f32 = 1.5 }\n"
+     "  return x }", "implicit float"),
+    ("redecl wider at continue",
+     "fn f() -> i32 { x: i32 = 1\n"
+     "  while x < 2 { x: u64 = 5000000000\n    continue }\n"
+     "  return x }", "implicit narrowing"),
+    ("untyped assign wider in while",
+     "fn f(y: u64) -> i32 { x = 1\n"
+     "  while x < 2 { x = y\n    break }\n"
+     "  return x }", "implicit narrowing"),
+    ("untyped assign float in for",
+     "fn f(y: f32) -> i32 { x = 1\n"
+     "  for i in 0..3 { x = y }\n"
+     "  return x }", "implicit float"),
+    ("redecl signed into unsigned in while",
+     "fn f(y: i32) -> u64 { x: u64 = 1\n"
+     "  while x < 2 { x: i32 = y\n    break }\n"
+     "  return x }", "implicit narrowing"),
+):
+    expect_error(_name, _src, _want)
+# 正常系は従来通り: 同型の再宣言、複合代入（対象型の幅で回る）、
+# f32<->f64（暗黙変換として許可されている）。
+for _name, _src in (
+    ("redecl same type in while",
+     "fn f() -> i32 { x: i32 = 1\n"
+     "  while x < 2 { x: i32 = 2\n    break }\n"
+     "  return x }"),
+    ("compound wider in while wraps",
+     "fn f(y: u64) -> i32 { x: i32 = 1\n"
+     "  while x < 2 { x += y\n    break }\n"
+     "  return x }"),
+    ("redecl f64 into f32 in while",
+     "fn f(y: f64) -> f32 { x: f32 = 1.0\n"
+     "  while x < 2.0 { x: f64 = y\n    break }\n"
+     "  return x }"),
+):
+    try:
+        compile_src(_src)
+        check(_name, True)
+    except (ValueError, SyntaxError) as e:
+        check(_name, False, str(e))
+
 # --- 実行時照合 ---
 CLANG = shutil.which("clang++")
 if CLANG is None:

@@ -270,6 +270,89 @@ fn k(y: ptr<f32, mut>, n: i32) -> void {
         assert "global_load_b32" in packed_asm
         assert "global_load_b64" in packed_asm
 
+
+    # NaN: min/max は NaN でないほう、clamp は NaN を通す。
+    # 比較・f16 変換 (65504 超は inf) も IR/asm で固定する。
+    nan_src = """
+@kernel
+@group(64)
+fn nk(x: ptr<f32>, h: ptr<f16>, y: ptr<f32, mut>,
+      yh: ptr<f16, mut>) -> void {
+    i = local_id(0)
+    a = x[i]
+    y[i] = clamp(a, -128.0, 128.0) + min(a, 1.0) + max(a, 1.0)
+    y[i + 64] = a != a ? 1.0 : 0.0
+    y[i + 128] = a < 1.0 ? 1.0 : 0.0
+    yh[i] = clamp(h[i], -128.0, 128.0)
+    yh[i + 64] = f16(a)
+    v = vload8(x, i * 8)
+    vstore(y, i * 8 + 256, clamp(v, -1.0, 1.0))
+    w = vload2(h, i * 2)
+    vstore(yh, i * 2 + 128, clamp(w, -1.0, 1.0))
+    arr: array<f16, 8>
+    rows: array<vec<f16, 8>, 4>
+    @unroll(full)
+    for j in 0..8 { arr[j] = clamp(h[j], -128.0, 128.0) }
+    @unroll(full)
+    for j in 0..4 { rows[j] = vload8(h, j * 8) }
+    t: f16 = f16(0.0)
+    @unroll(full)
+    for j in 0..8 { t += arr[j] }
+    @unroll(full)
+    for j in 0..4 { t += rows[j][0] }
+    yh[i + 192] = t
+}
+"""
+    nir = gen(nan_src, "amdgcn-amd-amdhsa", "gfx1201")
+    assert "@llvm.maximum.f32" in nir and "@llvm.minimum.f32" in nir
+    assert "@llvm.maximum.f16" in nir and "@llvm.minimum.f16" in nir
+    assert "@llvm.maximum.v8f32" in nir
+    assert "@llvm.maximum.v2f16" in nir
+    assert "@llvm.minnum.f32" in nir and "@llvm.maxnum.f32" in nir
+    assert "fcmp une" in nir and "fcmp olt" in nir
+    assert "fptrunc float" in nir and "to half" in nir
+    assert "alloca [8 x half]" in nir
+    assert "alloca [4 x <8 x half>]" in nir
+    nasm = asm(nir, ["-target", "amdgcn-amd-amdhsa",
+                     "-mcpu=gfx1201", "-nogpulib"])
+    if nasm is not None:
+        # maximum+minimum は gfx1201 で1命令に融合する
+        assert "v_maximumminimum_f32" in nasm
+        assert ("v_maximumminimum_f16" in nasm
+                or ("v_pk_maximum_f16" in nasm
+                    and "v_pk_minimum_f16" in nasm))
+        assert "private_segment_fixed_size 0" in nasm
+    nnv = gen(nan_src, "nvptx64-nvidia-cuda", "sm_90")
+    assert "@llvm.maximum.f32" in nnv
+    nnv_asm = asm(nnv, ["-target", "nvptx64-nvidia-cuda",
+                        "-march=sm_90"])
+    if nnv_asm is not None:
+        assert "max.NaN.f32" in nnv_asm
+        assert "min.NaN.f32" in nnv_asm
+    # clamp の型エラーは行番号付き
+    expect_error("fn f(x: i32) -> i32 { return clamp(x, 0, 1) }",
+                 "amdgcn-amd-amdhsa", "gfx1201",
+                 "line 1: clamp(x, lo, hi) needs f32/f16")
+    expect_error("fn f(x: f64) -> f64 { return clamp(x, 0.0, 1.0) }",
+                 "amdgcn-amd-amdhsa", "gfx1201",
+                 "line 1: clamp(x, lo, hi) needs f32/f16")
+    expect_error(
+        "fn f(x: vec<f32,8>, y: vec<f32,4>) -> vec<f32,8> "
+        "{ return clamp(x, y, y) }",
+        "amdgcn-amd-amdhsa", "gfx1201", "line 1: clamp:")
+    expect_error("fn f(x: f32) -> f32 { return clamp(x, 0.0) }",
+                 "amdgcn-amd-amdhsa", "gfx1201",
+                 "clamp: expected 3 args, got 2")
+    expect_error("""
+@kernel
+@group(32)
+fn k(y: ptr<f32, mut>) -> void {
+    arr: array<i32, 8>
+    y[0] = 1.0
+}
+""", "amdgcn-amd-amdhsa", "gfx1201",
+                 "kernel local array element must be f32, f16")
+
     print("test_gpu: ok")
 
 
