@@ -4787,6 +4787,96 @@ if shutil.which("clang++"):
                 print(f"FAIL: header static not shared ({_lab})")
 
 
+
+# --- NaN / 無限大 / clamp の実行時テスト ---
+# min/max は NaN でないほうを返し、clamp は NaN を通す。
+_nan_src = """
+fn dmin(a: f32, b: f32) -> f32 { return min(a, b) }
+fn dmax(a: f32, b: f32) -> f32 { return max(a, b) }
+fn dclamp(a: f32) -> f32 { return clamp(a, -128.0, 128.0) }
+fn dclampv(p: ptr<f32>, q: ptr<f32, mut>) -> void {
+    vstore(q, 0, clamp(vload8(p, 0), -1.0, 1.0))
+}
+fn dlt(a: f32, b: f32) -> i32 { return a < b ? 1 : 0 }
+fn dne(a: f32, b: f32) -> i32 { return a != b ? 1 : 0 }
+fn deq(a: f32, b: f32) -> i32 { return a == b ? 1 : 0 }
+"""
+_nan_ir = compile_src(_nan_src)
+if "@llvm.maximum.f32" in _nan_ir and "@llvm.minimum.f32" in _nan_ir \
+        and "@llvm.minnum.f32" in _nan_ir \
+        and "@llvm.maxnum.f32" in _nan_ir:
+    print("ok: clamp/min/max IR (maximum/minimum vs minnum/maxnum)")
+else:
+    FAILED.append("clamp/min/max IR")
+    print("FAIL: clamp/min/max IR")
+if shutil.which("clang++") or os.path.exists(CLANG):
+    with tempfile.TemporaryDirectory() as _td:
+        _ll = os.path.join(_td, "nan.ll")
+        _cpp = os.path.join(_td, "nan.cpp")
+        _exe = os.path.join(_td, "nan")
+        open(_ll, "w").write(_nan_ir)
+        open(_cpp, "w").write(r"""
+#include <cmath>
+#include <cstdio>
+extern "C" float dmin(float, float);
+extern "C" float dmax(float, float);
+extern "C" float dclamp(float);
+extern "C" void dclampv(const float*, float*);
+extern "C" int dlt(float, float);
+extern "C" int dne(float, float);
+extern "C" int deq(float, float);
+static int bad = 0;
+static void eq(const char* n, float got, float want) {
+    if (!(got == want)) { printf("FAIL %s: %f != %f\n", n, got, want); bad = 1; }
+}
+static void isna(const char* n, float got) {
+    if (!std::isnan(got)) { printf("FAIL %s: %f not NaN\n", n, got); bad = 1; }
+}
+int main() {
+    float nan = NAN, inf = INFINITY;
+    eq("min(nan,1)", dmin(nan, 1), 1);
+    eq("min(1,nan)", dmin(1, nan), 1);
+    eq("max(nan,1)", dmax(nan, 1), 1);
+    eq("max(1,nan)", dmax(1, nan), 1);
+    isna("min(nan,nan)", dmin(nan, nan));
+    eq("min(inf,1)", dmin(inf, 1), 1);
+    eq("max(-inf,1)", dmax(-inf, 1), 1);
+    eq("min(-inf,inf)", dmin(-inf, inf), -inf);
+    isna("clamp(nan)", dclamp(nan));
+    eq("clamp(inf)", dclamp(inf), 128);
+    eq("clamp(-inf)", dclamp(-inf), -128);
+    eq("clamp(200)", dclamp(200), 128);
+    eq("clamp(-200)", dclamp(-200), -128);
+    eq("clamp(3)", dclamp(3), 3);
+    alignas(32) float in[8] = {nan, inf, -inf, 2, -2, 0.5f, -0.5f, 1};
+    alignas(32) float out[8] = {};
+    dclampv(in, out);
+    isna("clampv[0]", out[0]);
+    eq("clampv[1]", out[1], 1);
+    eq("clampv[2]", out[2], -1);
+    eq("clampv[3]", out[3], 1);
+    eq("clampv[5]", out[5], 0.5f);
+    if (dlt(nan, 1) != 0 || dne(nan, nan) != 1 || deq(nan, nan) != 0
+        || dlt(-inf, inf) != 1 || deq(inf, inf) != 1) {
+        printf("FAIL comparisons\n"); bad = 1;
+    }
+    return bad;
+}
+""")
+        _r = subprocess.run([CLANG, "-O2", "-march=native", _ll, _cpp,
+                             "-o", _exe], capture_output=True, text=True)
+        if _r.returncode != 0:
+            FAILED.append("NaN runtime build")
+            print(f"FAIL NaN runtime build: {_r.stderr[-400:]}")
+        else:
+            _r = subprocess.run([_exe], capture_output=True, text=True)
+            if _r.returncode == 0:
+                print("ok: NaN/inf/clamp runtime")
+            else:
+                FAILED.append("NaN runtime")
+                print(f"FAIL NaN runtime: {_r.stdout} {_r.stderr}")
+
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)

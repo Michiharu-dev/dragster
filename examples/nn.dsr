@@ -88,9 +88,10 @@ fn relu_inplace(y: ptr<f32, noalias, nonnull, align=64, mut>,
     }
 }
 
-// clamp: min/max 組み込み（浮動小数点）
+// clamp_fast: min/max 組み込み（浮動小数点）。fast 前提（NaN なし）
+// なので NaN は消える。NaN を通す場合は組み込み clamp(x, lo, hi)
 @inline
-fn clamp(x: f32<fast>, lo: f32<fast>, hi: f32<fast>) -> f32<fast> {
+fn clamp_fast(x: f32<fast>, lo: f32<fast>, hi: f32<fast>) -> f32<fast> {
     return min(max(x, lo), hi)
 }
 
@@ -100,7 +101,7 @@ fn clamp_vec(y: ptr<f32, noalias, nonnull, align=64, mut>,
              n: int<0..65536>) -> void {
     @simd
     for i in 0..n {
-        y[i] = clamp(y[i], lo, hi)
+        y[i] = clamp_fast(y[i], lo, hi)
     }
 }
 

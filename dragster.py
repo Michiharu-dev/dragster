@@ -18,6 +18,7 @@ vpdpbusd(acc,u8,i8→i32、VNNI。--target-features を明示して VNNI が
 IRは -march=native（同一マシン）か --target-features 明示でコンパイルする
 こと。未指定のまま対象機能なしで clang に通すと clang が落ちうる）/
 飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
+NaNを通す clamp(x, lo, hi)（f32とそのvec。xがNaNならNaN）/
 比較マスク vec<i1,N>（明示レーン数必須。ローカル変数・引数・戻り値の
 値型として宣言でき、再利用できる。スカラー i1 / array<i1,N> / ptr<i1> /
 structフィールド / static 格納は不可）・vmask(vec<i1,N>)->u64・
@@ -362,7 +363,8 @@ class Node:
 
 
 # ---------- パーサー ----------
-BUILTINS = ("min", "max", "u64", "i32", "f32", "f64", "addcarry",
+BUILTINS = ("min", "max", "clamp", "u64", "i32", "f32", "f64", "addcarry",
+            "dragster_pool_sleep",
             "i8", "u8", "i16", "u16", "u32",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
@@ -724,10 +726,14 @@ class Parser:
                     if self.accept("="):
                         arg = self.next().text
                     self.expect(")")
-                    if name in ANN_NUM_ARG and not arg.isdigit():
+                    if name == "parallel" and arg == "host":
+                        pass   # @parallel(host): 呼ぶ側スレッドで実行
+                    elif name in ANN_NUM_ARG and not arg.isdigit():
                         raise self.error(
-                            f"@{name} argument must be a number, "
-                            f"got {arg!r}", name_tok)
+                            f"@{name} argument must be a number"
+                            + (" or 'host'" if name == "parallel"
+                               else "")
+                            + f", got {arg!r}", name_tok)
                     if name == "acc" and not 1 <= int(arg) <= 16:
                         raise self.error(
                             f"@acc argument is the accumulator count "
@@ -1771,11 +1777,121 @@ class Block:
         self.lines.append(line)
 
 
+def _parallel_arg(anns):
+    """for 注釈列から @parallel の引数を返す（無ければ False、
+    引数なし @parallel は None、@parallel(N) は数字文字列、
+    @parallel(host) は "host"）。"""
+    for a, arg, *_ in anns:
+        if a == "parallel":
+            return arg
+    return False
+
+
+def _host_loops_in(body):
+    """関数本体中の @parallel(host) ループと通常 @parallel ループを
+    (host のリスト, 通常のリスト) で返す。入れ子の中も数える。"""
+    hosts, plains = [], []
+    def walk(x):
+        if isinstance(x, Node):
+            if x.op == "for":
+                arg = _parallel_arg(x.value[1])
+                if arg == "host":
+                    hosts.append(x)
+                elif arg is not False:
+                    plains.append(x)
+            for a in x.args:
+                walk(a)
+            if isinstance(x.value, (list, tuple)):
+                walk(x.value)
+        elif isinstance(x, (list, tuple)):
+            for a in x:
+                walk(a)
+    walk(body)
+    return hosts, plains
+
+
+def _pool_add_sleep(pool, sleep_name):
+    """プール IR に「眠らせる」仕掛けを足す。
+
+    sleep_name があればその名前で export し（C から呼べる）、
+    無ければ internal な @dragster.pool.sleep にする（Dragster 内
+    組み込み参照用で、外には見せない）。要求フラグを立てると
+    スピン中のワーカは次周で cond 待機に落ち、ジョブ実行中の
+    ワーカは終わって待機に戻る時に眠る。次の @parallel（begin）が
+    フラグを下ろして broadcast するので自動的に起きる。プール
+    未生成・計算途中で呼んでも無害（フラグだけ立ち、次の begin が
+    下ろす）。プールは .dsr ごとに別なので、眠るのはその .dsr の
+    プールだけ。
+    """
+    def sub(old, new):
+        nonlocal pool
+        assert pool.count(old) == 1, old[:100]
+        pool = pool.replace(old, new, 1)
+    sub("@dragster.pool.sleeping = internal global i32 0, align 64\n",
+        "@dragster.pool.sleeping = internal global i32 0, align 64\n"
+        "; pool sleep の要求フラグ。スピン中のワーカはこれを見て\n"
+        "; すぐ cond 待機に落ちる。次の begin が公開時に下ろす。\n"
+        "@dragster.pool.sleep.requested = internal global i32 0, "
+        "align 64\n")
+    sub("  store atomic i32 0, ptr @dragster.pool.sleeping release, "
+        "align 4\n  store i32 0, ptr @dragster.pool.threads, align 4",
+        "  store atomic i32 0, ptr @dragster.pool.sleeping release, "
+        "align 4\n"
+        "  store atomic i32 0, ptr @dragster.pool.sleep.requested "
+        "release, align 4\n"
+        "  store i32 0, ptr @dragster.pool.threads, align 4")
+    sub("  br i1 %changed, label %maybe.work, label %spin.check\n"
+        "spin.check:\n  %spin.now",
+        "  br i1 %changed, label %maybe.work, label %spin.check\n"
+        "spin.check:\n"
+        "  %sleep.req = load atomic i32, "
+        "ptr @dragster.pool.sleep.requested acquire, align 4\n"
+        "  %sleep.asked = icmp ne i32 %sleep.req, 0\n"
+        "  br i1 %sleep.asked, label %sleep.lock, label %spin.time\n"
+        "spin.time:\n  %spin.now")
+    sub("  %sleep.seen = phi i64 [ %seen, %spin.check ], "
+        "[ %work.gen, %skip ]",
+        "  %sleep.seen = phi i64 [ %seen, %spin.check ], "
+        "[ %seen, %spin.time ], [ %work.gen, %skip ]")
+    sub("publish.go:\n  store ptr %fn, ptr @dragster.pool.job.fn, "
+        "align 8",
+        "publish.go:\n"
+        "  store atomic i32 0, ptr @dragster.pool.sleep.requested "
+        "release, align 4\n"
+        "  store ptr %fn, ptr @dragster.pool.job.fn, align 8")
+    if sleep_name:
+        define = (f"define dso_local void @{sleep_name}() "
+                  "local_unnamed_addr nounwind {")
+    else:
+        define = ("define internal void @dragster.pool.sleep() "
+                  "local_unnamed_addr nounwind {")
+    pool += (
+        "\n\n; 待機中ワーカのスピンをやめて cond 待機に落とす。\n"
+        + define + "\nentry:\n"
+        "  store atomic i32 1, ptr @dragster.pool.sleep.requested "
+        "release, align 4\n  ret void\n}")
+    return pool
+
+
 class Codegen:
     def __init__(self, fns, simd_bits=512, check=False,
                  target_cpu=None, target_features=None,
                  prefer_vector_width=None, tune_values=None,
-                 llvm_version=None, target_triple=None):
+                 llvm_version=None, target_triple=None,
+                 export_pool_sleep=None):
+        # --export-pool-sleep[=名前]: プールを眠らせる関数を C から
+        # 呼べる名前で出す。None（既定）では何も出さず、既存の
+        # @parallel プログラムの IR は従来と完全に同じ。Dragster 内
+        # 組み込み dragster_pool_sleep() の参照だけなら internal で
+        # 出し、外には見せない。
+        if export_pool_sleep is not None and not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*", export_pool_sleep):
+            raise ValueError(
+                f"bad --export-pool-sleep name {export_pool_sleep!r} "
+                "(want a C identifier)")
+        self.export_pool_sleep = export_pool_sleep
+        self.pool_sleep_used = False   # 組み込み参照があったか
+        self.has_parallel_loop = False  # 通常 @parallel があったか
         self.fns = fns
         self.simd_bits = simd_bits
         self.check = check
@@ -1851,6 +1967,7 @@ class Codegen:
                     f"duplicate function {name} "
                     f"(first defined at {fn_locs[name]})")
             fn_locs[name] = _loc(getattr(fn, "file", ""), fn.line)
+            self._prepare_host_parallel(fn, name, anns)
             self.signatures[name] = (params, ret, anns, False)
             if name == "main":
                 self._validate_main(fn, params, ret)
@@ -1924,6 +2041,7 @@ class Codegen:
         self.parallel_counter = 0
         self.used_parallel = False
         self.in_parallel_worker = False
+        self.in_host_parallel = False
         # @branchless の辺を評価中か（--check で、選ばれない側の
         # 危険演算も「反対側が安全でない」として止めるため）
         self.branchless_depth = 0
@@ -2841,6 +2959,147 @@ class Codegen:
         # checkモードでは inbounds 前提を付けない（境界検査を消させない）
         return "getelementptr" if self.check else "getelementptr inbounds"
 
+    def _prepare_host_parallel(self, fn, name, anns):
+        """@parallel(host) を持つ関数の検証と part/parts 引数の追加。
+
+        host 形式はスレッドを作らず、呼ぶ側が part 番目の担当範囲だけを
+        計算する。担当分けは関数の最後に自動で足す part: i32,
+        parts: i32 で決まるので、署名（C 境界・Dragster 内呼び出し
+        両方）にその2引数が現れる。ループの外のメモリ書き込み・
+        関数呼び出しは part ごとに繰り返されてしまうのでエラー。
+        ローカル変数への代入（準備計算）は各 part で再計算される
+        だけなので許す。"""
+        params, ret, body = fn.args
+        hosts, plains = _host_loops_in(body)
+        if not hosts:
+            return
+        loc = _loc(getattr(fn, "file", ""), fn.line)
+        if len(hosts) > 1:
+            h = hosts[1]
+            raise ValueError(
+                f"{_loc(getattr(h, 'file', ''), h.line)}: only one "
+                f"@parallel(host) loop per function ({name} has "
+                f"{len(hosts)}); split the function or merge the loops")
+        if plains:
+            h = plains[0]
+            raise ValueError(
+                f"{_loc(getattr(h, 'file', ''), h.line)}: @parallel "
+                f"and @parallel(host) cannot be combined in one "
+                f"function ({name}); the host form changes the "
+                "signature (part/parts) and runs on the caller's "
+                "thread, the plain form uses the thread pool")
+        if name == "main":
+            raise ValueError(
+                f"{loc}: @parallel(host) cannot be used in main "
+                "(part/parts would change the entry signature); "
+                "put the loop in a separate function")
+        pnames = [pn for pn, _ in params]
+        # 同じ Program への Codegen 再実行（@tune 候補生成等）で
+        # part/parts を二重に足さない。利用者が自分で part/parts を
+        # 宣言していた場合は下の衝突エラーになる（末尾2つが
+        # part/parts の形は、追加済みの場合だけ許す）。
+        already = pnames[-2:] == ["part", "parts"] and \
+            getattr(fn, "_host_params_added", False)
+        if not already:
+            for pn in ("part", "parts"):
+                if pn in pnames:
+                    raise ValueError(
+                        f"{loc}: parameter {pn} of {name} collides "
+                        "with the part/parts parameters that "
+                        "@parallel(host) appends; rename it")
+            params.append(("part", Type("i32")))
+            params.append(("parts", Type("i32")))
+            fn._host_params_added = True
+        self._validate_host_body(name, body, hosts[0])
+
+    def _validate_host_body(self, name, body, host):
+        """host ループの外の書き込みと、本体直下の break/return、
+        ループ入れ子の中の host を弾く。"""
+        def err(node, msg):
+            raise ValueError(
+                f"{_loc(getattr(node, 'file', ''), node.line)}: {msg}")
+        def has_call(x):
+            if isinstance(x, Node):
+                if x.op == "call" and x.value not in (
+                        "prefetch", "dragster_pool_sleep"):
+                    return x
+                for a in x.args:
+                    r = has_call(a)
+                    if r is not None:
+                        return r
+                if isinstance(x.value, (list, tuple)):
+                    return has_call(x.value)
+            elif isinstance(x, (list, tuple)):
+                for a in x:
+                    r = has_call(a)
+                    if r is not None:
+                        return r
+            return None
+        def check_expr_calls(node):
+            c = has_call(node)
+            if c is not None:
+                err(c, f"call to {c.value}() outside the "
+                       f"@parallel(host) loop in {name} would run "
+                       "once per part; move it inside the loop or "
+                       "to the caller")
+        def walk_outside(stmts, in_loop):
+            for s in stmts:
+                if s is host:
+                    if in_loop:
+                        err(s, "@parallel(host) loop cannot be "
+                               "nested inside another loop "
+                               f"({name}); it would run its chunk "
+                               "once per outer iteration")
+                    continue
+                if s.op == "store":
+                    err(s, f"write outside the @parallel(host) loop "
+                           f"in {name} would run once per part; "
+                           "move it inside the loop or to the caller")
+                if s.op in ("compound", "field_assign"):
+                    lhs = s.args[0]
+                    if lhs.op != "var":
+                        err(s, f"write outside the @parallel(host) "
+                               f"loop in {name} would run once per "
+                               "part; move it inside the loop or "
+                               "to the caller")
+                check_expr_calls(s)
+                if s.op == "for":
+                    walk_outside(s.args[2], True)
+                elif s.op == "while":
+                    walk_outside(s.args[1], True)
+                elif s.op == "if":
+                    walk_outside(s.args[1], in_loop)
+                    walk_outside(s.args[2], in_loop)
+                elif s.op == "seq":
+                    walk_outside(s.args[0], in_loop)
+        walk_outside(body, False)
+        # 本体直下の break/return は @parallel と同じく不可
+        # （担当範囲の途中で抜けると part 間の分担が崩れる。
+        # continue と入れ子ループの break は可）。
+        def walk_inside(stmts, depth):
+            for s in stmts:
+                if s.op == "return":
+                    err(s, "return inside @parallel(host) loop is "
+                           "not supported")
+                if s.op == "break" and depth == 0:
+                    err(s, "break in a @parallel(host) loop: each "
+                           "part owns a fixed range, so there is "
+                           "no single point to stop; use continue "
+                           "to skip an iteration")
+                if s.op == "for":
+                    if _parallel_arg(s.value[1]) is not False:
+                        err(s, "nested @parallel inside "
+                               "@parallel(host) is not supported")
+                    walk_inside(s.args[2], depth + 1)
+                elif s.op == "while":
+                    walk_inside(s.args[1], depth + 1)
+                elif s.op == "if":
+                    walk_inside(s.args[1], depth)
+                    walk_inside(s.args[2], depth)
+                elif s.op == "seq":
+                    walk_inside(s.args[0], depth)
+        walk_inside(host.args[2], 0)
+
     def _parallel_reachable_fns(self, fns):
         """@parallel 本体から推移的に呼ばれるユーザー関数の集合。"""
         call_graph = {}
@@ -2862,7 +3121,10 @@ class Codegen:
 
         def find_parallel(x):
             if isinstance(x, Node):
-                if x.op == "for" and any(a == "parallel" for a, *_ in x.value[1]):
+                if x.op == "for" and _parallel_arg(x.value[1]) \
+                        not in (False, "host"):
+                    # host 形式は呼ぶ側スレッドで動くので static は
+                    # 通常通り共有（thread_local にしない）
                     calls_in(x.args[2], seeds)
                 for a in x.args:
                     find_parallel(a)
@@ -2904,8 +3166,8 @@ class Codegen:
                         direct_uw.add(name)
                     else:
                         graph[name].add(x.value)
-                if x.op == "for" and any(
-                        a == "parallel" for a, *_ in x.value[1]):
+                if x.op == "for" and _parallel_arg(x.value[1]) \
+                        not in (False, "host"):
                     direct_nr.add(name)
                 if x.op == "while":
                     # while は終わらないかもしれない（willreturn を付けない）
@@ -4622,8 +4884,9 @@ class Codegen:
             **{n: 2 for n in (
                 "vload", "prefetch", "maddubs", "maddubs_fallback",
                 "maddwd", "pext", "pdep")},
+            **{n: 0 for n in ("dragster_pool_sleep",)},
             **{n: 3 for n in (
-                "fma", "vstore", "vstore_nt", "vpdpbusd",
+                "clamp", "fma", "vstore", "vstore_nt", "vpdpbusd",
                 "vpdpbusd_fallback", "addcarry")},
             **{n: 4 for n in ("vcompress", "vexpand")},
         }
@@ -4673,6 +4936,73 @@ class Codegen:
                 self.cur.emit(f"  {r} = call{self.fm() if elem in ('float', 'double') else ''} "
                               f"{ty} @{intrinsic}.{intrinsic_suffix(k)}"
                               f"({ty} {acc}, {ty} {v[0]})")
+                acc = r
+            return (acc, k, None)
+        if name == "dragster_pool_sleep":
+            loc = _loc(node.file, node.line)
+            if _is_windows_triple(self.target_triple):
+                raise ValueError(
+                    f"{loc}: dragster_pool_sleep() is not "
+                    f"supported on Windows targets "
+                    f"({self.target_triple}): the thread pool "
+                    "needs pthread")
+            # 既定では internal 関数を呼び、外には見せない。
+            # --export-pool-sleep 指定時はその名前の export 関数を
+            # 呼ぶ（実装は1つ）。@parallel が無いモジュールでも
+            # 呼べるようプールを出す（フラグが立つだけで無害）。
+            self.pool_sleep_used = True
+            self.used_parallel = True
+            _target = self.export_pool_sleep or "dragster.pool.sleep"
+            self.cur.emit(f"  call void @{_target}()")
+            return (None, "void", None)
+        if name == "clamp":
+            # NaN を通す float clamp。min/max (minnum/maxnum) の合成
+            # だと NaN がもう一方に置き換わって消えるので、NaN 伝播
+            # する llvm.maximum / llvm.minimum を使う（x が NaN なら
+            # NaN、lo/hi が NaN でも NaN）。fast-math フラグは付け
+            # ない（nnan 前提で NaN 伝播を消させないため）。
+            loc = _loc(node.file, node.line)
+            vals = [self.gen_expr(a) for a in node.args]
+            # 負のリテラル (-128.0) は単項マイナスで f32 へ昇格して
+            # いるが、リテラルとして相手の型に合わせる
+            # (宣言の型に合わせる既存挙動。min/max の既存挙動は
+            # 変えない)。
+            kinds = []
+            for a, v in zip(node.args, vals):
+                if a.op == "unary" and a.value == "-" and \
+                        a.args[0].op in ("fnum", "num"):
+                    kinds.append("fconst" if a.args[0].op == "fnum"
+                                 else "const")
+                else:
+                    kinds.append(v[1])
+            for v, kind in zip(vals, kinds):
+                elem = vec_parts(kind)[0] if is_vec(kind) else kind
+                if elem not in ("half", "float", "const", "fconst"):
+                    raise ValueError(
+                        f"{loc}: clamp(x, lo, hi) needs f32 "
+                        f"(or vec of them), got "
+                        f"{self._kind_desc(v[1])} (integer saturation "
+                        "is clamp_i8/clamp_u8/clamp_i16)")
+            try:
+                k = kinds[0]
+                for kind in kinds[1:]:
+                    k = self.common_kind(k, kind)
+            except ValueError as e:
+                raise ValueError(f"{loc}: clamp: {e}") from None
+            if k in ("const", "fconst"):
+                k = "float"
+            vals = [self.coerce(v, k) for v in vals]
+            ty = llvm_of_kind(k)
+            suffix = intrinsic_suffix(k)
+            acc = vals[0][0]
+            for intr, v in (("llvm.maximum", vals[1]),
+                            ("llvm.minimum", vals[2])):
+                self.declare(
+                    f"declare {ty} @{intr}.{suffix}({ty}, {ty})")
+                r = self.fresh("clamp")
+                self.cur.emit(
+                    f"  {r} = call {ty} @{intr}.{suffix}"
+                    f"({ty} {acc}, {ty} {v[0]})")
                 acc = r
             return (acc, k, None)
         if name == "fma":
@@ -6002,7 +6332,20 @@ class Codegen:
             raise ValueError(
                 f"loop variable {var} collides with "
                 f"static buffer {var}")
-        if any(a == "parallel" for a, *_ in anns):
+        par_arg = _parallel_arg(anns)
+        if par_arg is not False:
+            if par_arg == "host":
+                if multiple:
+                    raise ValueError(
+                        "@multiple cannot be combined with "
+                        "@parallel(host) (the premise is about the "
+                        "whole loop, but each part runs a chunk "
+                        "whose length need not be a multiple)")
+                for a, arg, *_ in anns:
+                    if a == "assume":
+                        self.gen_assume(arg)
+                self.gen_host_parallel_for(s, has_acc, acc_arg)
+                return
             if has_acc or multiple:
                 raise ValueError(
                     "@acc/@multiple cannot be combined with "
@@ -6671,6 +7014,120 @@ class Codegen:
             tys.append(f"[{padded - total} x i8]")
         return "{ " + ", ".join(tys) + " }", padded
 
+    def gen_host_parallel_for(self, s, has_acc=False, acc_arg=None):
+        """@parallel(host): スレッドを作らず、part/parts 引数で決まる
+        担当範囲だけを通常の for として実行する。
+
+        範囲 [lo, end) を parts 個に分け、端数は前の part から
+        1回ずつ配る（part < total % parts の part が1回多い）。
+        parts が回数より多ければ余った part は空。part/parts が
+        範囲外（parts <= 0、part < 0、part >= parts）なら何もしない。
+        計算は i64 で行い、担当範囲の端は元の範囲内なので i32 に
+        戻せる（inclusive で hi = i32 最大のときだけ end が範囲を
+        超えるが、それは通常の inclusive ループでも溢れる形）。
+        プール/pthread のコードは一切出さないので Windows でも使える。
+        """
+        var, anns, inclusive = s.value
+        lo_node, hi_node, body = s.args
+        if "part" not in self.env or "parts" not in self.env:
+            raise ValueError(
+                "@parallel(host) loop outside a function prepared "
+                "for it (part/parts parameters missing)")
+        lo = self.coerce_checked(
+            self.gen_expr(lo_node), "i32", lo_node, None,
+            "loop bound")[0]
+        hi = self.coerce_checked(
+            self.gen_expr(hi_node), "i32", hi_node, None,
+            "loop bound")[0]
+        part = self.env["part"][0]
+        parts = self.env["parts"][0]
+        emit = self.cur.emit
+        lo64 = self.fresh("host.lo64")
+        emit(f"  {lo64} = sext i32 {lo} to i64")
+        hi64 = self.fresh("host.hi64")
+        emit(f"  {hi64} = sext i32 {hi} to i64")
+        end64 = hi64
+        if inclusive:
+            end64 = self.fresh("host.end64")
+            emit(f"  {end64} = add i64 {hi64}, 1")
+        total_raw = self.fresh("host.total.raw")
+        emit(f"  {total_raw} = sub i64 {end64}, {lo64}")
+        total = self.fresh("host.total")
+        self.declare("declare i64 @llvm.smax.i64(i64, i64)")
+        emit(f"  {total} = call i64 @llvm.smax.i64"
+             f"(i64 {total_raw}, i64 0)")
+        part64 = self.fresh("host.part64")
+        emit(f"  {part64} = sext i32 {part} to i64")
+        parts64 = self.fresh("host.parts64")
+        emit(f"  {parts64} = sext i32 {parts} to i64")
+        # 有効判定。無効なら担当範囲を空 [lo, lo) にする。
+        # 除算は parts>=1 に寄せた値で行い、ゼロ除算を避ける。
+        parts_safe = self.fresh("host.parts.safe")
+        emit(f"  {parts_safe} = call i64 @llvm.smax.i64"
+             f"(i64 {parts64}, i64 1)")
+        base = self.fresh("host.base")
+        emit(f"  {base} = udiv i64 {total}, {parts_safe}")
+        rem = self.fresh("host.rem")
+        emit(f"  {rem} = urem i64 {total}, {parts_safe}")
+        extra = self.fresh("host.extra")
+        emit(f"  {extra} = icmp ult i64 {part64}, {rem}")
+        # part が負なら符号なしで巨大になり extra は偽、後段の
+        # 有効判定でも落ちる
+        len0 = self.fresh("host.len0")
+        emit(f"  {len0} = select i1 {extra}, i64 1, i64 0")
+        length = self.fresh("host.len")
+        emit(f"  {length} = add i64 {base}, {len0}")
+        # 開始オフセット = part*base + min(part, rem)
+        self.declare("declare i64 @llvm.umin.i64(i64, i64)")
+        min_pr = self.fresh("host.min.part.rem")
+        emit(f"  {min_pr} = call i64 @llvm.umin.i64"
+             f"(i64 {part64}, i64 {rem})")
+        off_mul = self.fresh("host.off.mul")
+        emit(f"  {off_mul} = mul i64 {part64}, {base}")
+        off = self.fresh("host.off")
+        emit(f"  {off} = add i64 {off_mul}, {min_pr}")
+        start64 = self.fresh("host.start64")
+        emit(f"  {start64} = add i64 {lo64}, {off}")
+        stop64 = self.fresh("host.stop64")
+        emit(f"  {stop64} = add i64 {start64}, {length}")
+        ok_parts = self.fresh("host.ok.parts")
+        emit(f"  {ok_parts} = icmp sgt i32 {parts}, 0")
+        ok_lo = self.fresh("host.ok.lo")
+        emit(f"  {ok_lo} = icmp sge i32 {part}, 0")
+        ok_hi = self.fresh("host.ok.hi")
+        emit(f"  {ok_hi} = icmp slt i32 {part}, {parts}")
+        ok1 = self.fresh("host.ok1")
+        emit(f"  {ok1} = and i1 {ok_parts}, {ok_lo}")
+        ok = self.fresh("host.ok")
+        emit(f"  {ok} = and i1 {ok1}, {ok_hi}")
+        chunk_lo64 = self.fresh("host.chunk.lo64")
+        emit(f"  {chunk_lo64} = select i1 {ok}, i64 {start64}, "
+             f"i64 {lo64}")
+        chunk_hi64 = self.fresh("host.chunk.hi64")
+        emit(f"  {chunk_hi64} = select i1 {ok}, i64 {stop64}, "
+             f"i64 {lo64}")
+        chunk_lo = self.fresh("host.chunk.lo")
+        emit(f"  {chunk_lo} = trunc i64 {chunk_lo64} to i32")
+        chunk_hi = self.fresh("host.chunk.hi")
+        emit(f"  {chunk_hi} = trunc i64 {chunk_hi64} to i32")
+        self.env["__host.lo"] = (chunk_lo, "i32", None)
+        self.env["__host.hi"] = (chunk_hi, "i32", None)
+        sub_anns = [(a, arg, ln) for a, arg, ln in anns
+                    if a not in ("parallel", "assume")]
+        loop = Node("for",
+                    [Node("var", [], "__host.lo"),
+                     Node("var", [], "__host.hi"), body],
+                    (var, sub_anns, False),
+                    line=s.line, file=getattr(s, "file", ""))
+        saved = self.in_host_parallel
+        self.in_host_parallel = True
+        try:
+            self.gen_for(loop)
+        finally:
+            self.in_host_parallel = saved
+            self.env.pop("__host.lo", None)
+            self.env.pop("__host.hi", None)
+
     def gen_parallel_for(self, s):
         if _is_windows_triple(self.target_triple):
             # スレッドプールは pthread 前提。Windows ではリンクで
@@ -6700,6 +7157,7 @@ class Codegen:
         self.parallel_counter += 1
         worker = f"dragster.par.{self.fn_name}.{self.parallel_counter}"
         self.used_parallel = True
+        self.has_parallel_loop = True
         self.pending_parallel.append({
             "name": worker, "var": var, "body": body,
             "anns": [(a, arg, ln) for a, arg, ln in anns if a not in ("parallel", "assume")],
@@ -6917,12 +7375,15 @@ class Codegen:
     POOL_SPIN_CYCLES = 1 << 22
 
     @staticmethod
-    def pool_runtime(check=False):
+    def pool_runtime(check=False, sleep_name=None, sleep_internal=False):
         # スレッドプール（pthread）。mutex/condはglibc x86_64の
         # PTHREAD_MUTEX_INITIALIZER / PTHREAD_COND_INITIALIZER（全ゼロ）。
         # check=True のときだけ、スレッド数がアフィニティCPU数を
         # 超えたら一度だけ stderr に警告するコードを足す（処理は止めない）。
-        # check=False の出力は従来と1文字も変わらない。
+        # sleep_name（--export-pool-sleep の名前）か sleep_internal
+        # （Dragster 内組み込み参照）のときだけ、眠らせるための
+        # フラグ・待機ループの確認・sleep 関数を足す。どちらも無い
+        # 既定の出力は従来と1文字も変わらない。
         pool = r'''
 @dragster.pool.mutex = internal global [40 x i8] zeroinitializer, align 8
 @dragster.pool.cond.work = internal global [48 x i8] zeroinitializer, align 8
@@ -7282,7 +7743,10 @@ finish:
   store atomic i32 0, ptr @dragster.pool.busy release, align 4
   ret void
 }
+
 '''.strip("\n").replace("SPIN_CYCLES", str(Codegen.POOL_SPIN_CYCLES))
+        if sleep_name or sleep_internal:
+            pool = _pool_add_sleep(pool, sleep_name)
         if not check:
             return pool
         # --check 版だけ: 警告済みフラグと書式を足し、ensure の出口で
@@ -7783,9 +8247,25 @@ unlock.ret:
             out.append("  call void @abort()")
             out.append("  unreachable")
             out.append("}")
+        if self.export_pool_sleep:
+            if not self.has_parallel_loop:
+                raise ValueError(
+                    "--export-pool-sleep: this module has no "
+                    "@parallel loop, so there is no thread pool "
+                    "to sleep")
+            fn_names = {fn.value[0] for fn in self.fns}
+            if self.export_pool_sleep in fn_names | \
+                    set(self.extern_names):
+                raise ValueError(
+                    f"--export-pool-sleep={self.export_pool_sleep}: "
+                    "name collides with a function in this module")
         if self.used_parallel:
             out.append("")
-            pool = self.pool_runtime(check=self.check)
+            pool = self.pool_runtime(
+                check=self.check,
+                sleep_name=self.export_pool_sleep,
+                sleep_internal=(self.pool_sleep_used
+                                and not self.export_pool_sleep))
             tattrs = " ".join(self.target_attrs())
             if tattrs:
                 # プール関数の define 行末 " {" の前に属性を挿入
@@ -8015,7 +8495,7 @@ def _c_type(ty):
     return None
 
 
-def dsr_header_text(fns, src_name):
+def dsr_header_text(fns, src_name, export_pool_sleep=None):
     """変換した .dsr の extern "C" 宣言ヘッダーを作る。
 
     定義済み関数だけを宣言する（extern fn は C 側の関数なので出さない。
@@ -8041,7 +8521,14 @@ def dsr_header_text(fns, src_name):
         ret_c = _c_type(ret)
         param_cs = []
         ok = ret_c is not None
-        for pname, pty in params:
+        hosts, _plains = _host_loops_in(_body)
+        eff_params = list(params)
+        if hosts and [pn for pn, _ in eff_params[-2:]] != \
+                ["part", "parts"]:
+            # @parallel(host): part/parts が最後に自動で付く
+            eff_params += [("part", Type("i32")),
+                           ("parts", Type("i32"))]
+        for pname, pty in eff_params:
             pc = _c_type(pty)
             if pc is None:
                 ok = False
@@ -8054,6 +8541,11 @@ def dsr_header_text(fns, src_name):
             continue
         lines.append(
             f"{ret_c} {name}({', '.join(param_cs) or 'void'});")
+    if export_pool_sleep:
+        lines.append(
+            "/* stop this module's pool workers spinning; next "
+            "@parallel wakes them */")
+        lines.append(f"void {export_pool_sleep}(void);")
     lines += ["", "#ifdef __cplusplus", "}", "#endif", ""]
     return "\n".join(lines)
 
@@ -8283,7 +8775,9 @@ def _driver_build(plan, out, opts, tune_values, compilers=None):
                     prefer_vector_width=opts.get(
                         "prefer_vector_width"),
                     tune_values=values, llvm_version=llvm_version,
-                    target_triple=compilers.get("target_triple") or "")
+                    target_triple=compilers.get("target_triple") or "",
+                    export_pool_sleep=opts.get(
+                        "export_pool_sleep"))
                 ir = cg.generate()
             except (SyntaxError, ValueError) as e:
                 raise DriverError(f"{path}: error: {e}") from e
@@ -8296,7 +8790,10 @@ def _driver_build(plan, out, opts, tune_values, compilers=None):
             ll_paths.append(ll_path)
             header_path = os.path.join(work, os.path.basename(path))
             with open(header_path, "w") as f:
-                f.write(dsr_header_text(fns, os.path.basename(path)))
+                f.write(dsr_header_text(
+                    fns, os.path.basename(path),
+                    export_pool_sleep=opts.get(
+                        "export_pool_sleep")))
         native = plan["native_paths"]
         extra = opts.get("extra_flags") or []
         verbose = opts.get("verbose")
@@ -8381,6 +8878,7 @@ def _driver_tune(plan, opts, base_values, compilers):
          "cxx": opts.get("cxx"), "cc": opts.get("cc"),
          "extra": opts.get("extra_flags") or [],
          "target_triple": opts.get("target_triple"),
+             "export_pool_sleep": opts.get("export_pool_sleep"),
          "target": [opts.get("target_cpu"),
                     opts.get("target_features"),
                     opts.get("prefer_vector_width")]},
@@ -8525,6 +9023,7 @@ def _parse_driver_args(args):
             "llvm_version": None, "target_triple": None,
             "cxx": None, "cc": None,
             "tune": False, "cache_dir": None, "verbose": False,
+            "export_pool_sleep": None,
             "extra_flags": []}
     tune_values = {}
     inputs = []
@@ -8548,6 +9047,21 @@ def _parse_driver_args(args):
             out = value("-o")
         elif a == "--check":
             opts["check"] = True
+        elif a == "--export-pool-sleep" or \
+                a.startswith("--export-pool-sleep="):
+            if opts["export_pool_sleep"] is not None:
+                raise DriverError(
+                    "--export-pool-sleep given twice (one name "
+                    "per build; compile .dsr files separately to "
+                    "give each pool its own name)")
+            name = a[len("--export-pool-sleep"):]
+            name = name[1:] if name.startswith("=") else \
+                "dragster_pool_sleep"
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise DriverError(
+                    f"bad --export-pool-sleep name {name!r} "
+                    "(want a C identifier)")
+            opts["export_pool_sleep"] = name
         elif a in ("-v", "--verbose"):
             opts["verbose"] = True
         elif a.startswith("--simd-bits"):
@@ -8664,6 +9178,9 @@ usage: dragster -o OUT FILE...   build an executable (.dsr/.cpp/.c)
 
 options:
   --check                    check premises at run time
+  --export-pool-sleep[=NAME] export a C function that stops this
+                             module's pool workers spinning
+                             (default name: dragster_pool_sleep)
   --tune                     measure @tune candidates, then build
   --tune NAME=VALUE          pin a @tune knob to a value
   --simd-bits=N              SIMD width for vec<T> (default 512)
@@ -8694,6 +9211,7 @@ def main():
         return
     simd_bits = 512
     check = False
+    export_pool_sleep = None
     list_tunes = False
     target_cpu = None
     target_features = None
@@ -8708,6 +9226,19 @@ def main():
             simd_bits = int(a.split("=", 1)[1])
         elif a == "--check":
             check = True
+        elif a == "--export-pool-sleep" or \
+                a.startswith("--export-pool-sleep="):
+            if export_pool_sleep is not None:
+                raise SystemExit(
+                    "--export-pool-sleep given twice")
+            _name = a[len("--export-pool-sleep"):]
+            _name = _name[1:] if _name.startswith("=") else \
+                "dragster_pool_sleep"
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _name):
+                raise SystemExit(
+                    f"bad --export-pool-sleep name {_name!r} "
+                    "(want a C identifier)")
+            export_pool_sleep = _name
         elif a == "--list-tunes":
             list_tunes = True
         elif a.startswith("--target-cpu="):
@@ -8772,7 +9303,8 @@ def main():
                      prefer_vector_width=prefer_vector_width,
                      tune_values=tune_values,
                      llvm_version=llvm_version,
-                     target_triple=target_triple)
+                     target_triple=target_triple,
+                     export_pool_sleep=export_pool_sleep)
         ir = cg.generate()
     except (SyntaxError, ValueError) as e:
         raise SystemExit(f"{src_path}: error: {e}") from e
