@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""字句と小さな文法のテスト。
+"""字句と小さな文法のテスト: 16進・2進の整数リテラルと、エラーの行番号。
 
+- 0x1F / 0X1f / 0b101 は10進リテラルと同じ値・同じ扱いになる
+  （式・const・型の中の定数式・u64 の全ビット）
+- 0xG1 / 0b102 / 0x のような壊れたリテラルは行番号付きエラー
 - vec の添字が定数でないとき・範囲外のときは行番号付きエラー
   （以前は変数添字で "line 0" と出ていた）
+- 実行時照合（clang があれば）: 16進・2進の値を実行して確かめる
 
 実行: python3 test_syntax.py
 """
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,6 +48,46 @@ def expect_error(name, src, want=None, **kw):
     check(name + " (should error)", False)
 
 
+# --- 16進・2進リテラル ---
+toks = [t.text for t in tokenize("a = 0x1F + 0X1f + 0b101 + 0B11 + 10")
+        if t.kind == "num"]
+check("hex/binary literals become decimal tokens",
+      toks == ["31", "31", "5", "3", "10"], repr(toks))
+
+SAME = {
+    "hex": "fn f() -> i32 { return 0xFF }",
+    "dec": "fn f() -> i32 { return 255 }",
+}
+ir_hex = compile_src(SAME["hex"])
+ir_dec = compile_src(SAME["dec"])
+check("0xFF compiles to the same IR as 255", ir_hex == ir_dec)
+
+ir = compile_src("""
+const LANES = 0x10
+const MASK = 0b1111
+fn g(v: vec<i32, LANES>) -> i32 {
+    return hsum(v) & MASK
+}
+fn h() -> u64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+""")
+check("hex const as vec width", "<16 x i32>" in ir)
+check("binary const in expression", "and i32" in ir and ", 15" in ir)
+check("u64 all ones from hex", "ret i64 -1" in ir or
+      "18446744073709551615" in ir, ir[-400:])
+
+check("hex in range type gives the same IR as decimal",
+      compile_src("fn r(x: int<0..0xFF>) -> i32 { return x }")
+      == compile_src("fn r(x: int<0..255>) -> i32 { return x }"))
+
+expect_error("bad hex digit", "fn f() -> i32 {\n    return 0xG1\n}",
+             "line 2: bad integer literal '0xG1'")
+expect_error("bad binary digit", "fn f() -> i32 {\n    return 0b102\n}",
+             "line 2: bad integer literal '0b102'")
+expect_error("hex prefix only", "fn f() -> i32 {\n\n    return 0x\n}",
+             "line 3: bad integer literal '0x'")
+
 # --- vec 添字のエラー行番号 ---
 expect_error("variable vec index has a line number",
              "fn f(v: vec<i32,16>, i: i32) -> i32 {\n    return v[i]\n}",
@@ -51,6 +98,40 @@ expect_error("variable vec index message is not 'line 0'",
 expect_error("out-of-range vec index",
              "fn f(v: vec<i32,16>) -> i32 {\n\n    return v[16]\n}",
              "line 3: vec index must be a constant in 0..15, got 16")
+ir = compile_src("fn f(v: vec<i32,16>) -> i32 { return v[0x3] }")
+check("hex constant vec index", "extractelement" in ir and "i32 3" in ir)
+
+# --- 実行時照合 ---
+RUN_SRC = """
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+const MASK = 0xFF
+fn main() -> i32 {
+    a: u64 = 0x1FF
+    b: u64 = 0b1010
+    c: u64 = 0xFFFFFFFFFFFFFFFF
+    e: i32 = 0x7FFFFFFF
+    printf("%llu %llu %llx %d %d\\n", a & u64(MASK), b, c, e, MASK)
+    return 0
+}
+"""
+CLANG = shutil.which("clang")
+if CLANG is None:
+    print("skip runtime tests: clang not found")
+else:
+    with tempfile.TemporaryDirectory() as td:
+        ll = os.path.join(td, "lit.ll")
+        with open(ll, "w") as f:
+            f.write(compile_src(RUN_SRC))
+        exe = os.path.join(td, "lit")
+        r = subprocess.run([CLANG, "-O2", ll, "-o", exe],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            check("runtime build", False, r.stderr[-600:])
+        else:
+            r = subprocess.run([exe], capture_output=True, text=True)
+            want = "255 10 ffffffffffffffff 2147483647 255"
+            check("runtime hex/binary values", r.stdout.strip() == want,
+                  repr(r.stdout))
 
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")

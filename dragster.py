@@ -305,6 +305,7 @@ TOKEN_RE = re.compile(r"""
     (?P<comment>//[^\n]*)
   | (?P<ws>\s+)
   | (?P<op>\.\.\.|\.\.=|\.\.|->|&&|\|\||<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
+  | (?P<hexnum>0[xXbB][0-9A-Za-z_]*)
   | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
   | (?P<string>"(?:[^"\\\n]|\\.)*")
@@ -331,6 +332,18 @@ def tokenize(src, filename=""):
         line += text.count("\n")
         if kind in ("comment", "ws"):
             continue
+        if kind == "hexnum":
+            # 16進 0x1F / 2進 0b101 は10進の num トークンに直して渡す
+            # （以降の処理は10進リテラルと同じ）
+            if re.fullmatch(r"0[xX][0-9A-Fa-f]+", text):
+                text = str(int(text[2:], 16))
+            elif re.fullmatch(r"0[bB][01]+", text):
+                text = str(int(text[2:], 2))
+            else:
+                raise SyntaxError(
+                    f"{_loc(filename, tok_line)}: bad integer literal "
+                    f"{text!r} (hex is 0x1F, binary is 0b101)")
+            kind = "num"
         toks.append(Tok(kind, text, tok_line, filename))
     toks.append(Tok("eof", "", line, filename))
     return toks
