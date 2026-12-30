@@ -73,7 +73,18 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
   **書くだけで再読しないストリーミング出力に限る**。読み書きする
   saxpy のような処理では全サイズで負けることを実測済み）、`fma(a,b,c)`、
   `hsum(v)` / `hmin(v)` / `hmax(v)`（水平リダクション。整数vecも可）、
-  `prefetch(p,i)`、比較マスク `vmask(cond: vec<i1,N>) -> u64`
+  `prefetch(p,i)`、範囲の先読み `prefetch_range(p, i, n)`（p+i から
+  n 要素ぶんを先頭から64バイトおきに ceil(n*要素サイズ/64) 回 prefetch。
+  n は定数（const・tune_ 可）、64線まで。p+i が64バイト境界なら範囲の
+  キャッシュ線をちょうど覆う。境界でなければ最後の1線が漏れうる。
+  ランダムに選ぶ行を、使う数行前に丸ごと読ませる用）、
+  レーンをまたぐ可変並べ替え `vperm(t, idx)`（レーン i に
+  `t[idx[i] mod N]`。番号の下位 log2(N) ビットだけ見る。表は整数・
+  f32・f64 の vec、番号は同じレーン幅・レーン数の整数 vec。符号帳
+  （4ビット番号 + 16値の表）を1命令で引く用。AVX-512 / AVX2 では
+  vpermd・vpermps・vpermq・vpermpd・vpermw・vpermb 1命令、
+  `--target-features` で機能が無い場合と x86 以外は同じ結果の
+  汎用IR）、比較マスク `vmask(cond: vec<i1,N>) -> u64`
   （レーンiがビットi、N<=64）、末尾ゼロ `cttz(x: u64) -> i32`
   （x=0 なら64。SIMD線形探索で一致位置を取り出す用。整数vecも可）、
   ビット演算 `popcnt(x)` / `ctlz(x)`（u64 -> i32 0..64、整数vecは

@@ -368,7 +368,8 @@ BUILTINS = ("min", "max", "clamp", "u64", "i32", "f16", "f32", "f64", "addcarry"
             "dragster_pool_sleep",
             "i8", "u8", "i16", "u16", "u32",
             "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
-            "prefetch", "maddubs", "maddubs_fallback", "maddwd",
+            "prefetch", "prefetch_range", "maddubs", "maddubs_fallback",
+            "maddwd", "vperm",
             "vpdpbusd", "vpdpbusd_fallback",
             "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz", "vcompress",
             "vexpand",
@@ -2138,7 +2139,7 @@ class Codegen:
         def has_call(x):
             if isinstance(x, Node):
                 if x.op == "call" and x.value not in (
-                        "prefetch", "dragster_pool_sleep"):
+                        "prefetch", "prefetch_range", "dragster_pool_sleep"):
                     return x
                 for a in x.args:
                     r = has_call(a)
@@ -4533,6 +4534,74 @@ class Codegen:
                               f"({ty_in} {a[0]}, {ty_in} {b[0]})")
                 return (r, f"vec:i16:{na // 2}", None)
             return self._maddubs_fallback(a, b)
+        if name == "vperm":
+            # vperm(t, idx): レーン i に t[idx[i] mod N]（レーンをまたぐ
+            # 可変並べ替え。下位 log2(N) ビットだけ見る）。符号帳の
+            # 番号→値の引き当て用。x86 では vpermd / vpermps / vpermq /
+            # vpermw / vpermb 1命令。機能が無い・x86 以外は同じ結果の
+            # extractelement / insertelement 列
+            t, ix = vals
+            if not (is_vec(t[1]) and is_vec(ix[1])):
+                raise ValueError(
+                    "vperm needs vec<T,N> table and integer vec<_,N> index, "
+                    f"got {self._kind_desc(t[1])} and {self._kind_desc(ix[1])}")
+            et, nt = vec_parts(t[1])
+            ei, ni = vec_parts(ix[1])
+            ibits = {"i8": 8, "u8": 8, "i16": 16, "u16": 16, "i32": 32,
+                     "u32": 32, "u64": 64, "i64": 64}
+            bits = dict(ibits, float=32, double=64)
+            if et not in bits or ei not in ibits:
+                raise ValueError(
+                    f"vperm: table must be an integer/f32/f64 vec and index "
+                    f"an integer vec, got {self._kind_desc(t[1])} and "
+                    f"{self._kind_desc(ix[1])}")
+            if bits[et] != ibits[ei] or nt != ni:
+                raise ValueError(
+                    f"vperm: table and index need the same lane width and "
+                    f"lane count, got {self._kind_desc(t[1])} and "
+                    f"{self._kind_desc(ix[1])}")
+            if nt & (nt - 1) or nt < 2:
+                raise ValueError(f"vperm: lane count must be a power of 2 (>=2), got {nt}")
+            fl = et in ("float", "double")
+            key = (bits[et], nt, fl)
+            intr = {
+                (32, 16, False): ("llvm.x86.avx512.permvar.si.512", ("avx512f",)),
+                (32, 16, True): ("llvm.x86.avx512.permvar.sf.512", ("avx512f",)),
+                (32, 8, False): ("llvm.x86.avx2.permd", ("avx2",)),
+                (32, 8, True): ("llvm.x86.avx2.permps", ("avx2",)),
+                (64, 8, False): ("llvm.x86.avx512.permvar.di.512", ("avx512f",)),
+                (64, 8, True): ("llvm.x86.avx512.permvar.df.512", ("avx512f",)),
+                (16, 32, False): ("llvm.x86.avx512.permvar.hi.512", ("avx512bw",)),
+                (16, 16, False): ("llvm.x86.avx512.permvar.hi.256", ("avx512bw", "avx512vl")),
+                (16, 8, False): ("llvm.x86.avx512.permvar.hi.128", ("avx512bw", "avx512vl")),
+                (8, 64, False): ("llvm.x86.avx512.permvar.qi.512", ("avx512vbmi",)),
+                (8, 32, False): ("llvm.x86.avx512.permvar.qi.256", ("avx512vbmi", "avx512vl")),
+                (8, 16, False): ("llvm.x86.avx512.permvar.qi.128", ("avx512vbmi", "avx512vl")),
+            }.get(key)
+            ty = llvm_of_kind(t[1])
+            ity = llvm_of_kind(ix[1])
+            if intr and self.gpu_kind is None \
+                    and all(self._has_feature(f) for f in intr[1]):
+                self.declare(f"declare {ty} @{intr[0]}({ty}, {ity})")
+                r = self.fresh("vperm")
+                self.cur.emit(f"  {r} = call {ty} @{intr[0]}"
+                              f"({ty} {t[0]}, {ity} {ix[0]})")
+                return (r, t[1], None)
+            # 汎用IR: 各レーンで idx & (N-1) を取り出して並べる
+            ie = f"i{ibits[ei]}"
+            el = ty[ty.index("x ") + 2:-1]
+            cur = "poison"
+            for i in range(nt):
+                a = self.fresh("vpi")
+                self.cur.emit(f"  {a} = extractelement {ity} {ix[0]}, i32 {i}")
+                m = self.fresh("vpm")
+                self.cur.emit(f"  {m} = and {ie} {a}, {nt - 1}")
+                v = self.fresh("vpv")
+                self.cur.emit(f"  {v} = extractelement {ty} {t[0]}, {ie} {m}")
+                nxt = self.fresh("vpo")
+                self.cur.emit(f"  {nxt} = insertelement {ty} {cur}, {el} {v}, i32 {i}")
+                cur = nxt
+            return (cur, t[1], None)
         if name == "maddwd":
             a, b = vals
             if not (is_vec(a[1]) and is_vec(b[1])):
@@ -5013,11 +5082,12 @@ class Codegen:
                 "popcnt", "ctlz", "bswap", "bitrev")},
             **{n: 2 for n in (
                 "vload", "prefetch", "maddubs", "maddubs_fallback",
-                "maddwd", "pext", "pdep")},
+                "maddwd", "vperm", "pext", "pdep")},
             **{n: 0 for n in ("barrier", "dragster_pool_sleep")},
             **{n: 3 for n in (
                 "wmma",
                 "clamp", "fma", "vstore", "vstore_nt", "vpdpbusd",
+                "prefetch_range",
                 "vpdpbusd_fallback", "addcarry")},
             **{n: 4 for n in ("vcompress", "vexpand")},
         }
@@ -5427,7 +5497,47 @@ class Codegen:
                          "i32 immarg, i32 immarg)")
             self.cur.emit(f"  call void @llvm.prefetch(ptr {gep}, i32 0, i32 3, i32 1)")
             return (None, "void", None)
-        if name in ("maddubs", "maddubs_fallback", "maddwd",
+        if name == "prefetch_range":
+            # prefetch_range(p, i, n): p+i から n 要素ぶんを、先頭から64バイト
+            # おきに prefetch する（ceil(n*要素サイズ/64) 回。n は定数）。
+            # p+i が64バイト境界なら範囲の全キャッシュ線をちょうど覆う。
+            # 境界でないときは最後の1線が漏れうる（呼ぶ側で n を足す）
+            p = self.gen_expr(node.args[0])
+            if not is_ptr_kind(p[1]):
+                raise ValueError(
+                    f"prefetch_range needs ptr, got {self._kind_desc(p[1])}")
+            elem = p[1].removeprefix("ptr_")
+            cenv = dict(self.consts)
+            cenv.update({f"tune_{k}": v for k, v in self.tune_values.items()})
+            nv = eval_const_expr(node.args[2], cenv)
+            if not isinstance(nv, int) or nv <= 0:
+                raise ValueError(
+                    "prefetch_range: n (3rd arg) must be a positive "
+                    "compile-time constant")
+            esz = self.size_of_kind(elem)
+            nbytes = nv * esz
+            nlines = (nbytes + 63) // 64
+            if nlines > 64:
+                raise ValueError(
+                    f"prefetch_range: {nlines} lines (>64); split the range")
+            self.check_ptr_access(node.args[0], p[2], False, "prefetch")
+            idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32",
+                                      node.args[1], None, "index")[0]
+            gep = self.fresh("pfgep")
+            self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
+                          f"ptr {p[0]}, i32 {idx}")
+            self.declare("declare void @llvm.prefetch(ptr, i32 immarg, "
+                         "i32 immarg, i32 immarg)")
+            for k in range(nlines):
+                a = gep
+                if k:
+                    a = self.fresh("pfgep")
+                    self.cur.emit(f"  {a} = {self.gep_kw} i8, ptr {gep}, "
+                                  f"i64 {64 * k}")
+                self.cur.emit(f"  call void @llvm.prefetch(ptr {a}, i32 0, "
+                              f"i32 3, i32 1)")
+            return (None, "void", None)
+        if name in ("maddubs", "maddubs_fallback", "maddwd", "vperm",
                     "vpdpbusd", "vpdpbusd_fallback"):
             return self.gen_int_dot(name, node)
         if name == "vmask":
@@ -5672,7 +5782,7 @@ class Codegen:
     # ----- 文 -----
     # 第1引数のポインタを通して読み書きするだけの組み込み（取り込まない）
     _PTR_ACCESS_CALLS = ("vload", "vstore", "vstore_nt", "prefetch",
-                         "vcompress", "vexpand")
+                         "prefetch_range", "vcompress", "vexpand")
 
     def ptr_param_captured(self, body, pname):
         """引数ポインタ pname を本体が取り込みうるか（保守的）。

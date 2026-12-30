@@ -924,6 +924,8 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
 | `vstore(p, i, v)` | `ptr<T,mut>`, 添字, `vec<T,N>` | void | `p+i` へベクトルストア。要素型は完全一致必須（符号違いもエラー） |
 | `vstore_nt(p, i, v)` | 同上 | void | ノンテンポラルストア。再読しない出力専用 |
 | `prefetch(p, i)` | `ptr<T>`, 添字 | void | 読み取り用プリフェッチ（最高局所性ヒント） |
+| `prefetch_range(p, i, n)` | `ptr<T>`, 添字, 定数 n | void | `p+i` から n 要素ぶんを先頭から64バイトおきに ceil(n*要素サイズ/64) 回 prefetch（n は const・tune_ 可、64線まで）。`p+i` が64バイト境界なら範囲をちょうど覆う。ランダムに選ぶ行を数行前に丸ごと読ませる用 |
+| `vperm(t, idx)` | `vec<T,N>`（整数・f32・f64）, 同じレーン幅・レーン数の整数 vec | `vec<T,N>` | レーン i に `t[idx[i] mod N]`（番号の下位 log2(N) ビットだけ見る）。符号帳の番号→値の引き当て用。i32/u32/f32 ×16・×8、u64/f64 ×8、i16 ×32/16/8、i8 ×64/32/16 は vpermd/ps/q/pd/w/b 1命令（i16 の ×16/×8 と i8 は AVX-512 BW/VBMI(+VL)）。機能が無ければ同じ結果の汎用IR |
 | `fma(a, b, c)` | f16/f32/f64 または vec ×3 | 同型 | `a*b+c` を1回の丸めで。fast前提で再結合可 |
 | `local_id(d)` / `group_id(d)` | 定数 0/1/2 | `i32` | GPU の組内番号 / 組番号。GPU triple 専用 |
 | `barrier()` | なし | void | GPU の組内同期（メモリ順序付き）。GPU triple 専用 |
