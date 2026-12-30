@@ -126,7 +126,8 @@ clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 ./bench_nn_check
 ```
 
-対応プラットフォームは現状 Linux x86_64（glibc）専用。
+対応プラットフォームは Linux x86_64（glibc）と Windows（MSVC ターゲットの
+clang）。Windows では `@parallel` だけが使えない（`@parallel(host)` は使える）。
 生成した `.ll` を読む clang は LLVM 18 以上が必要（17以下は未対応）。
 対象版は既定で手元の `clang --version` から自動判定する。
 別のマシンの clang 向けに生成する場合は `--llvm-version=18` のように
@@ -352,8 +353,8 @@ fn saxpy(x: ptr<f32>, y: ptr<f32, mut>, a: f32, n: i32) -> void {
   `@group(N)` の N が32の倍数でないとエラー。他の対象でもエラー
 - `sqrt(x)` は f32 の平方根（`llvm.sqrt`）、`rsqrt(x)` は逆平方根
   （gfx1201 では `llvm.amdgcn.rsq`、他の対象ではエラー）
-- vec から1要素読む `t[i]` が使える（i は定数。`@unroll(full)` の
-  ループ変数も定数として扱う）
+- vec から1要素読む `t[i]` が使える（i は定数。CPU 向けでも使える。
+  `@unroll(full)` のループ変数も定数として扱う）
 - カーネル内のローカル配列 `arr: array<f32, N>` / `array<f16, N>` /
   `rows: array<vec<f32, 8>, N>` / `array<vec<f16, 8>, N>`
   （初期化なし宣言、要素は添字で書く）。
@@ -526,9 +527,11 @@ fn relu(x: f32<fast>) -> f32<fast> {
 | `@inline` | 関数 | 常にインライン化 |
 | `@fastmath` | 関数 | 関数全体に fast-math 前提 |
 | `@tune(name=[候補,...])` | 関数 / for | 候補つまみ（6.5節） |
-| `@assume(式)` | 関数 / for / if / 文 | 前提宣言（下記） |
+| `@kernel` | 関数 | GPU カーネルの入口（4節） |
+| `@group(N)` | 関数 | GPU の1組の人数（`@kernel` と併記、4節） |
+| `@assume(式)` | 関数 / for / while / if / 文 | 前提宣言（下記） |
 | `@simd` / `@simd(N)` | for | 自動ベクトル化と幅指定 |
-| `@unroll` / `@unroll(N)` / `@unroll(full)` | for | ループ展開 |
+| `@unroll` / `@unroll(N)` / `@unroll(full)` | for / while | ループ展開 |
 | `@interleave(N)` | for | インターリーブ数 |
 | `@ivdep` | for | 依存なし前提でベクトル化 |
 | `@parallel` / `@parallel(N)` | for | 並列実行（6.4節） |
@@ -542,7 +545,7 @@ fn relu(x: f32<fast>) -> f32<fast> {
 - `@assume(式)`: コンパイラへの前提宣言。式は複数トークンで書ける
   （`@assume(n % 64 == 0)`）。本番では `llvm.assume` になり、
   `--check` 版では実行時検査になって、嘘なら abort する。
-  関数・forループ・if・任意の文の前に置ける。if の前では
+  関数・for / while ループ・if・任意の文の前に置ける。if の前では
   `@likely` / `@unlikely` / `@branchless` と併用でき、複数並べる
   こともできる（条件評価の前に前提を宣言する）。型で書けない前提
   （例: 長さが16の倍数）の最後の手段。乱用しない。
