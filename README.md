@@ -124,6 +124,7 @@ dragster --help                        # オプション一覧
 - `test_dragster.py` — 回帰テスト全般（型・前提・`--check`・`@parallel`・
   ドライバー・import など）
 - `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
+- `test_syntax.py` — 16進・2進の整数リテラルとエラーの行番号
 - `test_bits.py` — ビット演算の組み込み（popcnt / ctlz / cttz / bswap /
   bitrev / pext / pdep / bmaskN）と VNNI の LTO リンク
 - `test_parallel_host.py` — `@parallel(host)` の分割とプール sleep
