@@ -1322,10 +1322,11 @@ class Parser:
         # name[i].field / name.inner.field
         lhs = Node("var", [], name)
         while True:
+            lb = self.peek()
             if self.accept("["):
                 idx = self.parse_expr()
                 self.expect("]")
-                lhs = Node("index", [lhs, idx])
+                lhs = Node("index", [lhs, idx], line=lb.line, file=lb.file)
             elif self.peek().text == ".":
                 self.next()
                 fname_tok = self.next()
@@ -1524,10 +1525,11 @@ class Parser:
         else:
             node = Node("var", [], t.text)
         while True:
+            lb = self.peek()
             if self.accept("["):
                 idx = self.parse_expr()
                 self.expect("]")
-                node = Node("index", [node, idx])
+                node = Node("index", [node, idx], line=lb.line, file=lb.file)
             elif self.peek().text == ".":
                 self.next()
                 fname_tok = self.next()
@@ -3792,11 +3794,16 @@ class Codegen:
                             pass
                 _i = eval_const_expr(idx_node, _cenv)
                 _elem, _n = vec_parts(_bv[1])
-                if _i is None or not (0 <= _i < _n):
+                if _i is None:
                     raise ValueError(
                         f"{_loc(node.file, node.line)}: vec index "
-                        f"must be a constant in 0..{_n - 1}, "
-                        f"got {_i!r}")
+                        f"must be a constant in 0..{_n - 1} (a variable "
+                        f"index is not supported; store the vec with "
+                        f"vstore and read the element, or use a constant)")
+                if not (0 <= _i < _n):
+                    raise ValueError(
+                        f"{_loc(node.file, node.line)}: vec index "
+                        f"must be a constant in 0..{_n - 1}, got {_i}")
                 r = self.fresh("extract")
                 self.cur.emit(
                     f"  {r} = extractelement {llvm_of_kind(_bv[1])} "
