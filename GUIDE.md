@@ -1,7 +1,9 @@
 # Dragster 書き方指南
 
 Dragsterを書く人間とAIのための指南。仕様の正本は [SPEC.md](SPEC.md)、
-実測の正本は [BENCH.md](BENCH.md)。ここは「どう書けば速くて壊れないか」の作法。
+実測の正本は [BENCH.md](BENCH.md)、同梱ライブラリは [LIBRARY.md](LIBRARY.md)。
+ここは「どう書けば速くて壊れないか」の作法。文法・組み込み・注釈の
+細かい規則はここでは繰り返さず、SPEC.md の節を示す。
 
 Dragsterの前提は一つだけ。
 
@@ -33,7 +35,7 @@ Dragsterの前提は一つだけ。
    - 6.3 依存チェーン・ロード結合・シャッフル
    - 6.4 `@parallel`
    - 6.5 `@tune` 候補の作り方
-7. 組み込み関数一覧
+7. 組み込み関数で迷いやすいところ
 8. `--check` 前提検査版の回し方
 9. 照合テストの書き方
    - 9.1 整数は完全一致、浮動小数点は許容誤差
@@ -78,35 +80,24 @@ fn sort_and_find(a: ptr<i32, noalias, nonnull, align=64, mut>,
 }
 ```
 
-実例は `examples/stdlib_import.dsr`。作法は次の通り。
+実例は `examples/stdlib_import.dsr`。規則の全体は SPEC.md 7節。作法は次の通り。
 
-- 文法は `import "パス.dsrh";`（末尾のセミコロンは任意）。
-  トップレベル（関数・`const` と同じ階層）でのみ書ける。
-  関数の中には書けない。`import` は予約語。
-- パスは **import するファイルの場所からの相対解決**。
+- パスは **import するファイルの場所からの相対** で書く。
   コンパイラを実行するカレントディレクトリには依存しないので、
   どこからビルドしても同じヘッダが読まれる。絶対パスも書けるが、
-  持ち運びできなくなるので相対が既定。
-- import できるのは `.dsrh` のみ。`.dsr` を指すとエラーになる
-  （ヘッダかどうかが拡張子で見えるようにするため）。
-- その位置にヘッダの中身が展開される。`const` の宣言順は展開順
-  （ヘッダの `const` は import より後で使える。import より前では
-  使えない）。関数は前方参照できるので、import の位置によらず呼べる。
+  持ち運びできなくなるので相対が既定。同梱の `stdlib.dsrh` /
+  `nitro.dsrh` / `shogi.dsrh` は、手元に同名ファイルが無ければ
+  パッケージ同梱のものが読まれる。
+- `const` はヘッダの展開順に決まるので、ヘッダの `const` は import より
+  後でだけ使える。関数は前方参照できるので、import の位置によらず呼べる。
 - **名前空間はない。** ヘッダの関数・`const` は読み込み側と同じ
-  名前空間に入る。同名関数の重複定義・同名 `const` は、両方の
-  定義位置（ファイルと行番号）を出したエラーになる。
-  パッケージ側は関数名に接頭辞を付けるなどして衝突を避けること。
-- 同じファイルの重複 import は2回目以降を黙って飛ばす
-  （インクルードガード相当。`./` 経由・`../` 経由・シンボリック
-  リンク経由でも実パスで判定するので1回だけ入る）。
-  ダイヤモンド import（共通ヘッダを2経路から読む）も1回だけ。
-- 循環 import は経路付きエラー（`circular import: a.dsr -> b.dsrh -> a.dsrh`）。
-  自己 import も循環として止まる。
-- ヘッダが見つからない場合は、探した実パスを出したエラーになる。
-- ヘッダ内のエラーはヘッダのファイル名と行番号で出る
-  （`path/to/header.dsrh: line N: ...`）。
-- import パスの文字列は式中の文字列リテラルとは別物。
-  パスの区切りは `/`（エスケープは `\"` と `\\` のみ）。
+  名前空間に入り、同名は両方の定義位置を出したエラーになる。
+  パッケージ側は関数名に接頭辞を付けて衝突を避けること
+  （`nitro_` / `shogi_` のように）。
+- 同じヘッダを何度・どの経路で import しても1回だけ入る。
+  循環 import と見つからないヘッダはエラーで止まる。
+- ヘッダの関数は `weak_odr` で出るので、同じヘッダを import した `.dsr` を
+  複数リンクしても多重定義にならない。
 
 ## 3. 最小の流れ
 
@@ -124,17 +115,20 @@ clang++ -O3 -march=native bench/bench_nn.cpp nn_check.ll -o bench_nn_check
 ./bench_nn_check
 ```
 
-対応プラットフォームは Linux x86_64（glibc）と Windows（MSVC ターゲットの
-clang）。Windows では `@parallel` だけが使えない（`@parallel(host)` は使える）。
-生成した `.ll` を読む clang は LLVM 18 以上が必要（17以下は未対応）。
-対象版は既定で手元の `clang --version` から自動判定する。
-別のマシンの clang 向けに生成する場合は `--llvm-version=18` のように
-明示する（版で書き方が変わる `captures(none)` / `range(...)` 属性を
-対象版に合わせて切り替える。詳細は README の「必要な clang の版」）。
+`pip install dragster` した後は `python3 dragster.py` の代わりに
+`dragster` と書ける。生成した `.ll` を読む clang は LLVM 18 以上で、
+対象版は手元の `clang --version` から自動判定する（別マシンの clang
+向けは `--llvm-version=18` のように明示。SPEC.md 15節）。
 対象CPUを明示したい場合は `--target-cpu=` / `--target-features=` /
 `--prefer-vector-width=` を付ける。付けないとビルド機ネイティブ前提になる。
-エラーメッセージには行番号が付く（`line N: ...`。import した
-ヘッダの中のエラーは `ヘッダのパス: line N: ...`）。
+対応プラットフォームは Linux x86_64（glibc）と Windows（MSVC ターゲットの
+clang）。Windows では `@parallel` だけが使えない（`@parallel(host)` は使える）。
+エラーメッセージには行番号が付く（`line N: ...`）。
+
+書き始める前に SPEC.md 2節（字句と基本の書き方）を一度見ておくと、
+引っかかりやすい所が分かる: `else if` は無い（`else { if ... }`）、
+変数は初期値付きで宣言する、整数リテラルは10進のみ、
+複合代入に `%=` `<<=` `>>=` は無い。
 
 ### 3.1 単体で動かす（extern / main / 文字列リテラル）
 
@@ -288,6 +282,7 @@ fn count_bits(x: u64) -> i32 {
 ### 3.4 ドライバーで実行ファイルまで作る
 
 `-o OUT FILE...` を付けると、`.ll` 生成からリンクまで一撃でやる。
+規則の全体（探索順・生成ヘッダーの型対応・Windows・triple）は SPEC.md 14節。
 
 ```sh
 python3 dragster.py -o hello examples/hello.dsr
@@ -295,22 +290,14 @@ python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
 ```
 
-- C/C++ 側は `#include <lev.dsr>` と書いてよい（引用符の
-  `"lev.dsr"` はエラーで止まる）。ドライバーが
-  `lev.dsr` を探して変換し、`extern "C"` 宣言ヘッダーを作業用
-  フォルダに同じ名前で書き出して `-I` で渡す。見つからない場合は
+- C/C++ 側は `#include <lev.dsr>` と書く（引用符の `"lev.dsr"` は
+  エラーで止まる）。ドライバーが `lev.dsr` を探して変換し、
+  `extern "C"` 宣言ヘッダーを渡す。見つからない場合は
   探索した場所を出したエラーになるので、`.dsr` を明示入力するか
   `-I<dir>` を足す
 - 既定は clang/clang++ `-O3 -march=native -flto`。
   `--cxx=g++` では `.ll` だけ clang で `.o` にして残りは g++
-  （LTO ビットコードは g++ が読めないため、その分だけ最適化の
-  境界が切れる）
-- Windows（MSVCターゲットの clang）では `-flto` 用に
-  `-fuse-ld=lld` が既定で付き（自分で `-fuse-ld=` を指定したら
-  そちらが優先）、`-pthread` は付かない。`-o hello` のように
-  拡張子が無ければ `hello.exe` になる。生成 `.ll` の target
-  triple はビルド用 clang の実効 triple を書くので
-  `-Woverride-module` 警告は出ない（datalayout は書かない）
+  （LTO の境界が切れる分、最適化が弱くなる）
 - `--tune`（値なし）は `@tune` 候補を実測して選んでからビルドする。
   候補の実行ファイルを繰り返し走らせるので、ベンチマーク的な
   プログラム向け。自己照合して失敗時に非0で落ちる形にしておくこと
@@ -332,37 +319,28 @@ fn saxpy(x: ptr<f32>, y: ptr<f32, mut>, a: f32, n: i32) -> void {
 }
 ```
 
-- `@kernel` は戻り値 `void` のみ。AMD は `--target-triple=amdgcn-amd-amdhsa`、
-  NVIDIA は `--target-triple=nvptx64-nvidia-cuda` で出す。CPU 向けに書くと
-  行番号付きエラーになる
-- カーネルの `ptr` 引数は GPU 大域メモリ `ptr addrspace(1)`。入口で汎用 ptr へ
-  移すので、本体は通常の `p[i]` 読み書き・ポインタ演算・関数受け渡しがそのまま使える
-- `local_id(d)` は組内の番号、`group_id(d)` は組の番号（d は定数 0/1/2）。
-  `barrier()` は組内同期で、ワークグループ範囲のメモリ順序も付く
+規則の全体（対象 triple、`addrspace(1)` の扱い、`wmma`、ローカル配列）は
+SPEC.md 11節。書くときの要点:
+
+- AMD は `--target-triple=amdgcn-amd-amdhsa`、NVIDIA は
+  `--target-triple=nvptx64-nvidia-cuda` で出す。CPU 向けに `@kernel` を
+  書くとエラーになる
+- カーネルの `ptr` 引数は GPU 大域メモリ。本体は通常の `p[i]` 読み書き・
+  ポインタ演算・関数受け渡しがそのまま使える
 - `@group(N)` は1組の人数の宣言。起動側のブロック人数と合わせること
-- `f16` はメモリ上2バイトの半精度。`ptr<f16>` の読み書き、`f16(x)` / `f32(x)`
-  変換、`fma(a, b, c)` の f16 積和（`llvm.fma.f16`）が使える。
-  f16 同士の演算は f16 のまま、f32 と混ぜると f32 へ昇格する
+- `f16` 同士の演算は f16 のまま、f32 と混ぜると f32 へ昇格する
 - 浮動小数点の `min` / `max` は片方が NaN なら NaN でないほうを
   返す。NaN を消さずに範囲へ収めたい場合は `clamp(x, lo, hi)`
-  （x が NaN なら NaN。f32・f16 とその vec、CPU・GPU 共通）を使う
-- `wmma(a, b, c)` は行列専用命令（gfx1201・wave32 専用）。
-  `vec<f16,8>` ×2 と `vec<f32,8>` を受けて `vec<f32,8>` を返す。
-  `@group(N)` の N が32の倍数でないとエラー。他の対象でもエラー
-- `sqrt(x)` は f32 の平方根（`llvm.sqrt`）、`rsqrt(x)` は逆平方根
-  （gfx1201 では `llvm.amdgcn.rsq`、他の対象ではエラー）
-- vec から1要素読む `t[i]` が使える（i は定数。CPU 向けでも使える。
-  `@unroll(full)` のループ変数も定数として扱う）
-- カーネル内のローカル配列 `arr: array<f32, N>` / `array<f16, N>` /
-  `rows: array<vec<f32, 8>, N>` / `array<vec<f16, 8>, N>`
-  （初期化なし宣言、要素は添字で書く）。
+  （x が NaN なら NaN。CPU・GPU 共通）を使う
+- ローカル配列（`arr: array<f32, N>` 等、カーネル内だけ）は
   `@unroll(full)` と一緒に使うと添字が定数化してレジスタに載る。
   載らずに scratch（private segment）になると `--hsaco` が警告する
 - `.hsaco` まで1コマンド: `dragster --hsaco -o out.hsaco in.dsr`
   （既定 gfx1201。`--target-cpu` / `--target-triple` で変更可）
-- 例は `examples/gpu_saxpy.dsr` と `examples/gpu_wmma.dsr`。
+- 例は `examples/gpu_saxpy.dsr` と `examples/gpu_wmma.dsr`、
+  BoardMix gate の例が `examples/gpu_gate.dsr` / `examples/gpu_gate_packed.dsr`。
   HIP から読み込んで CPU の答えと比べる
-  確認プログラムは `examples/gpu_saxpy_hip.cpp`:
+  確認プログラムは `examples/gpu_saxpy_hip.cpp` と `examples/gpu_gate_hip.cpp`:
 
 ```sh
 python3 dragster.py --target-triple=amdgcn-amd-amdhsa --target-cpu=gfx1201 \
@@ -513,32 +491,9 @@ fn relu(x: f32<fast>) -> f32<fast> {
 
 ### 5.5 `@assume` とその他の注釈
 
-使える注釈は下表のものだけ。**一覧に無い注釈（打ち間違い含む）と
+使える注釈の一覧と配置は SPEC.md 8節。**一覧に無い注釈（打ち間違い含む）と
 配置違いはコンパイルエラーになる**（行番号付き）。黙って無視される
 ことはない。例えば `@paralel` と書けばエラーで止まる。
-
-| 注釈 | 配置 | 意味 |
-|---|---|---|
-| `@hot` | 関数 | ホットな関数のヒント |
-| `@cold` | 関数 | コールドな関数のヒント（配置・分岐） |
-| `@pure` | 関数 | 副作用なし宣言。メモリ読みは可、書き込み・static更新・並列実行は不可。嘘なら壊れる |
-| `@inline` | 関数 | 常にインライン化 |
-| `@fastmath` | 関数 | 関数全体に fast-math 前提 |
-| `@tune(name=[候補,...])` | 関数 / for | 候補つまみ（6.5節） |
-| `@kernel` | 関数 | GPU カーネルの入口（4節） |
-| `@group(N)` | 関数 | GPU の1組の人数（`@kernel` と併記、4節） |
-| `@assume(式)` | 関数 / for / while / if / 文 | 前提宣言（下記） |
-| `@simd` / `@simd(N)` | for | 自動ベクトル化と幅指定 |
-| `@unroll` / `@unroll(N)` / `@unroll(full)` | for / while | ループ展開 |
-| `@interleave(N)` | for | インターリーブ数 |
-| `@ivdep` | for | 依存なし前提でベクトル化 |
-| `@parallel` / `@parallel(N)` | for | 並列実行（6.4節） |
-| `@parallel(host)` | for | 呼ぶ側スレッドで担当範囲だけ実行（6.4節） |
-| `@acc` / `@acc(N)` | for | 縮約のアキュムレータ分割（既定4本、6.3節） |
-| `@multiple(N)` | for | ループ回数がNの倍数という前提（6.3節） |
-| `@likely` / `@likely(95)` | if | 条件が真である確率が高い（数字は真の百分率51..99、既定99） |
-| `@unlikely` / `@unlikely(95)` | if | 条件が偽である確率が高い（数字は偽の百分率51..99、既定99） |
-| `@branchless` | if | 両辺を常に評価して select にする（下記） |
 
 - `@assume(式)`: コンパイラへの前提宣言。式は複数トークンで書ける
   （`@assume(n % 64 == 0)`）。本番では `llvm.assume` になり、
@@ -815,15 +770,11 @@ fn scale(y: ptr<f32, mut>, x: ptr<f32>, n: i32) -> void {
 ```
 
 - 端数は前の part から1回ずつ配る（10回を3分割なら 4・3・3）。
-  `parts` が回数より多ければ余った part は何もしない。
-  `parts <= 0` や `part` が範囲外でも何もしない（落とさない）。
+  `parts` が回数より多い・`parts <= 0`・`part` が範囲外でも落とさない。
 - プールも pthread も出さないので Windows ターゲットでも使える。
-- 1つの関数に `@parallel(host)` は1個まで。通常の `@parallel` との
-  併用もエラー。ループの外のメモリ書き込み・関数呼び出しは
-  part ごとに繰り返されるのでエラー（ローカル変数の準備計算と
-  `return` はよい）。本体直下の `break`・`return` もエラー
-  （`continue` と入れ子ループの `break` はよい）。
-- 既に `part` / `parts` という引数がある関数はエラー（改名する）。
+- ループの外のメモリ書き込み・関数呼び出しは part ごとに繰り返されるので
+  エラーになる。準備計算はローカル変数で行う。他の制約（1関数に1個、
+  通常の `@parallel` と併用不可など）は SPEC.md 10節。
 
 #### プールを眠らせる: `--export-pool-sleep` と `dragster_pool_sleep()`
 
@@ -833,18 +784,11 @@ fn scale(y: ptr<f32, mut>, x: ptr<f32>, n: i32) -> void {
 起きる。計算の途中や、一度も `@parallel` を動かす前に呼んでも
 固まらない。
 
-既定では眠らせる関数は何も出さない（既存の `@parallel`
-プログラムの出力は従来通り）。出し方は2つある。
-
-- **C から呼ぶ**: コンパイルオプション `--export-pool-sleep` を
-  付けると、C から呼べる関数が出る（生成ヘッダーにも宣言が出る）。
-  `--export-pool-sleep=名前` で名前を変えられる（省略時は
-  `dragster_pool_sleep`）。`@parallel` が無い `.dsr` に付けると
-  エラー。
+- **C から呼ぶ**: `--export-pool-sleep`（名前を変えるなら
+  `--export-pool-sleep=名前`、省略時は `dragster_pool_sleep`）を付けると、
+  C から呼べる関数が出る（生成ヘッダーにも宣言が出る）。
 - **Dragster 内から呼ぶ**: 組み込み `dragster_pool_sleep()` を
-  呼ぶと、オプションなしでも使える。関数は internal で出て、
-  外には見えない。オプションと併用した場合は export された
-  関数を呼ぶ（実装は1つ）。
+  呼ぶ。オプションなしでも使える。
 
 **プールは `.dsr` ごとに別。2個リンクすると待機スレッドも
 2組になる。** 眠るのはその `.dsr` のプールだけなので、`@parallel`
@@ -910,90 +854,27 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
 - 選択は `--tune name=value`。候補リストに無い値・未宣言のつまみはエラー。
   `--list-tunes` でつまみ一覧をJSON出力できる。
 
-## 7. 組み込み関数一覧
+## 7. 組み込み関数で迷いやすいところ
 
-引数の順・型・戻り値・飽和/符号の扱い。推測で書かずここを見ること。
-引数個数の不足・余分は行番号付きコンパイルエラーになる
-（`min` / `max` のみ可変長で、1個は恒等。マスク単独は
-`vec<i32,N>` へ昇格する）。同名引数・`vec<T,0>`・空の範囲
-`int<10..5>` も宣言時点でコンパイルエラーになる。
+組み込み関数の引数の順・型・戻り値・飽和/符号の一覧と、演算子・マスクの
+規則は SPEC.md 9節と4節。推測で書かずそこを見ること。特に間違えやすいもの:
 
-| 組み込み | 引数 | 戻り値 | 意味・注意 |
-|---|---|---|---|
-| `vload(p, i)` | `ptr<T>`, 添字 | `vec<T,N>`（N=ネイティブ幅） | `p+i` からベクトルロード。アドレスはベクトル幅整列が前提 |
-| `vload16(p, i)` 等 | `ptr<T>`, 添字 | `vec<T,16>` | 明示幅ロード（数字がレーン数）。整列前提は同じ |
-| `vstore(p, i, v)` | `ptr<T,mut>`, 添字, `vec<T,N>` | void | `p+i` へベクトルストア。要素型は完全一致必須（符号違いもエラー） |
-| `vstore_nt(p, i, v)` | 同上 | void | ノンテンポラルストア。再読しない出力専用 |
-| `prefetch(p, i)` | `ptr<T>`, 添字 | void | 読み取り用プリフェッチ（最高局所性ヒント） |
-| `fma(a, b, c)` | f16/f32/f64 または vec ×3 | 同型 | `a*b+c` を1回の丸めで。fast前提で再結合可 |
-| `local_id(d)` / `group_id(d)` | 定数 0/1/2 | `i32` | GPU の組内番号 / 組番号。GPU triple 専用 |
-| `barrier()` | なし | void | GPU の組内同期（メモリ順序付き）。GPU triple 専用 |
-| `dragster_pool_sleep()` | なし | void | プールワーカのスピンを止めて眠らせる。次の `@parallel` で起きる（6.4節） |
-| `wmma(a, b, c)` | `vec<f16,8>`, `vec<f16,8>`, `vec<f32,8>` | `vec<f32,8>` | 行列専用命令。gfx1201・wave32（@group は32の倍数）専用 |
-| `sqrt(x)` | `f32` | `f32` | 平方根（llvm.sqrt） |
-| `rsqrt(x)` | `f32` | `f32` | 逆平方根。gfx1201 専用（llvm.amdgcn.rsq） |
-| `hsum(v)` | `vec<T,N>` | `T` | 水平和。浮動小数点は木状リダクション（丸めが変わる） |
-| `hmin(v)` / `hmax(v)` | `vec<T,N>` | `T` | 水平最小/最大。整数は符号に従う |
-| `min(a, b, ...)` / `max(a, b, ...)` | 同種の値（vec可） | 共通型 | 整数は共通型の符号に従う。浮動小数点は minnum/maxnum（片方がNaNならNaNでないほうを返す。両方NaNならNaN） |
-| `clamp(x, lo, hi)` | `f32`/`f16` またはその vec ×3 | 共通型 | NaNを通す浮動小数点clamp。**xがNaNならNaNを返す**（lo/hiがNaNでもNaN）。整数・f64はエラー（整数の飽和は `clamp_i8` 等）。lo/hiはリテラル・スカラーbroadcast可で、負のリテラルも相手の型に合わせる |
-| `maddubs(a, b)` | `vec<u8,N>`, `vec<i8,N>`（N偶数） | `vec<i16,N/2>` | ペア積和 `a[2i]*b[2i]+a[2i+1]*b[2i+1]`、**i16に飽和** |
-| `maddubs_fallback(a, b)` | 同上 | 同上 | 汎用IR版。結果は完全一致 |
-| `maddwd(a, b)` | `vec<i16,N>` ×2（N偶数） | `vec<i32,N/2>` | ペア積和、i32ラップ（飽和なし） |
-| `vpdpbusd(acc, a, b)` | `vec<i32,M>`, `vec<u8,4M>`, `vec<i8,4M>` | `vec<i32,M>` | 4要素積和を `acc` に加算。**飽和なし・ラップ**。引数順は acc が先 |
-| `vpdpbusd_fallback(acc, a, b)` | 同上 | 同上 | 汎用IR版。結果は完全一致 |
-| `clamp_i8(x)` | スカラー整数 / vec | `i8` / `vec<i8,N>` | **-128〜127** に飽和 |
-| `clamp_u8(x)` | スカラー整数 / vec | `u8` / `vec<u8,N>` | **0〜255** に飽和（0〜127ではない） |
-| `clamp_i16(x)` | スカラー整数 / vec | `i16` / `vec<i16,N>` | **-32768〜32767** に飽和 |
-| `vmask(cond)` | `vec<i1,N>`（比較結果、N≤64） | `u64` | レーンiがビットiのマスク |
-| `cttz(x)` | `u64` | `i32` | 末尾ゼロの個数。`x=0` なら64 |
-| `popcnt(x)` | `u64` / 整数vec | `i32`（0..64） / 同じvec | 立っているビットの数。vec はレーンごと（AVX-512 VPOPCNTDQ で `vpopcntq` 1命令） |
-| `ctlz(x)` | `u64` / 整数vec | `i32`（0..64） / 同じvec | 先頭ゼロの個数。`x=0` なら64（vec は要素のビット幅）。vec はレーンごと（AVX-512CD で `vplzcntq`） |
-| `cttz(x)`（vec） | 整数vec | 同じvec | レーンごとの末尾ゼロ（ゼロのレーンは要素のビット幅） |
-| `bswap(x)` | `u64` / 16bit以上の整数vec | `u64` / 同じvec | バイト順の反転。vec はレーンごと（`vpshufb` 1命令） |
-| `bitrev(x)` | `u64` / 整数vec | `u64` / 同じvec | ビット順の反転（ビット i がビット 63-i へ）。GFNI があれば `vgf2p8affineqb`（スカラーも xmm 経由で2命令。LLVM のままだと約15命令） |
-| `pext(x, m)` | `u64`, `u64` | `u64` | `m` の立っているビット位置の `x` のビットを下から詰める（BMI2 `pext`）。`--target-features` を明示して bmi2 が無ければ同じ結果のループ |
-| `pdep(x, m)` | `u64`, `u64` | `u64` | `x` の下位ビットを `m` の立っているビット位置へ順に散らす（BMI2 `pdep`。フォールバックは pext と同じ） |
-| `bmask8/16/32/64(x)` | `u64` | `vec<i1,N>` | `vmask` の逆。`x` の下位 N ビットのビット i をレーン i にしたマスク。ビットボードのマスを `vcompress` / `vexpand` / 三項演算子の条件にそのまま渡す（`kmov` 1命令） |
-| `vcompress(p, i, cond, v)` | `ptr<T,mut>`, 添字, `vec<i1,N>`, `vec<T,N>`（N≤64） | `i32` | condが真のレーンだけを `p+i` から隙間なく詰めて書き、書いた個数を返す（filter用）。書き込み位置がずれるので整列前提なし。AVX-512F/BWでは圧縮ストア1命令、無い環境ではスカラー列に展開（正しいが速くない） |
-| `vexpand(p, i, cond, v)` | `ptr<T>`, 添字, `vec<i1,N>`, `vec<T,N>`（N≤64） | `(vec<T,N>, i32)` | `p+i` から詰まった列を読み、condが真のレーンへ順に散らし、偽レーンは `v` の値を残す。読んだ個数も返すので `(w, d) = vexpand(...)` とタプルで受ける（filterの復元・疎な更新用）。整列前提なし。AVX-512F/BWでは展開ロード1命令、無い環境ではスカラー列に展開（正しいが速くない） |
-| `addcarry(a, b, carry)` | `u64` ×3 | `(sum, carry)` タプル | キャリー付き加算。`(s, c) = addcarry(a, b, c)` と受ける |
-| `swap(a, b)` | 変数名 ×2（文） | - | 変数の値を入れ替える |
-| `i8(x)` `u8(x)` `i16(x)` `u16(x)` `i32(x)` `u32(x)` `u64(x)` | 数値 | 各型 | 明示キャスト。縮小は**切り捨て**、符号はビット再解釈 |
-| `f16(x)` / `f32(x)` / `f64(x)` | 数値 | `f16` / `f32` / `f64` | 浮動小数点への明示キャスト |
-| `bitcast<T>(x)` | 数値スカラー / vec | `T`（数値スカラー / vec） | **同ビット幅のビット再解釈**。値変換ではない。幅違いは行番号付きエラー。対象型は明示必須 |
-
-broadcast（スカラーの全レーン複製）は組み込みではない。
-`kv: vec<i32,16> = key` のスカラー代入で書く（6.1節）。
-
-演算子の意味:
-
-- `>>` は符号付き型では算術シフト、符号なし型では論理シフト。
-  `<<` は左シフト。シフト量は左辺と同じ型に揃えられる。
-- `/` は符号付きで0方向切り捨て、符号なしで通常の除算。
-  `%` は剰余（符号は被除数に従う。`@assume(n % 64 == 0)` のように使える）。
-- 比較は共通型の符号に従う。vec同士の比較は `vec<i1,N>` を返し、
-  三項演算子と `vmask`、`vcompress` / `vexpand` の cond で使える。
-  マスク同士の `&` `|` `^` と `!` は `vec<i1,N>` のまま返るので、
-  範囲 filter は `(v > lo) & (v < hi)` と書ける。マスク同士の
-  算術（`+` `-` `*` `/` `%` `<<` `>>`）は `vec<i32,N>` へ昇格して
-  から計算する（`m << m` は 0/1 << 0/1 で 0/1/2）。片辺だけ
-  マスクの算術（`m + 1` / `m << 1`）はエラー。
-- マスクは値型として宣言できる。`m: vec<i1,16> = (v > lo) & (v < hi)`
-  と1回作って、`vcompress` / `vexpand` / `vmask` / 三項演算子で
-  再利用できる。関数の引数・戻り値にも置ける
-  （`fn flip(m: vec<i1,16>) -> vec<i1,16>`）。レーン数は明示必須で
-  （`vec<i1>` のネイティブ幅は無い）、代入は同レーン数のマスク同士
-  のみ。数値 vec・スカラー・リテラルからの代入（broadcast 含む）と
-  マスクから数値変数への代入はエラー（数値が欲しければ `vmask(m)`
-  か `m ? 1 : 0`）。マスク条件の三項演算子は両辺がスカラー数値でも
-  よく、辺は条件のレーン数へ broadcast される（`m ? 1 : 0` は
-  `vec<i32,N>`、`m ? 1.0 : 0.0` は `vec<f32,N>`、スカラー変数の
-  辺も可）。ptr・構造体・スカラー比較同士の辺はエラー。スカラー
-  `i1`、`array<i1,N>`、`ptr<i1>`、
-  構造体フィールド、`static` 格納、`extern fn` の境界には置けない。
-  64レーン超の宣言自体はできるが、`vmask` / `vcompress` /
-  `vexpand` は64レーンまで。
-- 小整数スカラーの演算はC風に `i32` へ昇格する。vec要素は昇格しない。
+- **`clamp_u8` は 0〜255**（0〜127ではない）。0〜127 が要るなら
+  `u8(min(max(x, 0), 127))`。
+- **`vpdpbusd(acc, a, b)` は acc が先**。飽和なし・ラップ。
+  `maddubs` は i16 に飽和、`maddwd` はラップ。
+- **`vload` / `vstore` はベクトル幅整列が前提**（チェックなし）。
+  `vcompress` / `vexpand` は整列前提なし。
+- **`vexpand` は2値を返す**: `(w, d) = vexpand(p, i, cond, v)`。
+  `addcarry` も `(s, c) = addcarry(a, b, c)`。
+- **浮動小数点の `min` / `max` は NaN を消す**（NaN でないほうを返す）。
+  NaN を通したいなら `clamp(x, lo, hi)`（f32 / f16 専用）。
+- **`i32(f)` は値変換、`bitcast<i32>(f)` はビット列の読み替え**。
+  float を `popcnt` などの u64 組み込みに直接渡すとエラー。
+- **マスク `vec<i1,N>` には `&&` / `||` ではなく `&` `|` `^`**。
+  数値が欲しければ `vmask(m)` か `m ? 1 : 0`。
+- broadcast は組み込みではなく、スカラーの `vec` 代入
+  （`kv: vec<i32,16> = key`）で書く（6.1節）。
 
 ## 8. `--check` 前提検査版の回し方
 
