@@ -615,29 +615,10 @@ Rustの逆: 人間が間違えないための制約ではなく、速さのた�
    （別枠）に置く。標準は安全装置が切ってあっても計算は正確
 
 ## 標準ライブラリ（初期装備）
-- `stdlib.dsrh`: i32キーのサーチ/ソート最速実装（ヘッダ。
-  `import "stdlib.dsrh";` で使う。実例 `examples/stdlib_import.dsr`。
-  `examples/stdlib_search_sort.dsr` は照合・ベンチ用の import シム）。
-  SIMD線形探索（`vec<i32,16>` 比較 + `vmask` + `cttz`、4ブロック同時版あり。
-  前提は n が16/64の倍数、端数は詰め物で埋める）、
-  分岐なし lower_bound（cmov型、固定反復）、Eytzinger配置
-  （前提は n+1 が2の冪。構築関数付き。子孫プリフェッチ版は実測で
-  遅く既定では使わない）、固定ソートネットワーク16/32/64
-  （Batcher odd-even mergesort、分岐なし min/max のみ）、
-  LSD基数ソート8bit×4パス / 16bit×2パス（符号ビット反転で符号付き順序に
-  写す。16bit版は cnt ゼロ初期化が重く大サイズ専用）、
-  イントロソート（median-of-3・深さ上限でヒープソート・小サイズ挿入）、
-  挿入ソート。おまけにスターリンソート（順序を乱す要素を除去し、
-  残りを昇順にする。照合は出力が昇順であることのみ）。
-  照合・ベンチは `bench/bench_stdlib.cpp`（12085件完全一致、詳細は BENCH.md）。
+- 同梱ヘッダは `stdlib.dsrh`（i32キーのサーチ/ソート最速実装）・
+  `nitro.dsrh`（近似、`nitro_` 接頭辞）・`shogi.dsrh`（将棋エンジン用、
+  `shogi_` 接頭辞）。関数一覧・前提・実測は LIBRARY.md。
   実測で std::sort / std::lower_bound に勝ったものだけを看板にする
-
-- `shogi.dsrh`: 将棋エンジン用の部品（ヘッダ。`import "shogi.dsrh";`、
-  `shogi_` 接頭辞、計算は正確）。81マスのビットボード `ShogiBB`、
-  pext 表の飛車・角・香の利き、`bmask` + `vcompress` の指し手一覧、
-  NNUE の蓄積値の差分更新・全計算、第1層（転置重み、密・疎の VNNI 積和）。
-  用途固有の形なので標準ライブラリには入れない（パーツ分けの2問目）。
-  照合は `test_shogi.py`、測定は `bench/shogi_*.dsr`（BENCH.md）
 
 ## 加速の手（ドラッグレース用）
 
