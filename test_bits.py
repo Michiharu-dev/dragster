@@ -167,6 +167,56 @@ check("popcnt(u64(x)) explicit float conversion still works",
       "fptoui" in compile_src(
           "fn f(x: f32) -> i32 { return popcnt(u64(x)) }"))
 
+# 単項 ~ は二項 & | ^ と同じく float に通さない。汎用経路は
+# xor float という不正IRを出し、エラーが次段の clang で出ていた。
+# マスク vec<i1,N> への ~ は ! と同じ反転として受ける。
+def expect_tilde_error(name, src):
+    try:
+        compile_src(src)
+    except (ValueError, SyntaxError) as e:
+        check(name, "bitwise ~ on float" in str(e)
+              and "bitcast" in str(e) and "line " in str(e), str(e))
+        return
+    check(name + " (should error)", False)
+
+
+for _name, _src in (
+    ("tilde f32", "fn f(x: f32) -> f32 { return ~x }"),
+    ("tilde f64", "fn f(x: f64) -> f64 { return ~x }"),
+    ("tilde f16", "fn f(x: f16) -> f16 { return ~x }"),
+    ("tilde float literal", "fn f() -> f32 { return ~1.5 }"),
+    ("tilde vec<f32,16>",
+     "fn f(x: vec<f32,16>) -> vec<f32,16> { return ~x }"),
+    ("tilde vec<f16,8>",
+     "fn f(x: vec<f16,8>) -> vec<f16,8> { return ~x }"),
+):
+    expect_tilde_error(_name, _src)
+check("tilde i32 unchanged",
+      "xor i32 %x, -1" in compile_src(
+          "fn f(x: i32) -> i32 { return ~x }"))
+check("tilde u64 unchanged",
+      "xor i64 %x, -1" in compile_src(
+          "fn f(x: u64) -> u64 { return ~x }"))
+check("tilde vec<i32,8> unchanged",
+      "xor <8 x i32> %x" in compile_src(
+          "fn f(x: vec<i32,8>) -> vec<i32,8> { return ~x }"))
+_mask_tilde = compile_src("""
+fn f(out: ptr<f32, mut>, x: vec<f32,16>) -> i32 {
+    m = x > 0.0
+    return vcompress(out, 0, ~m, x)
+}
+""")
+_mask_not = compile_src("""
+fn f(out: ptr<f32, mut>, x: vec<f32,16>) -> i32 {
+    m = x > 0.0
+    return vcompress(out, 0, !m, x)
+}
+""")
+check("tilde mask == not mask", _mask_tilde == _mask_not)
+check("tilde via bitcast still works",
+      "xor i32" in compile_src(
+          "fn f(x: f32) -> i32 { return ~bitcast<i32>(x) }"))
+
 # --- VNNI の宣言の形（LLVM 19 以前は入力も <M x i32>） ---
 VNNI = """
 fn d(a: ptr<u8, noalias, nonnull, align=64>, b: ptr<i8, noalias, nonnull, align=64>,

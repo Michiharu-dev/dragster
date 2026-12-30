@@ -3897,6 +3897,28 @@ class Codegen:
                 else:
                     self.cur.emit(f"  {r} = icmp eq {k} {v[0]}, 0")
                 return (r, "i1", None)
+            if node.value == "~":
+                if is_vec(v[1]) and vec_parts(v[1])[0] == "i1":
+                    # マスクの反転は !m と同じ（vec<i1,N> のまま保つ）。
+                    # 汎用経路だと -1 の splat が vec<i1,N> へ変換
+                    # できないという分かりにくいエラーになっていた。
+                    n = vec_parts(v[1])[1]
+                    true_v = "<" + ", ".join(["i1 true"] * n) + ">"
+                    r = self.fresh("not")
+                    self.cur.emit(
+                        f"  {r} = xor {llvm_of_kind(v[1])} "
+                        f"{v[0]}, {true_v}")
+                    return (r, v[1], None)
+                if v[1] in ("half", "float", "double", "fconst") \
+                        or (is_vec(v[1]) and vec_parts(v[1])[0]
+                            in ("half", "float", "double")):
+                    # 二項の & | ^ と同じく float には通さない。
+                    # 汎用経路は xor float という不正IRを出し、
+                    # エラーが次段の clang で出ていた。
+                    raise ValueError(
+                        "bitwise ~ on float (to flip the bit "
+                        "pattern, bitcast<T>(x) to an integer "
+                        "type of the same width first)")
             if node.value == "-" and (v[1] in ("half", "float", "double", "fconst")
                                       or (is_vec(v[1]) and vec_parts(v[1])[0]
                                           in ("half", "float", "double"))):
@@ -6048,6 +6070,11 @@ class Codegen:
                     self.gen_expr(s.args[0])
                 self.cur.term = "  ret void"
                 return
+            if not s.args:
+                raise ValueError(
+                    f"{_loc(s.file, s.line)}: return without a value in "
+                    f"{self.fn_name}, which returns "
+                    f"{llvm_of_kind(self.ret_kind)}; write return <value>")
             if getattr(self, "ret_type", None) is not None \
                     and self.ret_type.kind == "ptr":
                 val = self.convert_for_assignment(

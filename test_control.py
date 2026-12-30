@@ -287,6 +287,21 @@ ir_c = compile_src(SRC, check=True)
 check("compiles with --check", "define" in ir_c)
 
 # --- エラー ---
+expect_error("bare return in non-void fn", """
+fn f() -> i32 {
+    x: i32 = 1
+    return }
+""", "line 4: return without a value")
+expect_error("bare return in ptr fn", """
+fn f(p: ptr<f32, noalias>) -> ptr<f32, noalias> {
+    return }
+""", "return without a value")
+expect_error("bare return in vec fn", """
+fn f(v: vec<f32, 8>) -> vec<f32, 8> {
+    return }
+""", "return without a value")
+check("bare return in void fn still ok",
+      "ret void" in compile_src("fn f() -> void { return }"))
 expect_error("break outside a loop", """
 fn f(x: i32) -> i32 { if x > 0 { break } return x }
 """, "break")
