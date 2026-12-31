@@ -217,6 +217,45 @@ check("tilde via bitcast still works",
       "xor i32" in compile_src(
           "fn f(x: f32) -> i32 { return ~bitcast<i32>(x) }"))
 
+# 定数シフト量の範囲外・定数ゼロ除算は poison が確定するので
+# コンパイルエラー。変数シフト量・変数除数は前提違反として
+# 素通しのまま（実行時検査は入れない）。
+for _name, _src in (
+    ("shift i32 by 32", "fn f(x: i32) -> i32 { return x << 32 }"),
+    ("shift i32 by -1", "fn f(x: i32) -> i32 { return x << -1 }"),
+    ("shift u32 right by 32", "fn f(x: u32) -> u32 { return x >> 32 }"),
+    ("shift u64 by 64", "fn f(x: u64) -> u64 { return x << 64 }"),
+    ("shift vec<u8,16> by 8",
+     "fn f(x: vec<u8,16>) -> vec<u8,16> { return x << 8 }"),
+    ("shift by const 32",
+     "const N = 32\nfn f(x: i32) -> i32 { return x << N }"),
+    ("shift by const expr 32",
+     "fn f(x: i32) -> i32 { return x << (16 + 16) }"),
+    ("div by const zero", "fn f(x: i32) -> i32 { return x / 0 }"),
+    ("rem by const zero", "fn f(x: i32) -> i32 { return x % 0 }"),
+    ("rem by named const zero",
+     "const Z = 0\nfn f(x: i32) -> i32 { return x % Z }"),
+):
+    expect_error(_name, _src)
+check("shift i32 by 31 still works",
+      "shl i32 %x, 31" in compile_src(
+          "fn f(x: i32) -> i32 { return x << 31 }"))
+check("shift u64 by 63 still works",
+      "shl i64 %x, 63" in compile_src(
+          "fn f(x: u64) -> u64 { return x << 63 }"))
+check("shift i8 scalar by 8 still works (promoted to i32)",
+      "shl i32" in compile_src(
+          "fn f(x: i8) -> i32 { return x << 8 }"))
+check("variable shift amount still passes through",
+      "shl i32 %x, %n" in compile_src(
+          "fn f(x: i32, n: i32) -> i32 { return x << n }"))
+check("variable divisor still passes through",
+      "sdiv i32 %x, %n" in compile_src(
+          "fn f(x: i32, n: i32) -> i32 { return x / n }"))
+check("float div by 0.0 still works (inf)",
+      "fdiv" in compile_src(
+          "fn f(x: f32) -> f32 { return x / 0.0 }"))
+
 # --- VNNI の宣言の形（LLVM 19 以前は入力も <M x i32>） ---
 VNNI = """
 fn d(a: ptr<u8, noalias, nonnull, align=64>, b: ptr<i8, noalias, nonnull, align=64>,

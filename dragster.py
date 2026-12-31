@@ -4220,6 +4220,18 @@ class Codegen:
                 k = self.common_kind(b[1], "const")
             else:
                 k = a[1] if elem_bits(a[1]) >= 32 else "i32"
+            if b[1] == "const":
+                # 定数シフト量が範囲外だと poison が確定する。
+                # 変数シフト量は前提違反として素通し（実行時検査は
+                # 入れない）だが、コンパイル時に分かるものは止める。
+                elem0 = vec_parts(k)[0] if is_vec(k) else k
+                bits = elem_bits(elem0)
+                if not 0 <= int(b[0]) < bits:
+                    raise ValueError(
+                        f"constant shift amount {b[0]} out of range "
+                        f"for {bits}-bit value (shift amount must "
+                        f"satisfy 0 <= amount < {bits}; otherwise "
+                        "the result is poison)")
             a = self.coerce(a, k)
             b = self.coerce(b, k)
             elem = vec_parts(k)[0] if is_vec(k) else k
@@ -4252,9 +4264,18 @@ class Codegen:
             self.cur.emit(f"  {r} = icmp {pred} {llvm_of_kind(k)} {a[0]}, {b[0]}")
             return (r, res_kind, None)
         k = self.common_kind(a[1], b[1])
+        elem = vec_parts(k)[0] if is_vec(k) else k
+        if oper in ("/", "%") and b[1] == "const" \
+                and int(b[0]) == 0 \
+                and elem not in ("half", "float", "double"):
+            # 定数ゼロ除算は poison が確定する（float の x / 0.0 は
+            # inf で定義済みなので対象外）。変数除数は前提違反と
+            # して素通し、実行時検査は入れない。
+            raise ValueError(
+                f"constant division by zero in {oper} "
+                "(the result is poison)")
         a = self.coerce(a, k)
         b = self.coerce(b, k)
-        elem = vec_parts(k)[0] if is_vec(k) else k
         if elem in ("half", "float", "double"):
             if oper in ("&", "|", "^"):
                 raise ValueError(f"bitwise {oper} on float")
