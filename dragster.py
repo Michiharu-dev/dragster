@@ -305,6 +305,7 @@ TOKEN_RE = re.compile(r"""
     (?P<comment>//[^\n]*)
   | (?P<ws>\s+)
   | (?P<op>\.\.\.|\.\.=|\.\.|->|&&|\|\||<<|>>|<=|>=|==|!=|\+=|-=|\*=|/=|&=|\|=|\^=|\+\+|--)
+  | (?P<hexnum>0[xXbB][0-9A-Za-z_]*)
   | (?P<fnum>\d+\.\d+(?:[eE][+-]?\d+)?f?|\d+(?:[eE][+-]?\d+)f?)
   | (?P<num>\d+)
   | (?P<string>"(?:[^"\\\n]|\\.)*")
@@ -331,6 +332,18 @@ def tokenize(src, filename=""):
         line += text.count("\n")
         if kind in ("comment", "ws"):
             continue
+        if kind == "hexnum":
+            # 16進 0x1F / 2進 0b101 は10進の num トークンに直して渡す
+            # （以降の処理は10進リテラルと同じ）
+            if re.fullmatch(r"0[xX][0-9A-Fa-f]+", text):
+                text = str(int(text[2:], 16))
+            elif re.fullmatch(r"0[bB][01]+", text):
+                text = str(int(text[2:], 2))
+            else:
+                raise SyntaxError(
+                    f"{_loc(filename, tok_line)}: bad integer literal "
+                    f"{text!r} (hex is 0x1F, binary is 0b101)")
+            kind = "num"
         toks.append(Tok(kind, text, tok_line, filename))
     toks.append(Tok("eof", "", line, filename))
     return toks
@@ -1322,10 +1335,11 @@ class Parser:
         # name[i].field / name.inner.field
         lhs = Node("var", [], name)
         while True:
+            lb = self.peek()
             if self.accept("["):
                 idx = self.parse_expr()
                 self.expect("]")
-                lhs = Node("index", [lhs, idx])
+                lhs = Node("index", [lhs, idx], line=lb.line, file=lb.file)
             elif self.peek().text == ".":
                 self.next()
                 fname_tok = self.next()
@@ -1524,10 +1538,11 @@ class Parser:
         else:
             node = Node("var", [], t.text)
         while True:
+            lb = self.peek()
             if self.accept("["):
                 idx = self.parse_expr()
                 self.expect("]")
-                node = Node("index", [node, idx])
+                node = Node("index", [node, idx], line=lb.line, file=lb.file)
             elif self.peek().text == ".":
                 self.next()
                 fname_tok = self.next()
@@ -3792,11 +3807,16 @@ class Codegen:
                             pass
                 _i = eval_const_expr(idx_node, _cenv)
                 _elem, _n = vec_parts(_bv[1])
-                if _i is None or not (0 <= _i < _n):
+                if _i is None:
                     raise ValueError(
                         f"{_loc(node.file, node.line)}: vec index "
-                        f"must be a constant in 0..{_n - 1}, "
-                        f"got {_i!r}")
+                        f"must be a constant in 0..{_n - 1} (a variable "
+                        f"index is not supported; store the vec with "
+                        f"vstore and read the element, or use a constant)")
+                if not (0 <= _i < _n):
+                    raise ValueError(
+                        f"{_loc(node.file, node.line)}: vec index "
+                        f"must be a constant in 0..{_n - 1}, got {_i}")
                 r = self.fresh("extract")
                 self.cur.emit(
                     f"  {r} = extractelement {llvm_of_kind(_bv[1])} "
