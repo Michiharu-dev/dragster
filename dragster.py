@@ -1,141 +1,19 @@
 #!/usr/bin/env python3
-"""Dragster フロントエンド。
+"""Dragster フロントエンド（コンパイラ本体とドライバー）。
 
-Dragsterソースを読んで LLVM IR を生成する。
-対応: 複数関数・ユーザー定義関数呼び出し（前方参照・再帰可）/
-範囲付き整数 int<lo..hi> / u64 / f32・f64（f32<fast> で fast-math 前提）/
-前提付きポインタ ptr<elem, noalias, nonnull, align=N, mut> / 静的バッファ
-（1次元・2次元）/ for（.. と ..=）/ if-else / ビット演算 / シフト /
-キャリー付き加算 addcarry(a, b, carry) -> (sum, carry) / min / max / swap /
-明示的SIMD vec<f32,16>（vec<f32> は --simd-bits 指定のネイティブ幅）/
-整数SIMD vec<i8,N>/vec<u8,N>/vec<i16,N>/vec<u16,N>/vec<i32,N>/vec<u32,N> と
-スカラー i8/u8/i16/u16/i32/u32（符号付きは符号拡張、符号なしはゼロ拡張）/
-vload・vload16・vstore・vstore_nt・hsum・hmin・hmax・fma・prefetch 組み込み /
-int8積和 maddubs(u8×i8→i16、飽和)・maddwd(i16×i16→i32)・
-vpdpbusd(acc,u8,i8→i32、VNNI。--target-features を明示して VNNI が
-無ければ汎用IRの厳密フォールバック。_fallback 明示版もある。
---target-features 未指定時はビルド機ネイティブ前提で intrinsic を出し、
-IRは -march=native（同一マシン）か --target-features 明示でコンパイルする
-こと。未指定のまま対象機能なしで clang に通すと clang が落ちうる）/
-飽和変換 clamp_i8/clamp_u8/clamp_i16（スカラー・vec両対応）/
-NaNを通す clamp(x, lo, hi)（f32・f16とそのvec。xがNaNならNaN）/
-比較マスク vec<i1,N>（明示レーン数必須。ローカル変数・引数・戻り値の
-値型として宣言でき、再利用できる。スカラー i1 / array<i1,N> / ptr<i1> /
-structフィールド / static 格納は不可）・vmask(vec<i1,N>)->u64・
-末尾ゼロ cttz(u64)->i32（SIMD探索用）/
-圧縮ストア vcompress(p,i,cond,v)->i32（filter用、書いた個数を返す）/
-展開ロード vexpand(p,i,cond,v)->(vec<T,N>,i32)（詰まった列を真レーンへ
-散らし、偽レーンはvを残す。読んだ個数も返すので (v,c)=vexpand(...) で受ける）/
-複合代入（+=, -=, *=, /=, &=, |=, ^=）/ 型注釈付き宣言（x: u64 = 0）/
-キャスト u64(x), i32(x), f32(x), f64(x) /
-@parallel for のマルチスレッド並列実行（スレッドプール内蔵、
-スレッド数は DRAGSTER_THREADS 環境変数 > @parallel(N) > アフィニティCPU数）。
---check で前提検査モード（範囲・align・nonnull・noalias基底相異・
-静的バッファ境界・ループ範囲・fast前提の有限性を実行時チェックに変えた
-デバッグ版IRを生成。本番出力にはチェックを付けない）。
-@tune(name=[候補,...]) で候補つまみを宣言し、本体では tune_<name> 定数として
-参照できる。選択は --tune name=value（候補に無い値はエラー、未指定は先頭）。
---list-tunes はつまみ一覧をJSONで出す。実測選択は tune.py 担当。
-const NAME = 式 でモジュール定数（ビルド時定数）を宣言できる。式は整数
-リテラル・先行する const・四則/ビット演算のみ。本体では tune_ 定数と同じく
-焼き込み定数として参照でき、書き込みはエラー。array<T,NAME> / vec<T,NAME> /
-ptr の size=NAME・padded=NAME・ループ境界にも使える（形の決め打ち）。
-ptr<elem, ..., size=N, padded=P> は形の前提: 実長 N 要素に加え、実長の
-先に P 要素分の確保済みゼロ詰め物がある（SIMD幅分はみ出して読んでも
-ゼロが返る前提。端数処理を消すため）。本番IRでは
-dereferenceable((N+P)*要素バイト) になる。--check では前提属性を外し、
-詰め物がゼロであることと size/padded 境界内のアクセスを実行時検査する
-（確保自体は詰め物を読むことでしか確かめられない。未確保なら検査版でも
-落ちうる）。書き込みは実長内のみ（詰め物は読み取り専用の前提）。
-const を参照する定数回数ループ（回数<=64、入れ子の積<=512、@simd /
-@unroll 明示なし）は完全展開メタデータ llvm.loop.unroll.full が付く。
-リテラルだけのループには付けない（従来挙動の維持）。
---target-cpu / --target-features / --prefer-vector-width で対象CPUを
-IRの関数属性に明示できる（既定は付けない＝現状維持）。
+Dragster ソース（.dsr / .dsrh）を読んで LLVM IR（.ll）を生成し、
+-o 指定時は clang で C/C++ と一緒にリンクして実行ファイルまで作る。
+処理の流れ: トークナイザ → パーサー（import 展開・const 評価）→
+AST → 型検査と LLVM IR 生成（前提は !range / noalias / nonnull /
+range 属性 / llvm.loop メタデータ / fast-math フラグとして IR に直接
+付ける）→ ドライバー（clang の検出・版判定・リンク・--tune の実測選択）。
 
-前提は !range / noalias / nonnull / range属性 / llvm.loop メタデータ /
-fast-math フラグとして IRに直接付ける（C++では表現しにくい部分）。
-fast-math は関数境界の型（引数・戻り値・宣言）に <fast> があるか
-@fastmath 注釈がある関数全体に付く。前提: NaN/Infなし、結合則・再結合OK。
-正しさは見ない。前提が嘘なら未定義動作。検証は照合テスト担当。
-型の暗黙変換: 符号付き小整数は符号拡張、符号なし小整数と範囲付き整数はゼロ拡張。
-整数->浮動小数点、f32<->f64 も暗黙変換する。ただし範囲が収まらない
-整数の暗黙代入（宣言・代入・配列/ポインタへの格納・戻り値・引数）は
-コンパイルエラー。切り捨てたい場合は明示キャスト u8(x) 等を書く
-（キャストは切り捨て、飽和は clamp_*）。複合代入は対象型の幅で回る。
-注釈は既知の一覧のみ（未知・配置違いは行番号付きエラー）。
-@assume(式) は llvm.assume になり、--check では実行時検査になる
-（関数・for・if・文の前に置け、if では @likely/@branchless と併用可）。
-@likely / @likely(95) / @unlikely / @unlikely(95) は if の分岐重み
-（!prof branch_weights）。数字は「高確率側」の百分率（51..99、既定99）。
-嘘でも壊れないが遅くなる。@branchless は if の両側が同じ変数への
-単一代入（else 省略可）のときだけ、両辺を常に評価して select にする
-（分岐予測ミスなし。両辺が安全に評価できる前提は書き手の責任）。
-三項演算子 cond ? a : b も両辺評価 + select である。
-@acc(N)（既定4、1..16）は縮約ループのアキュムレータ分割:
-本体が単一の sum += 式 / sum = sum + 式 / acc = fma(x, y, acc)
-のとき、N本の部分和に分けて依存チェーンを断ち、最後に木状に
-合算する。整数は正確（ラップ幅でも結合則が成り立つ）。浮動
-小数点は足す順序が変わるので結果の丸めが変わりうる（fast前提
-の有無によらず順序変更を明示的に選ぶ注釈）。端数は部分和0に
-入れる。int<lo..hi> 型のアキュムレータには使えない（部分和が
-範囲を出うるため）。@simd/@unroll/@interleave/@ivdep/@parallel
-とは併用不可。
-@multiple(N)（Nは2の冪、2..4096）はループ回数がNの倍数である
-前提宣言。llvm.assume になり --check では実行時検査。端数
-ループ・エピローグの削除を促進する（@assume(n % 16 == 0) の
-ループ形。境界式から回数を直接宣言できる）。
-ptr の readonly（mut無しも含む）への書き込みと writeonly から
-の読み取りはコンパイルエラー。float の hsum/hmin/hmax を
-fast-math 前提なしで使うと、順序保存のため逐次リダクション
-（シャッフル多数）になる旨を警告する。
-import "path.dsrh"; でヘッダ（.dsrh = DragsterHeader）を読み込める。
-パスは import するファイルの場所からの相対解決（実行時のカレント
-ディレクトリに依存しない）。絶対パスも可。import はトップレベル
-（関数・const と同じ階層）でのみ書け、その位置にヘッダの中身が
-展開される（const の宣言順は展開順。関数は前方参照可）。
-同じファイルの重複 import は2回目以降を黙って飛ばす
-（インクルードガード相当。実パスで判定するので ./ 経由や
-シンボリックリンク経由でも同じファイルは1回だけ）。
-循環 import は経路付きエラー。import できるのは .dsrh のみ
-（拡張子で「ヘッダである」ことが見えるようにするため）。
-名前空間はない: ヘッダの関数・const は読み込み側と同じ名前空間に
-入る（同名関数の重複定義・同名 const はエラー）。
-単体動作（第1段）: extern fn puts(s: ptr<u8>) -> i32 で C 関数の
-宣言（.ll では declare。可変長は末尾 ... で printf 型）、
-fn main() -> i32 / fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 が
-入口、文字列リテラル "hello\\n" は終端0付き読み取り専用 u8 配列
-（ptr<u8> として渡せる。import パスの文字列とは別物で、式の中で
-使える）。実行時の肉抜きは保つ: GC・例外・実行時型情報・境界
-チェックは入れず、文字列は静的定数、extern 呼び出しは素の call
-（可変長の昇格は C の規則通り: f32->f64、小整数->i32）。
-コンパイラドライバー: -o OUT FILE... で実行ファイルまで作る
-（.dsr / .cpp / .c 混在可。.cpp/.c の #include <x.dsr> は x.dsr を
-変換し、extern "C" 宣言ヘッダーを作業用フォルダに x.dsr の名前で
-書き出して -I で渡す。既定は clang/clang++ -O3 -march=native -flto、
---cxx=g++ では .ll だけ clang -c で .o にして残りは g++。
-Windows（MSVCターゲットの clang）では -flto 用に -fuse-ld=lld を
-既定で付け（利用者の -fuse-ld= 指定が優先）、-pthread は付けず、
--o に拡張子が無ければ .exe を付ける。
---tune（値なし）は @tune 候補を実測選択してからビルドし、選択を
-~/.cache/dragster/ にキャッシュする。clang が無い・18未満はエラー。
--o 無しの in.dsr out.ll 形式は従来通り）。
-.ll の target triple は Linux 固定で書かない。ビルド用 clang の
--print-effective-triple（無ければ -print-target-triple）の値を書き、
-datalayout は書かずに clang に任せる（-Woverride-module 警告を
-出さないため。MSVC では版数付き triple でないと警告が出る）。
-clang が見つからなければ triple も書かない。
---target-triple=XXX で明示指定、--target-triple= で省略もできる。
-出力IRの対象LLVM版は --llvm-version=N で指定できる（既定は手元の
-clang --version から判定。clang が見つからなければ対応下限の18互換）。
-対応は clang/LLVM 18 以上。版で書き方が変わるものは切り替える:
-captures(none) は LLVM 21 以降のみ（20以下は nocapture）、
-引数・戻り値の range(i32 lo, hi+1) 属性は LLVM 19 以降のみ
-（18では属性を出さず、引数は入口の llvm.assume、戻り値は
-呼び出し直後の llvm.assume で範囲前提を渡す）。それ以外の出力
-（opaque ptr、memory(read)（LLVM 16〜）、noundef、mustprogress、
-!noundef / !range / !prof / !llvm.loop メタデータ、smin/smax 等の
-intrinsic）は LLVM 18 で読める形だけを使っている。
+言語の規則はこの文字列では繰り返さない。正本はリポジトリの文書:
+  SPEC.md    言語仕様（型・式・制御構文・注釈・組み込み関数・並列・
+             GPU・--check・ドライバー・対象 LLVM 版）
+  GUIDE.md   書き方指南（前提の書き方・高速化・照合テスト）
+  LIBRARY.md 同梱ヘッダ（stdlib.dsrh / nitro.dsrh / shogi.dsrh）
+使い方は `dragster --help`。
 """
 import copy
 import hashlib

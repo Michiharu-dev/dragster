@@ -36,7 +36,8 @@
 必要なもの:
 
 - Python 3.10 以上（実行時の追加パッケージは無し）
-- clang 18 以上（LLVM 18+。`.ll` から実行ファイルを作るのに使う）
+- clang 18 以上（LLVM 18+。`.ll` から実行ファイルを作るのに使う。
+  17以下では生成時に必要な版を示したエラーで止まる）
 - Windows では、リンクに Visual Studio Build Tools の「C++ によるデスクトップ開発」
   （MSVC のリンカーと Windows SDK）も必要
 
@@ -44,182 +45,100 @@
 pip install dragster
 ```
 
-インストールすると `dragster` コマンドが使える。
+インストールすると `dragster` コマンドが使える。リポジトリを直接使う場合は、
+`dragster` の代わりに `python3 dragster.py` で同じように動く。
+
+## 使い方
 
 ```sh
-dragster -o hello hello.dsr
-dragster -o eng main.cpp          # main.cpp の中で #include <lev.dsr>
-dragster --tune -o app app.dsr    # @tune 候補を実測選択してからビルド
-dragster in.dsr out.ll            # .ll だけ出す
+dragster -o hello examples/hello.dsr   # 実行ファイルまで作る
+dragster -o eng main.cpp               # main.cpp の中で #include <lev.dsr>
+dragster --tune -o app app.dsr         # @tune 候補を実測選択してからビルド
+dragster --check -o app_check app.dsr  # 前提を実行時チェックに変えた検査版
+dragster in.dsr out.ll                 # .ll だけ出す
+dragster --help                        # オプション一覧
 ```
 
-`import "stdlib.dsrh";` は、同じ名前のファイルが手元に無ければ
-パッケージに同梱の `stdlib.dsrh` を読むので、どのフォルダからでも使える。
-正確さを捨てて速度を取る道具は `import "nitro.dsrh";`（`nitro_` 接頭辞）。
-打ち消し合いが小さい計算にだけ使うこと。誤差の目安はヘッダ冒頭と
-各関数のコメントに書いてある。
-将棋エンジン用の部品（飛び駒の利き・指し手を並べる・NNUE の蓄積値と
-第1層）は `import "shogi.dsrh";`（`shogi_` 接頭辞。計算は正確）。
+`.dsr` / `.cpp` / `.c` を混ぜて渡せる。ドライバーの規則（`#include <x.dsr>` の
+探索、生成ヘッダーの型対応、Windows、target triple）は
+[SPEC.md](SPEC.md) 14節、対象 LLVM 版と CPU は15節。
 
-リポジトリを直接使う場合は、`dragster` の代わりに `python3 dragster.py`
-で同じように動く（下の例はこちらの書き方）。
+同梱ライブラリは `import "stdlib.dsrh";` のように読み込む。手元に同じ名前の
+ファイルが無ければパッケージ同梱のものを読むので、どのフォルダからでも使える。
 
-### 公開（メンテナー向け）
+- `stdlib.dsrh` — サーチ・ソートの最速実装（計算は正確）
+- `nitro.dsrh` — 正確さを捨てて速度を取る近似（`nitro_` 接頭辞。
+  打ち消し合いが小さい計算にだけ使う）
+- `shogi.dsrh` — 将棋エンジン用の部品（`shogi_` 接頭辞。計算は正確）
 
-`v0.3.0` のようなタグを push すると、GitHub Actions
+関数一覧は [LIBRARY.md](LIBRARY.md)。
+
+注意: `clamp` は組み込み（NaN を通す浮動小数点 clamp）なので、同じ名前の
+関数は作れない。従来の自前 `clamp` は改名すること。
+
+## 文書
+
+| 文書 | 中身 |
+|---|---|
+| [SPEC.md](SPEC.md) | 言語仕様の正本（型・式・制御構文・注釈・組み込み関数・並列・GPU・`--check`・ドライバー） |
+| [GUIDE.md](GUIDE.md) | 書き方指南（前提の書き方、高速化注釈の作り方、照合テスト、勝てる場面・負ける場面、チェックリスト） |
+| [LIBRARY.md](LIBRARY.md) | 同梱ライブラリ（stdlib / nitro / shogi）の関数一覧と前提 |
+| [BENCH.md](BENCH.md) | ベンチマークの実測記録 |
+| [DESIGN_TUNING.md](DESIGN_TUNING.md) | 配布・コンパイル方式の設計（候補実測・そのPC専用ビルド・Pコア狙い撃ちの段階計画） |
+| [GOLDEN_FORMAT.md](GOLDEN_FORMAT.md) | 整数完全一致照合のデータ形式（JSON Lines） |
+
+## リポジトリの構成
+
+- `dragster.py` — コンパイラ本体とドライバー（パーサー → LLVM IR 生成 →
+  clang でリンク）。wheel では `dragster` パッケージになる
+- `tune.py` — CPU情報取得（`tune.py cpu`）と `@tune` 候補の実測選択
+  （`tune.py run nn_simd`。統計判定、CPU別に `~/.cache/dragster/` へキャッシュ）
+- `stdlib.dsrh` / `nitro.dsrh` / `shogi.dsrh` — 同梱ライブラリ（ヘッダ）
+- `examples/` — 例
+  - 入門: `hello.dsr`（extern / 文字列 / main）、`struct.dsr`（構造体）、
+    `soa.dsr`（`soa<Struct, N>`）、`filter.dsr`（vcompress）、
+    `expand.dsr`（vexpand）
+  - import の例: `stdlib_import.dsr`、`nitro_import.dsr`、`shogi_import.dsr`
+    （`stdlib_search_sort.dsr` は照合・ベンチ用の import シム）
+  - Levenshtein: `lev.dsr`（前提宣言DP）、`lev2.dsr`（ビット並列）
+  - 浮動小数点・SIMD: `nn.dsr`（dot・行列ベクトル積・ReLU・saxpy・clamp）、
+    `nn_simd.dsr`（明示 SIMD と `@tune` 候補）、`parallel.dsr`（`@parallel`）
+  - int8: `nn_int8.dsr`（maddubs / VNNI）、`nn_int8_const.dsr`（`const` と
+    詰め物前提）、`nn_nnue.dsr`（NNUE 第1層〜出力層、重みはポインタ渡しのみ）
+  - GPU: `gpu_saxpy.dsr`、`gpu_wmma.dsr`、`gpu_gate.dsr` / `gpu_gate_packed.dsr`
+    と、HIP から読んで照合する `gpu_saxpy_hip.cpp` / `gpu_gate_hip.cpp`
+- `bench/` — 照合とベンチマークのハーネス（C++ 側の参照実装と比べてから測る。
+  `bench_dragster.cpp` / `bench_fc.cpp`（Levenshtein）、`bench_nn.cpp`、
+  `bench_simd.cpp`、`bench_nn_int8*.cpp`、`bench_parallel.cpp`、
+  `bench_stdlib.cpp`、`bench_acc.*`、`bench_if.*`、`bench_premise*.cpp`、
+  `shogi_*.dsr` + `bench_shogi_*.cpp` など。結果は BENCH.md）
+- `golden_check.py` — 整数完全一致照合の基盤（形式は GOLDEN_FORMAT.md）。
+  `golden_local_check.py` はローカル専用データでの照合
+- `build.sh` — Levenshtein の照合・ベンチを1本ビルドして走らせる例
+
+## テスト
+
+各テストはリポジトリ直下で `python3 <ファイル名>` と実行する
+（clang 18 以上が要る。実行時照合は AVX-512 等が無い環境では一部を飛ばす）。
+
+- `test_dragster.py` — 回帰テスト全般（型・前提・`--check`・`@parallel`・
+  ドライバー・import など）
+- `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
+- `test_syntax.py` — 16進・2進の整数リテラルとエラーの行番号
+- `test_bits.py` — ビット演算の組み込み（popcnt / ctlz / cttz / bswap /
+  bitrev / pext / pdep / bmaskN）と VNNI の LTO リンク
+- `test_parallel_host.py` — `@parallel(host)` の分割とプール sleep
+- `test_gpu.py` — GPU カーネル（gfx1201 / sm_90 の命令生成）
+- `test_nitro.py` — `nitro.dsrh` の照合
+- `test_shogi.py` — `shogi.dsrh` の参照実装との完全一致照合
+
+## 公開（メンテナー向け）
+
+`v0.5.0` のようなタグを push すると、GitHub Actions
 （`.github/workflows/publish.yml`）が sdist と wheel を作って PyPI に
-公開する。バージョンはタグから決まる（`v0.3.0` → `0.3.0`）。
+公開する。バージョンはタグから決まる（`v0.5.0` → `0.5.0`）。
 API トークンは使わず Trusted Publishing で公開するので、最初に一度だけ
 PyPI 側で公開元（オーナー `Michiharu-dev`、リポジトリ `dragster`、
 ワークフロー `publish.yml`、環境 `pypi`）を登録しておく。
-
-## 使い方（コンパイラドライバー）
-
-`-o OUT FILE...` で実行ファイルまで作る。`.dsr` / `.cpp` / `.c` を
-混ぜられる。
-
-```sh
-python3 dragster.py -o hello examples/hello.dsr
-python3 dragster.py -o bench_fc examples/lev.dsr bench/bench_fc.cpp
-python3 dragster.py --cxx=g++ -o bench_fc examples/lev.dsr bench/bench_fc.cpp
-```
-
-- C/C++ 側は `#include <lev.dsr>` と書ける（引用符の `"lev.dsr"` は
-  エラーで止まる）。ドライバーが `lev.dsr` を
-  探して変換し、`extern "C"` 宣言ヘッダーを作業用フォルダに
-  `lev.dsr` の名前で書き出して `-I` で渡す（探索は include する
-  ファイルの場所 > カレント > `-I` 指定 > 明示入力 `.dsr` の場所）。
-  型対応は `int<lo..hi>`→`int`、`ptr<f32>`→`const float*`
-  （`mut` で const が外れ、`noalias` は `__restrict__`）、
-  要素型なし `ptr<...>`→`const char*` など。`vec`/`array` を境界に
-  持つ関数は C 宣言できないのでヘッダーでは飛ばす
-- 既定は clang/clang++ に `-O3 -march=native -flto` でまとめて渡す。
-  `--cxx=g++` のような非 clang 指定では、`.ll` だけ clang `-c` で
-  `.o` にし（LTO ビットコードは g++ が読めないため）、残りの
-  コンパイルとリンクは指定コンパイラで行う
-- Windows（MSVCターゲットの clang）では、`-flto` のリンクに lld が
-  要るので `-fuse-ld=lld` を既定で付け（`-fuse-ld=` を自分で
-  指定したらそちらが優先）、`-pthread` は付けない。`-o` に
-  拡張子が無ければ `.exe` を付ける（`-o hello` → `hello.exe`）。
-  `@parallel` は pthread 前提のため Windows ターゲットでは生成時に
-  行番号付きエラーになる
-- 生成する `.ll` の target triple は Linux 固定で書かない。ビルド用
-  clang の実効 triple（`-print-effective-triple`、無ければ
-  `-print-target-triple`）を書き、datalayout は書かずに clang に
-  任せるので、`-Woverride-module` 警告は出ない。MSVC では版数付き
-  triple（`x86_64-pc-windows-msvc19.33.0` 等）でないと警告が出る
-  ため実効 triple を優先する。`--target-triple=XXX` で明示指定、
-  `--target-triple=` で省略もできる。clang が見つからなければ
-  triple も書かない
-- `--tune`（値なし）は `@tune` 候補を実測選択してからビルドする。
-  候補ごとの実行ファイルを繰り返し実行して既定候補と対で測り、
-  有意に速い候補だけ採用する（tune.py の統計判定）。選択は
-  CPUキー付きで `~/.cache/dragster/` に保存され、同じ入力・同じ
-  CPU では再実測しない。実行の副作用も繰り返されるので、
-  ベンチマーク的なプログラム向け。つまみ値の明示指定は従来通り
-  `--tune name=value`
-- `-I` / `-L` / `-l` / `-D` / `-std=` 等の未知の `-` オプションは
-  コンパイラへ素通しする。`--check` / `--simd-bits=` /
-  `--target-cpu=` 等もドライバーで使える
-- clang が無い・18未満のときは、必要な版と対処を出したエラーで止まる
-- `-o` 無しの `python3 dragster.py in.dsr out.ll` は従来通り
-  `.ll` だけを出す
-
-## 必要な clang の版
-
-生成した `.ll` を読む clang は **LLVM 18 以上**（17以下は未対応で、
-生成時にエラーになる）。対象版は既定で手元の `clang --version` から
-自動判定するので、普通は指定しなくてよい。別のマシンの clang 向けに
-生成する場合は `--llvm-version=N` で明示する
-（例: `python3 dragster.py --llvm-version=18 in.dsr out.ll`）。
-
-版で書き方が変わる属性は切り替えて出す。`captures(none)` は
-LLVM 21 以降のみの書き方なので 20以下では旧名 `nocapture`、
-引数・戻り値の `range(i32 lo, hi+1)` 属性は LLVM 19 以降のみなので
-18では属性を出さず `llvm.assume` で範囲前提を渡す。clang が
-見つからない環境では、対応する全ての版で読める 18 互換の IR を出す。
-
-## 構成
-
-- `SPEC.md` — 仕様案
-- `DESIGN_TUNING.md` — 配布・コンパイル方式の設計（候補実測・そのPC専用
-  ビルド・Pコア狙い撃ちの段階計画）
-- `tune.py` — CPU情報取得（`tune.py cpu`）と `@tune` 候補の実測選択
-  （`tune.py run nn_simd`。既定候補と交互に測り、対差の信頼区間で
-  有意に速い候補だけを採用する統計判定。CPU別に
-  `~/.cache/dragster/` へキャッシュ）
-- `dragster.py` — コンパイラ（パーサー→LLVM IR生成。複数関数・前方参照・再帰、
-  u64・ビット演算・キャリー付き加算 `addcarry`、f16/f32/f64・fast-math前提、
-  GPUカーネル（`@kernel` / `@group` / `local_id` / `group_id` / `barrier`）、
-  整数SIMD・int8積和 `maddubs`/`maddwd`/`vpdpbusd`（VNNIなし環境向け
-  厳密フォールバック付き）・飽和変換 `clamp_*`、
-  if/for・2次元静的バッファ対応）
-- `examples/hello.dsr` — 単体動作の最小例（`extern fn` で C 関数宣言、
-  文字列リテラル、`fn main`。`clang hello.ll -o hello` で単体実行）
-- `examples/struct.dsr` — 構造体（値型）の最小例（定義・リテラル・
-  フィールド読み書き・引数/戻り値の値コピー）
-- `examples/soa.dsr` — 配置宣言 `soa<Struct, N>` の最小例（書き味は
-  構造体配列のまま、格納だけフィールド別配列へ転置）
-- `examples/lev.dsr` — 前提宣言DP版 / `examples/lev2.dsr` — ビット並列版
-- `examples/nn.dsr` — 浮動小数点の例（dot積・行列ベクトル積・ReLU・saxpy・clamp）
-- `examples/nn_simd.dsr` — 明示的SIMD版（vec型・fma・水平リダクション。
-  prefetch距離は `@tune(prefetch=[0, 128, 256, 512, 1024])` 候補
-  （0は「なし」）。ベクトル幅×足し込み本数は組で探索）
-- `examples/nn_int8.dsr` — int8積和の第1層風カーネル（合成データ。
-  maddubs/VNNI 256/512bit比較、整数完全一致照合）
-- `examples/parallel.dsr` — `@parallel for` 並列版（行列ベクトル積・saxpy）
-- `examples/gpu_saxpy.dsr` — GPUカーネル最小例（AMD gfx1201 / NVIDIA sm_90）
-- `examples/gpu_saxpy_hip.cpp` — HSACOをHIPから読み込んでCPUの答えと比べる確認用
-- `examples/gpu_gate.dsr` — BoardMix gate のGPU版（f16積和版とf32蓄積版）
-- `examples/gpu_gate_hip.cpp` — HIP C++版gateとの誤差・実行時間の比較用
-- `stdlib.dsrh` — 標準ライブラリ（ヘッダ。`import "stdlib.dsrh";` で
-  読み込む。SIMD線形探索、分岐なしlower_bound、Eytzinger配置、
-  固定ソートネットワーク、LSD基数ソート、イントロソート。
-  おまけにスターリンソート）
-- `examples/stdlib_import.dsr` — import の使用例（標準ライブラリを
-  読み込んでソート+探索）。`examples/stdlib_search_sort.dsr` は
-  照合・ベンチ用の import シム
-- `nitro.dsrh` — ニトロライブラリ（ヘッダ。正確さを捨てた近似dot・近似exp/log・
-  近似sigmoid/tanh/silu・サンプリング探索/集計/分位数・粗いヒストグラム/ソート・近似距離。`nitro_` 接頭辞で、使う場所が
-  一目で分かる。打ち消し合いが小さい計算専用）
-- `examples/nitro_import.dsr` — import の使用例（ニトロ）
-- `shogi.dsrh` — 将棋ライブラリ（ヘッダ。81マスのビットボード、pext 表の
-  飛車・角・香の利き、bmask + vcompress で指し手を一気に並べる一覧、
-  NNUE の蓄積値の差分更新・全計算、第1層の密・疎の VNNI 積和。
-  `shogi_` 接頭辞。照合は `test_shogi.py`、測定は `bench/shogi_*.dsr`）
-- `examples/shogi_import.dsr` — import の使用例（将棋）
-- `bench/bench*.cpp` — ベンチマーク・照合テスト（`bench/bench_dragster.cpp` が
-  Dragster版 vs C++版の2044件照合＋ベンチ、`bench/bench_nn.cpp` が浮動小数点の
-  102件照合（許容誤差付き）＋ベンチ、`bench/bench_simd.cpp` がSIMD版の
-  176件照合＋C++/従来版/intrinsics比較ベンチ、`bench/bench_nn_int8.cpp` が
-  int8積和の1600件完全一致照合＋ベンチ、`bench/bench_parallel.cpp` が
-  並列版の61件照合＋単スレッド/C++自前プール/OpenMP比較ベンチ。
-  OpenMPとの比較はプロセスを分けて計測する。
-  `bench/bench_stdlib.cpp` がサーチ/ソートの12085件完全一致照合＋ベンチ、
-  `bench/bench_acc.cpp` が `@acc` アキュムレータ分割・`@multiple` 回数前提・
-  ロード結合・水平演算シャッフルの照合＋ベンチ、
-  `bench/bench_premise.cpp` + `bench/bench_premise_kernels.cpp` が
-  「同じ前提を書いたC++」との比較とキャッシュサイズ別dot
-  （256bit自動ベクトル化 vs 明示512bit SIMD）。C++カーネルは
-  別TUに置き、Dragster側と外部関数呼び出しの条件を揃える）
-- `test_dragster.py` — 回帰テスト（`@parallel` の書き込み検出、
-  `static` の thread_local 化、前提検査モード、fork後の並列実行）
-- `test_control.py` — while / break / continue と短絡評価の `&&` / `||`
-  （通常版と前提検査版の実行時照合、注釈との組み合わせのエラー）
-- `test_gpu.py` — GPUカーネル（@kernel / @group / addrspace(1) / f16）の
-  IRと gfx1201 / sm_90 命令生成の照合
-- `test_parallel_host.py` — `@parallel(host)` の分割照合（parts=1・2・3・7・
-  回数超え、端数の配り方、エラー系）とプール sleep
-  （`--export-pool-sleep`／組み込み参照、2モジュールリンク、起床照合）
-- `test_bits.py` — ビット演算の組み込み（popcnt / ctlz / cttz / bswap /
-  bitrev / pext / pdep / bmaskN）のIR・引数個数エラーと実行時照合
-  （BMI2・GFNIなしフォールバック、VNNIのLTOリンク含む）
-- 前提検査モード: `python3 dragster.py --check in.dsr out.ll` で
-  前提を実行時チェックに変えたデバッグ版IRを生成できる（詳細は SPEC.md）
-- 対象CPU明示: `--target-cpu` / `--target-features` /
-  `--prefer-vector-width` でIRに関数属性を付ける（既定は付けない）
-
-- 注意: `clamp` が組み込みになり、同じ名前の関数は作れなくなった
-  （NaNを通す浮動小数点clamp。従来の自前 `clamp` は改名すること）
 
 目指せ、アセンブリ超え。

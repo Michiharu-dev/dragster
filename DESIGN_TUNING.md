@@ -178,13 +178,13 @@ P/E判定の手がかり（Linux）: sysfs の `cpu_capacity`、
 
 ## target属性（段階1で実装）
 
-現状の生成IRには `target-cpu` / `target-features` が無く、
-`clang++ -O3 -march=native` で初めてCPUが決まる。このフラグ無しだと
-SSEだけになり黙って遅くなる。また自動ベクトル化側はAVX-512のCPUでも
-256幅止まりになる（Intel向け既定 `prefer-vector-width=256` を
-上書きしていないため）。
+属性を付けない生成IRは、`clang++ -O3 -march=native` で初めてCPUが決まる。
+このフラグ無しだとSSEだけになり黙って遅くなる。また自動ベクトル化側は
+AVX-512のCPUでも256幅止まりになる（Intel向け既定 `prefer-vector-width=256`
+を上書きしていないため）。
 
-段階1で `dragster.py` に以下を追加する（既定は現状維持で回帰なし）:
+そのため段階1で `dragster.py` に以下を追加した（既定は付けない。
+付けなければ従来と同じ出力）:
 
 - `--target-cpu=<cpu>`: 全関数に `"target-cpu"="<cpu>"` 属性を付ける。
 - `--target-features=<+feat,-feat,...>`: `"target-features"` 属性。
@@ -224,8 +224,9 @@ SSEだけになり黙って遅くなる。また自動ベクトル化側はAVX-5
 
 - 配布形態: Python本体を持たせず、IR＋llc＋リンカ同梱。
   コンパイル.exe化（単一実行ファイルでCPU取得→実測→ビルド）。
-- Windows対応（affinity・CPU取得・プールの移植。現状は
-  Linux x86_64専用で、`build.bat` は動作保証なし）。
+- Windows対応の残り（affinity・`tune.py` のCPU取得・`@parallel` の
+  プールの移植）。ドライバーと `@parallel(host)` は Windows
+  （MSVC ターゲットの clang）でも動く。`build.bat` は動作保証なし。
 - 測定結果を開発側へ返す形式（候補に無い形が必要なときの
   書き直し依頼用レポート）。
 
