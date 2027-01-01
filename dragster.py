@@ -652,6 +652,17 @@ class Parser:
                         raise self.error(
                             f"@unroll argument must be a number or "
                             f"'full', got {arg!r}", name_tok)
+                    if name in ("simd", "interleave") \
+                            and int(arg) < 1:
+                        raise self.error(
+                            f"@{name} argument is the count "
+                            f"(1 or more), got {arg!r}", name_tok)
+                    if name == "unroll" and arg != "full" \
+                            and int(arg) < 1:
+                        raise self.error(
+                            f"@unroll argument is the count "
+                            f"(1 or more, or 'full'), got {arg!r}",
+                            name_tok)
             elif name == "tune":
                 raise self.error(
                     "@tune needs knobs: @tune(name=[v,...])", name_tok)
@@ -679,7 +690,8 @@ class Parser:
         # つまみの値は当面整数のみ。候補は開発側が書いたものだけが正。
         knobs = {}
         while True:
-            kname = self.next().text
+            kname_tok = self.next()
+            kname = kname_tok.text
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kname):
                 raise SyntaxError(f"bad @tune knob name {kname!r}")
             self.expect("=")
@@ -691,7 +703,13 @@ class Parser:
                 if tok.kind != "num":
                     raise SyntaxError(
                         f"@tune values must be integers, got {tok.text!r}")
-                vals.append(sign * int(tok.text))
+                val = sign * int(tok.text)
+                if kname in ("unroll", "simd", "interleave") \
+                        and val < 1:
+                    raise self.error(
+                        f"@tune {kname} candidates are counts "
+                        f"(1 or more), got {val}", tok)
+                vals.append(val)
                 if not self.accept(","):
                     break
             self.expect("]")

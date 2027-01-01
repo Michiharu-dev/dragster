@@ -101,6 +101,33 @@ expect_error("out-of-range vec index",
 ir = compile_src("fn f(v: vec<i32,16>) -> i32 { return v[0x3] }")
 check("hex constant vec index", "extractelement" in ir and "i32 3" in ir)
 
+# --- ループ変換注釈の個数0 ---
+LOOP = """
+fn f(p: ptr<f32>, n: i32) -> f32 {
+    s: f32 = 0.0
+    %s for i in 0..n { s += p[i] }
+    return s
+}
+"""
+for ann in ("@unroll(0)", "@simd(0)", "@interleave(0)"):
+    expect_error(f"{ann} is an error", LOOP % ann,
+                 f"line 4: {ann.split('(')[0]} argument is the count")
+expect_error("@unroll(0) on while is an error", """
+fn f(n: i32) -> i32 {
+    i: i32 = 0
+    @unroll(0) while i < n { i += 1 }
+    return i
+}
+""", "line 4: @unroll argument is the count")
+for knob in ("unroll", "simd", "interleave"):
+    expect_error(f"@tune {knob} candidate 0 is an error",
+                 LOOP % f"@tune({knob}=[0,2])",
+                 f"line 4: @tune {knob} candidates are counts")
+for ann in ("@unroll(1)", "@unroll(full)", "@simd(1)",
+            "@interleave(1)", "@tune(unroll=[1,2])"):
+    ir = compile_src(LOOP % ann)
+    check(f"{ann} still compiles", "define" in ir)
+
 # --- 実行時照合 ---
 RUN_SRC = """
 extern fn printf(fmt: ptr<u8>, ...) -> i32
