@@ -407,6 +407,42 @@ fn t_bmask16(x: u64, p: ptr<i32, noalias, nonnull, align=64, mut>) -> void { }
         else:
             print("skip VNNI LTO test: CPU lacks AVX512-VNNI")
 
+
+# 非整列ベクトルロード/ストア（vload_u / vload64_u / vstore_u）:
+# align=1 で焼かれ、型・範囲・読み書き前提の検査は整列版と同じ
+_ULD = """
+fn f(p: ptr<u8, noalias, nonnull>) -> u64 {
+    kv: vec<u8,64> = 65
+    return vmask(vload64_u(p, 3) == kv) + vmask(vload_u(p, 1) == kv)
+}
+fn g(p: ptr<u8, noalias, nonnull, mut>, v: vec<u8,64>) -> void {
+    vstore_u(p, 3, v)
+}
+"""
+_ir = compile_src(_ULD)
+check("vload_u/vstore_u align=1",
+      _ir.count("align 1,") == 3 and "align 64" not in _ir, _ir)
+_ir_check = compile_src(_ULD, check=True)
+check("vload_u --check has no align check",
+      "not 64-byte aligned" not in _ir_check, _ir_check)
+expect_error("vload64_u arity",
+             "fn f(p: ptr<u8>) -> u64 { return vmask(vload64_u(p)) }\n")
+expect_error("vload64_u non-ptr",
+             "fn f(x: i32) -> u64 { return vmask(vload64_u(x, 0)) }\n")
+expect_error("vload64_u writeonly",
+             "fn f(p: ptr<u8, writeonly>) -> u64"
+             " { return vmask(vload64_u(p, 0)) }\n")
+expect_error("vstore_u readonly",
+             "fn f(p: ptr<u8>, v: vec<u8,64>) -> void"
+             " { vstore_u(p, 0, v) }\n")
+expect_error("vstore_u elem mismatch",
+             "fn f(p: ptr<i32, mut>, v: vec<u8,64>) -> void"
+             " { vstore_u(p, 0, v) }\n")
+expect_error("vstore_u scalar value",
+             "fn f(p: ptr<u8, mut>) -> void { vstore_u(p, 0, 1) }\n")
+expect_error("define vload_u builtin",
+             "fn vload_u(p: ptr<u8>, i: i32) -> i32 { return i }\n")
+
 if FAILED:
     print(f"\n{len(FAILED)} FAILED: {FAILED}")
     sys.exit(1)

@@ -2987,3 +2987,88 @@ fn stalin_sort_i32(a: ptr<i32, noalias, nonnull, align=64, mut>,
     }
     return w
 }
+
+// ---------- バイト列 ----------
+
+// 部分文字列探索: h[0..n) の中で needle[0..m) が最初に現れる位置、
+// なければ -1。memmem 相当。
+// 前提: m <= 64。h の末尾 n の後ろに読み取り可能な詰め物が
+// 64 バイトあること（ブロック単位で読むため。詰め物の中身は
+// 結果に影響しない）。needle には詰め物は要らない。
+// m == 0 なら 0、m > n なら -1。
+// 仕組み: 64 バイトずつ、先頭バイトと末尾バイト（m-1 ずれた位置を
+// 非整列ロードで読む）の一致マスクを AND して候補だけを照合する。
+// 文字種が少なく周期的な入力では候補が増えて遅くなる。
+@hot
+fn find_bytes(h: ptr<u8, noalias, nonnull>, n: int<0..16777216>,
+              needle: ptr<u8, noalias, nonnull>,
+              m: int<0..64>) -> i32 {
+    if m == 0 {
+        return 0
+    }
+    if m > n {
+        return -1
+    }
+    if n < 64 {
+        for i in 0..n - m + 1 {
+            ok = 1
+            for j in 0..m {
+                if h[i + j] != needle[j] {
+                    ok = 0
+                }
+            }
+            if ok == 1 {
+                return i
+            }
+        }
+        return -1
+    }
+    first: vec<u8,64> = needle[0]
+    last: vec<u8,64> = needle[m - 1]
+    limit = n - m
+    for k in 0..limit / 64 + 1 {
+        i = k * 64
+        mask: u64 = vmask(vload64_u(h, i) == first)
+            & vmask(vload64_u(h, i + m - 1) == last)
+        if i + 63 > limit {
+            mask = mask & ((u64(1) << (limit - i + 1)) - 1)
+        }
+        while mask != 0 {
+            pos = i + cttz(mask)
+            ok = 1
+            j = 1
+            while j < m - 1 && ok == 1 {
+                if h[pos + j] != needle[j] {
+                    ok = 0
+                }
+                j = j + 1
+            }
+            if ok == 1 {
+                return pos
+            }
+            mask = mask & (mask - 1)
+        }
+    }
+    return -1
+}
+
+// UTF-8 の文字数（コードポイント数）。継続バイト（10xxxxxx）でない
+// バイトを数えるだけなので、不正なバイト列でも「先頭バイトの数」を
+// 返す（妥当性検査はしない）。詰め物は要らない。
+@hot
+fn count_utf8_chars(h: ptr<u8, noalias, nonnull>,
+                    n: int<0..16777216>) -> i32 {
+    top: vec<u8,64> = 192
+    cont: vec<u8,64> = 128
+    count = 0
+    for k in 0..n / 64 {
+        v = vload64_u(h, k * 64)
+        count = count + popcnt(vmask((v & top) != cont))
+    }
+    for i in n / 64 * 64..n {
+        if (h[i] & 192) != 128 {
+            count = count + 1
+        }
+    }
+    return count
+}

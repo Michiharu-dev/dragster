@@ -2503,7 +2503,7 @@ try:
         os.path.join(_here, "examples", "stdlib_search_sort.dsr"))]
     if "sort_and_find" in _names and "introsort_i32" in _names and \
             "lower_bound_i32" in _names and \
-            "stalin_sort_i32" in _shim and len(_shim) == 21:
+            "stalin_sort_i32" in _shim and len(_shim) == 23:
         print(f"ok: stdlib.dsrh via examples "
               f"(import example {len(_names)} fns, shim {len(_shim)} fns)")
     else:
@@ -2512,6 +2512,98 @@ try:
 except Exception as e:  # noqa: BLE001
     FAILED.append("stdlib.dsrh examples")
     print(f"FAIL stdlib.dsrh examples: {e}")
+
+# find_bytes / count_utf8_chars（stdlib バイト列）: 境界ケースを
+# std::string::find と完全一致照合。h には詰め物128バイトを確保
+if os.path.exists(CLANG):
+    with tempfile.TemporaryDirectory() as _td:
+        _src = os.path.join(_td, "fb.dsr")
+        with open(_src, "w") as _f:
+            _f.write('import "stdlib.dsrh";\n'
+                     'fn t_find(h: ptr<u8, noalias, nonnull>,'
+                     ' n: int<0..16777216>,'
+                     ' needle: ptr<u8, noalias, nonnull>,'
+                     ' m: int<0..64>) -> i32 {'
+                     ' return find_bytes(h, n, needle, m) }\n'
+                     'fn t_count(h: ptr<u8, noalias, nonnull>,'
+                     ' n: int<0..16777216>) -> i32 {'
+                     ' return count_utf8_chars(h, n) }\n')
+        _ll = os.path.join(_td, "fb.ll")
+        with open(_ll, "w") as _f:
+            _f.write(Codegen(load_program(_src)).generate())
+        _cpp = os.path.join(_td, "fb.cpp")
+        with open(_cpp, "w") as _f:
+            _f.write(r"""
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <vector>
+extern "C" int32_t t_find(const uint8_t*, int32_t, const uint8_t*, int32_t);
+extern "C" int32_t t_count(const uint8_t*, int32_t);
+static int bad = 0;
+int main() {
+    std::vector<std::pair<std::string, std::string>> cases = {
+        {"", ""}, {"a", ""}, {"", "a"}, {"a", "a"}, {"a", "b"},
+        {"abc", "abcd"}, {"hello dragster world", "dragster"},
+        {"dragster", "dragster"}, {"aaaaaaaaaaaaaaaa", "aaaa"},
+        {"ababababab", "babab"}, {"xyz", "q"}, {"abcabcabc", "cabcab"}};
+    std::string big(100000, 'x'); big.replace(99990, 8, "dragster");
+    cases.push_back({big, "dragster"});
+    cases.push_back({std::string(100000, 'a'), "aaaaab"});
+    std::string per; for (int i = 0; i < 50000; i++) per += "ab";
+    cases.push_back({per, "bababa"});
+    std::string t200(200, 'y'); t200.replace(192, 8, "dragster");
+    cases.push_back({t200, "dragster"});
+    std::string t64(64, 'y'); t64.replace(56, 8, "dragster");
+    cases.push_back({t64, "dragster"});
+    std::string t65(65, 'y'); t65.replace(57, 8, "dragster");
+    cases.push_back({t65, "dragster"});
+    std::string nd64(64, 'z'); std::string t500(500, 'y');
+    t500.replace(400, 64, nd64); cases.push_back({t500, nd64});
+    for (size_t ci = 0; ci < cases.size(); ci++) {
+        auto& [h, nd] = cases[ci];
+        std::vector<uint8_t> buf(h.size() + 128, 0);
+        memcpy(buf.data(), h.data(), h.size());
+        int got = t_find(buf.data(), (int)h.size(),
+                         (const uint8_t*)nd.data(), (int)nd.size());
+        int want = nd.empty() ? 0
+            : (h.find(nd) == std::string::npos ? -1 : (int)h.find(nd));
+        if (got != want) {
+            printf("FAIL case%zu got %d want %d\n", ci, got, want);
+            bad = 1;
+        }
+    }
+    auto cnt = [](const std::string& s) {
+        std::vector<uint8_t> b(s.size() + 128, 0);
+        memcpy(b.data(), s.data(), s.size());
+        return t_count(b.data(), (int)s.size());
+    };
+    if (cnt("") != 0 || cnt("hello") != 5) bad = 1;
+    std::string jp = "\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab"
+                     "\xe3\x81\xa1\xe3\x81\xaf";
+    if (cnt(jp) != 5) bad = 1;
+    std::string lng; for (int i = 0; i < 10000; i++) lng += jp.substr(0, 3);
+    if (cnt(lng) != 10000) bad = 1;
+    std::string tail(100, 'a'); tail += jp.substr(0, 3);
+    if (cnt(tail) != 101) bad = 1;
+    printf(bad ? "bad\n" : "ok\n");
+    return bad;
+}
+""")
+        _exe = os.path.join(_td, "fb")
+        _r = subprocess.run([CLANG, "-O2", "-march=native", _ll, _cpp,
+                             "-o", _exe], capture_output=True, text=True)
+        if _r.returncode != 0:
+            FAILED.append("find_bytes build")
+            print(f"FAIL find_bytes build: {_r.stderr[-400:]}")
+        else:
+            _r = subprocess.run([_exe], capture_output=True, text=True)
+            if _r.returncode == 0:
+                print("ok: find_bytes / count_utf8_chars runtime")
+            else:
+                FAILED.append("find_bytes runtime")
+                print(f"FAIL find_bytes runtime: {_r.stdout} {_r.stderr}")
 
 
 # --- @acc(N) / @multiple(N) / readonly・writeonly / hsum警告 ---

@@ -69,6 +69,15 @@ fn sort_and_find(a: ptr<i32, noalias, nonnull, align=64, mut>,
 `radix_pass8` / `radix_pass16` / `sift_down` / `heap_sort_range` /
 `introsort_rec` は内部用（直接呼んでもよい）。
 
+### バイト列
+
+以下、`h` / `needle` は `ptr<u8, noalias, nonnull>`。
+
+| 関数 | 引数 | 戻り値 | 前提・注意 |
+|---|---|---|---|
+| `find_bytes` | `h`, `n: int<0..16777216>`, `needle`, `m: int<0..64>` | 最初の一致位置、なければ -1（`m == 0` なら 0） | 部分文字列探索（memmem 相当）。`h` の末尾の後ろに読み取り可能な詰め物64バイトが前提。先頭・末尾バイトの一致マスクを AND して候補だけ照合する。文字種が少なく周期的な入力では候補が増えて遅くなる |
+| `count_utf8_chars` | `h`, `n: int<0..16777216>` | 文字数 | 継続バイト（`10xxxxxx`）でないバイトを数える。妥当性検査はしない。詰め物は要らない |
+
 ### おまけ: スターリンソート
 
 イースターエッグとして**スターリンソート** `stalin_sort_i32(a, n) -> i32` が

@@ -583,7 +583,8 @@ fn dot_simd(a: ptr<f32, noalias, nonnull, align=64>,
 - **アキュムレータは複数本持つ。** FMAのレイテンシを隠すため。
   目安は512bit×4本 / 256bit×8本。最適な本数はCPUで変わるので候補にする。
 - **`vload` / `vstore` はベクトル幅整列が前提。** 整列していないアドレスに
-  使うと落ちる。行頭オフセットに注意。
+  使うと落ちる。行頭オフセットに注意。ずれた位置から読み書きするなら
+  非整列版 `vload_u` / `vload64_u` / `vstore_u`（`align=1`）を使う。
 - **端数処理を消す工夫をする。** サイズ定数化、詰め物、倍数前提の明記の
   どれかで、メインループを幅ぴったり回す。端数ループは小さいサイズで
   割合が大きくなり効いてくる。
@@ -864,7 +865,8 @@ fn dot_simd_pf(a: ptr<f32, noalias, nonnull, align=64>,
 - **`vpdpbusd(acc, a, b)` は acc が先**。飽和なし・ラップ。
   `maddubs` は i16 に飽和、`maddwd` はラップ。
 - **`vload` / `vstore` はベクトル幅整列が前提**（チェックなし）。
-  `vcompress` / `vexpand` は整列前提なし。
+  非整列版は `vload_u` / `vload64_u` / `vstore_u`。
+  `vcompress` / `vexpand` も整列前提なし。
 - **`vexpand` は2値を返す**: `(w, d) = vexpand(p, i, cond, v)`。
   `addcarry` も `(s, c) = addcarry(a, b, c)`。
 - **浮動小数点の `min` / `max` は NaN を消す**（NaN でないほうを返す）。

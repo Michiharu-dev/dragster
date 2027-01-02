@@ -258,7 +258,8 @@ BUILTINS = ("min", "max", "clamp", "u64", "i32", "f16", "f32", "f64", "addcarry"
             "local_id", "group_id", "barrier", "wmma", "sqrt", "rsqrt",
             "dragster_pool_sleep",
             "i8", "u8", "i16", "u16", "u32",
-            "fma", "hsum", "hmin", "hmax", "vload", "vstore", "vstore_nt",
+            "fma", "hsum", "hmin", "hmax", "vload", "vload_u",
+            "vstore", "vstore_u", "vstore_nt",
             "prefetch", "maddubs", "maddubs_fallback", "maddwd",
             "vpdpbusd", "vpdpbusd_fallback",
             "clamp_i8", "clamp_u8", "clamp_i16", "vmask", "cttz", "vcompress",
@@ -268,7 +269,7 @@ BUILTINS = ("min", "max", "clamp", "u64", "i32", "f16", "f32", "f64", "addcarry"
 
 
 def is_builtin(name):
-    return name in BUILTINS or re.fullmatch(r"vload\d+", name) is not None \
+    return name in BUILTINS or re.fullmatch(r"vload\d+(_u)?", name) is not None \
         or re.fullmatch(r"bmask(8|16|32|64)", name) is not None
 
 
@@ -4951,16 +4952,16 @@ class Codegen:
                 "clamp_i8", "clamp_u8", "clamp_i16",
                 "popcnt", "ctlz", "bswap", "bitrev")},
             **{n: 2 for n in (
-                "vload", "prefetch", "maddubs", "maddubs_fallback",
+                "vload", "vload_u", "prefetch", "maddubs", "maddubs_fallback",
                 "maddwd", "pext", "pdep")},
             **{n: 0 for n in ("barrier", "dragster_pool_sleep")},
             **{n: 3 for n in (
                 "wmma",
-                "clamp", "fma", "vstore", "vstore_nt", "vpdpbusd",
+                "clamp", "fma", "vstore", "vstore_u", "vstore_nt", "vpdpbusd",
                 "vpdpbusd_fallback", "addcarry")},
             **{n: 4 for n in ("vcompress", "vexpand")},
         }
-        if re.fullmatch(r"vload\d+", name):
+        if re.fullmatch(r"vload\d+(_u)?", name):
             _arity[name] = 2
         if re.fullmatch(r"bmask(8|16|32|64)", name):
             _arity[name] = 1
@@ -5244,9 +5245,11 @@ class Codegen:
             self.cur.emit(f"  {r} = call {lty} @{intr}.{intrinsic_suffix(v[1])}"
                           f"({ty} {v[0]})")
             return (r, elem, None)
-        if name == "vload" or re.fullmatch(r"vload\d+", name):
+        if name in ("vload", "vload_u") or re.fullmatch(r"vload\d+(_u)?", name):
             # vload(p, i): ネイティブ幅 / vload16(p, i): 明示幅。
             # 前提: p+i はベクトル幅に整列している。境界チェックなし。
+            # _u 付き（vload_u / vload64_u）は非整列版で align=1。
+            # 型・範囲・読み書き前提の検査は整列版と全く同じ。
             p = self.gen_expr(node.args[0])
             if not is_ptr_kind(p[1]):
                 raise ValueError(
@@ -5257,10 +5260,10 @@ class Codegen:
                     f"vload needs a ptr to a numeric scalar, got "
                     f"{self._kind_desc(p[1])} (load elements with "
                     "p[i] instead)")
-            if name == "vload":
+            if name in ("vload", "vload_u"):
                 n = max(1, self.simd_bits // elem_bits(elem))
             else:
-                n = int(name[5:])
+                n = int(name[5:].removesuffix("_u"))
             self.check_ptr_access(node.args[0], p[2], False, name)
             idx = self.coerce_checked(self.gen_expr(node.args[1]), "i32", node.args[1], None, "index")[0]
             # 詰め物前提があれば実長をはみ出す読み取りもここで許される
@@ -5269,15 +5272,19 @@ class Codegen:
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
             k = f"vec:{elem}:{n}"
-            self.check_align(gep, align_of(k), f"{name} address")
+            # 非整列版は align=1（--check の整列検査もしない）
+            load_align = 1 if name.endswith("_u") else align_of(k)
+            self.check_align(gep, load_align, f"{name} address")
             sc, na = self.alias_meta(p[2])
             r = self.fresh("vld")
             self.cur.emit(f"  {r} = load {llvm_of_kind(k)}, ptr {gep}, "
-                          f"align {align_of(k)}, !noundef !{self.meta('!{}')}, "
+                          f"align {load_align}, !noundef !{self.meta('!{}')}, "
                           f"!alias.scope !{sc}, !noalias !{na}")
             return (r, k, p[2])
-        if name in ("vstore", "vstore_nt"):
-            # vstore(p, i, v) / vstore_nt: ノンテンポラル（ストリーミング）ストア
+        if name in ("vstore", "vstore_u", "vstore_nt"):
+            # vstore(p, i, v) / vstore_u: 非整列版（align=1）/
+            # vstore_nt: ノンテンポラル（ストリーミング）ストア。
+            # 型・範囲・読み書き前提の検査はどれも同じ。
             p = self.gen_expr(node.args[0])
             if not is_ptr_kind(p[1]):
                 raise ValueError(
@@ -5298,11 +5305,12 @@ class Codegen:
             gep = self.fresh("vgep")
             self.cur.emit(f"  {gep} = {self.gep_kw} {llvm_of_kind(elem)}, "
                           f"ptr {p[0]}, i32 {idx}")
-            self.check_align(gep, align_of(v[1]), f"{name} address")
+            store_align = 1 if name == "vstore_u" else align_of(v[1])
+            self.check_align(gep, store_align, f"{name} address")
             sc, na = self.alias_meta(p[2])
             nt = f", !nontemporal !{self.meta('!{i32 1}')}" if name == "vstore_nt" else ""
             self.cur.emit(f"  store {llvm_of_kind(v[1])} {v[0]}, ptr {gep}, "
-                          f"align {align_of(v[1])}{nt}, "
+                          f"align {store_align}{nt}, "
                           f"!alias.scope !{sc}, !noalias !{na}")
             return (None, "void", None)
         if name in ("vcompress", "vexpand"):
@@ -5610,7 +5618,8 @@ class Codegen:
 
     # ----- 文 -----
     # 第1引数のポインタを通して読み書きするだけの組み込み（取り込まない）
-    _PTR_ACCESS_CALLS = ("vload", "vstore", "vstore_nt", "prefetch",
+    _PTR_ACCESS_CALLS = ("vload", "vload_u", "vstore", "vstore_u",
+                         "vstore_nt", "prefetch",
                          "vcompress", "vexpand")
 
     def ptr_param_captured(self, body, pname):
