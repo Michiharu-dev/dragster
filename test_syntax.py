@@ -128,6 +128,46 @@ for ann in ("@unroll(1)", "@unroll(full)", "@simd(1)",
     ir = compile_src(LOOP % ann)
     check(f"{ann} still compiles", "define" in ir)
 
+# --- 注釈の重複（@assume 以外は全部エラー）と @hot+@cold 併記 ---
+for anns in ("@parallel(host) @parallel(4)",
+             "@parallel(4) @parallel(host)",
+             "@parallel(2) @parallel(4)",
+             "@unroll(2) @unroll(4)",
+             "@simd(4) @simd(8)",
+             "@interleave(2) @interleave(4)",
+             "@tune(unroll=[2]) @tune(simd=[8])",
+             "@acc(2) @acc(4)",
+             "@multiple(16) @multiple(16)"):
+    dup = anns.split("(")[0]
+    expect_error(f"duplicate {dup} is an error", LOOP % anns,
+                 f"line 4: duplicate {dup} annotation")
+expect_error("duplicate @pure is an error",
+             "@pure @pure fn f() -> i32 { return 1 }",
+             "line 1: duplicate @pure annotation")
+expect_error("duplicate @kernel is an error",
+             "@kernel @kernel fn f() -> void { }",
+             "line 1: duplicate @kernel annotation")
+expect_error("duplicate @group is an error",
+             "@kernel @group(64) @group(128) fn f() -> void { }",
+             "line 1: duplicate @group annotation")
+expect_error("duplicate @likely is an error", """
+fn f(x: i32) -> i32 {
+    @likely @likely if x > 0 { return 1 }
+    return 0
+}
+""", "line 3: duplicate @likely annotation")
+for anns in ("@hot @cold", "@cold @hot"):
+    expect_error(f"{anns} cannot be combined",
+                 f"{anns} fn f() -> i32 {{ return 1 }}",
+                 "line 1: @hot and @cold cannot be combined")
+# 正常系: @assume は複数可、単独注釈と @tune 1個まとめは通る
+ir = compile_src(LOOP % "@assume(n > 0) @assume(n < 1000000) @simd")
+check("multiple @assume still compiles", "define" in ir)
+ir = compile_src("@pure @hot fn f() -> i32 { return 1 }")
+check("single @pure/@hot still compiles", "define" in ir)
+ir = compile_src(LOOP % "@tune(unroll=[2], simd=[8])")
+check("@tune knobs in one annotation still compiles", "define" in ir)
+
 # --- 実行時照合 ---
 RUN_SRC = """
 extern fn printf(fmt: ptr<u8>, ...) -> i32

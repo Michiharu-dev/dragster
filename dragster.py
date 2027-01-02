@@ -602,6 +602,18 @@ class Parser:
                     f"unknown annotation @{name} "
                     f"(known: {', '.join('@' + a for a in sorted(ANNOTATIONS))})",
                     name_tok)
+            # @assume だけは前提を複数並べられる。それ以外の同名注釈の
+            # 重複は、どちらが効くか場所によって違う／矛盾する属性や
+            # メタデータを両方焼くので、ここで一律に止める
+            # （@tune の分割書きも1個にまとめて書く）。
+            if name != "assume" and any(a == name for a, _arg, _ln in anns):
+                raise self.error(
+                    f"duplicate @{name} annotation", name_tok)
+            if name in ("hot", "cold") and any(
+                    a in ("hot", "cold") and a != name
+                    for a, _arg, _ln in anns):
+                raise self.error(
+                    "@hot and @cold cannot be combined", name_tok)
             arg = None
             if name == "assume":
                 # @assume(式): 複数トークンの式をそのまま読む
@@ -1119,12 +1131,6 @@ class Parser:
                 raise SyntaxError(
                     f"line {anns[0][2]}: @branchless removes the "
                     "branch, so @likely/@unlikely have nothing to weigh")
-            # @assume は前提を複数並べられる（文の前と同じ）。
-            # それ以外の if 注釈の重複はエラー。
-            non_assume = [n for n in names if n != "assume"]
-            if len(non_assume) != len(set(non_assume)):
-                raise SyntaxError(
-                    f"line {anns[0][2]}: duplicate if annotation")
             stmt.value = anns
             return stmt
         if anns and stmt.op not in ("for", "while"):
@@ -2132,10 +2138,6 @@ class Codegen:
         kernels = [a for a in anns if a[0] == "kernel"]
         groups = [a for a in anns if a[0] == "group"]
         loc = _loc(getattr(fn, "file", ""), fn.line)
-        if len(kernels) > 1:
-            raise ValueError(f"{loc}: duplicate @kernel on {name}")
-        if len(groups) > 1:
-            raise ValueError(f"{loc}: duplicate @group on {name}")
         if groups and not kernels:
             raise ValueError(
                 f"{_loc(getattr(fn, 'file', ''), groups[0][2])}: "
@@ -6526,9 +6528,6 @@ class Codegen:
     def gen_for(self, s):
         var, anns, inclusive = s.value
         names = [a for a, _arg, *_ in anns]
-        for dup in ("acc", "multiple"):
-            if names.count(dup) > 1:
-                raise ValueError(f"duplicate @{dup} on for loop")
         acc_arg = next((arg for a, arg, *_ in anns if a == "acc"),
                        None)
         has_acc = "acc" in names
